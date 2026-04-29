@@ -1,8 +1,8 @@
 diff --git a/VEX/priv/guest_s390_defs.h b/VEX/priv/guest_s390_defs.h
-index 24f3798c1..aa70da3f9 100644
+index 1cf058001..1a156ffd8 100644
 --- a/VEX/priv/guest_s390_defs.h
 +++ b/VEX/priv/guest_s390_defs.h
-@@ -314,9 +314,9 @@ STATIC_ASSERT(sizeof(s390x_vec_op_details_t) == sizeof(ULong));
+@@ -316,9 +316,9 @@ STATIC_ASSERT(sizeof(s390x_vec_op_details_t) == sizeof(ULong));
     E.g. VRX_VXBD(e7, 1, 0, 3, 0000, 0, 06) is equal to "vl %%v1, 0(%%r3)\n\t"
  */
  #define VRX_VXBD(op1, v1, x2, b2, d2, rxb, op2)  \

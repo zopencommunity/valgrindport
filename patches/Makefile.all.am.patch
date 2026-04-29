@@ -1,8 +1,8 @@
 diff --git a/Makefile.all.am b/Makefile.all.am
-index 94d65f2cc..c102940cc 100755
+index 154585dce..5ad208e6a 100644
 --- a/Makefile.all.am
 +++ b/Makefile.all.am
-@@ -175,7 +175,7 @@ AM_CPPFLAGS_@VGCONF_PLATFORM_PRI_CAPS@ = \
+@@ -177,7 +177,7 @@ AM_CPPFLAGS_@VGCONF_PLATFORM_PRI_CAPS@ = \
  	-I$(top_builddir)/include \
  	-I$(top_srcdir)/VEX/pub \
  	-I$(top_builddir)/VEX/pub \

@@ -44,6 +44,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <signal.h>
 #include <time.h>
 
 #include "libvex_basictypes.h"
@@ -101,6 +102,7 @@ struct zv_thread {
     int n_ls;
     int amode31;   /* the guest's addressing mode: 31-bit (and 24), or 64 */
     int is_main, done;
+    UChar *sigstack;   /* where the guest's signal handlers run */
     const ULong *start;   /* a new thread's start routine (descriptor), and its argument */
     ULong arg;
     struct mc_thread mc;
@@ -731,12 +733,18 @@ static ULong host_r12(void) {
 static const unsigned short stop_here[4];
 
 static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *blocks);
+static long run_loop(unsigned long *blocks);
+static void deliver_signals(void);
+static void run_atexit(void);
+static int end_status(long st, unsigned long errors);
+static volatile sig_atomic_t sig_any;   /* a signal for the guest is pending */
 
 static long run_guest(long (*fn)(long), long arg, unsigned long *blocks) {
     return run_desc((const ULong *)(void *)fn, (ULong)arg, 0, blocks);
 }
 
 #define STACK_SIZE (1 << 20)
+#define SIGSTACK_SIZE (256 << 10)
 #define stack (cur->gstack)
 
 /* exit() and _exit() end the guest's run (in LE they would end zvex);
@@ -761,19 +769,31 @@ static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *block
     R.g.guest_IA = desc[1];
     R.g.host_EvC_FAILADDR = (ULong)cp[4];
     R.g.host_EvC_COUNTER = 100000;
-    ULong two[2];
     *blocks = 0;
+    return run_loop(blocks);
+}
+
+/* Run the guest from guest_IA until it returns to stop_here (or exits,
+ * cur->done); returns its R3 */
+static long run_loop(unsigned long *blocks) {
+    ULong two[2];
     for (;;) {
         Addr ia = R.g.guest_IA;
         if (ia == (Addr)stop_here + 2) break;
+        if (sig_any) {   /* a signal came: the guest's handler, translated, here */
+            deliver_signals();
+            if (cur->done) break;
+            continue;
+        }
         if (ia && (ia == ent_exit || ia == ent__exit)) {
             R.g.guest_r3 = (ULong)(int)R.g.guest_r1;
             if (!cur->is_main) {   /* a thread's exit() ends them all */
                 fflush(stdout);
                 zv_eprintf("zvex: exit(%d) in a thread\n", (int)R.g.guest_r3);
-                if (memcheck) mc_fini();
-                die((int)R.g.guest_r3);
+                run_atexit();
+                die(end_status((long)(int)R.g.guest_r3, memcheck ? mc_fini() : 0));
             }
+            cur->done = 1;
             break;
         }
         if (threads()) {
@@ -962,9 +982,12 @@ static int pthread_sync(Addr ia) {
     return 1;
 }
 
+static int process_calls(Addr ia);
+
 static int threads(void) {
     Addr ia = R.g.guest_IA;
     if (ia && pthread_sync(ia)) return 1;
+    if (ia && process_calls(ia)) return 1;
     if (ia && ia == ent_pthread_create) {   /* (tid, attr, start, arg): arg is at 2200(R4) */
         struct zv_thread *t = new_thread();
         t->start = (const ULong *)R.g.guest_r3;
@@ -982,6 +1005,174 @@ static int threads(void) {
     if (ia && ia == ent_pthread_exit) {
         R.g.guest_r3 = R.g.guest_r1;
         cur->done = 1;
+        return 1;
+    }
+    return 0;
+}
+
+/*
+ * Signals, as valgrind delivers them: the guest's signal() and
+ * sigaction() are replaced; zvex installs its own native handler, which
+ * only marks the signal pending, and the run loop then runs the guest's
+ * handler translated, between two blocks, on a stack of its own (the
+ * guest's state saved around it). A signal that comes while the thread
+ * waits natively ends that wait (EINTR), as for the program alone.
+ */
+#define ZV_NSIG 65
+static volatile sig_atomic_t sig_pending[ZV_NSIG];
+static siginfo_t sig_info[ZV_NSIG];
+static struct { ULong desc; int flags; } guest_sig[ZV_NSIG];   /* desc 0: not the guest's handler */
+static Addr ent_signal, ent_sigaction, ent_atexit, ent_raise, ent_kill, ent_pthread_kill, ent_sigprocmask,
+    ent_pthread_sigmask;
+
+static void zv_sighandler(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    if (sig <= 0 || sig >= ZV_NSIG) return;
+    if (si) sig_info[sig] = *si;
+    sig_pending[sig] = 1;
+    sig_any = 1;
+}
+
+static void run_handler(int sig) {
+    if (schedtrace) zv_eprintf("zvex: [%p] run_handler(%d)\n", (void *)cur, sig);
+    struct zv_run *save = zv_alloc(sizeof(struct zv_run));
+    memcpy(save, &R, sizeof(R));
+    if (!cur->sigstack) cur->sigstack = zv_alloc(SIGSTACK_SIZE);
+    const ULong *desc = (const ULong *)guest_sig[sig].desc;
+    memset(&R.shadow1, 0, sizeof(R.shadow1));
+    memset(&R.shadow2, 0, sizeof(R.shadow2));
+    R.g.guest_r1 = (ULong)sig;
+    R.g.guest_r2 = (guest_sig[sig].flags & SA_SIGINFO) ? (ULong)&sig_info[sig] : 0;
+    R.g.guest_r3 = 0;
+    R.g.guest_r4 = (ULong)(cur->sigstack + SIGSTACK_SIZE - 8192);   /* (biased by 2048) */
+    R.g.guest_r5 = desc[0];
+    R.g.guest_r6 = desc[1];
+    R.g.guest_r7 = (ULong)stop_here;
+    R.g.guest_IA = desc[1];
+    if (schedtrace || systrace) zv_eprintf("zvex: [%p] signal %d: the guest's handler\n", (void *)cur, sig);
+    unsigned long blocks;
+    run_loop(&blocks);
+    if (!cur->done) memcpy(&R, save, sizeof(R));   /* (an exit in the handler ends the run) */
+    zv_free(save);
+}
+
+static void deliver_signals(void) {
+    if (schedtrace) zv_eprintf("zvex: [%p] delivering signals\n", (void *)cur);
+    sig_any = 0;
+    for (int sig = 1; sig < ZV_NSIG && !cur->done; sig++)
+        if (sig_pending[sig]) {
+            sig_pending[sig] = 0;
+            if (guest_sig[sig].desc) run_handler(sig);
+        }
+}
+
+static int is_handler(ULong h) { return h && h != (ULong)SIG_DFL && h != (ULong)SIG_IGN && h != (ULong)SIG_ERR; }
+
+/* the guest's sigaction(sig, act, oldact) */
+static long guest_sigaction(int sig, const struct sigaction *act, struct sigaction *oldact) {
+    if (sig <= 0 || sig >= ZV_NSIG) return sigaction(sig, act, oldact);
+    ULong prev = guest_sig[sig].desc;
+    int prev_flags = guest_sig[sig].flags;
+    struct sigaction nold;
+    int rc;
+    if (act && is_handler((ULong)act->sa_handler)) {
+        struct sigaction na = *act;
+        na.sa_sigaction = zv_sighandler;
+        na.sa_flags |= SA_SIGINFO;
+        rc = sigaction(sig, &na, &nold);
+        if (!rc) {
+            guest_sig[sig].desc = (ULong)act->sa_handler;
+            guest_sig[sig].flags = act->sa_flags;
+        }
+    } else {
+        rc = sigaction(sig, act, &nold);
+        if (!rc && act) guest_sig[sig].desc = 0;
+    }
+    if (!rc && oldact) {
+        *oldact = nold;
+        if (prev) {
+            oldact->sa_handler = (void (*)(int))prev;
+            oldact->sa_flags = prev_flags;
+        }
+        if (memcheck) mc_defined((Addr)oldact, sizeof(*oldact));
+    }
+    return rc;
+}
+
+/* atexit: the guest's handlers, run translated at its end (in reverse) */
+#define MAX_ATEXIT 64
+static ULong atexit_fn[MAX_ATEXIT];
+static int n_atexit;
+
+static void run_atexit(void) {
+    while (n_atexit > 0) {
+        unsigned long blocks;
+        run_desc((const ULong *)atexit_fn[--n_atexit], 0, 0, &blocks);
+    }
+}
+
+static int is_entry(ULong a);
+
+static int process_calls(Addr ia) {
+    if (schedtrace && (ia == ent_sigaction || ia == ent_signal || ia == ent_atexit))
+        zv_eprintf("zvex: [%p] %s(%ld)\n", (void *)cur,
+                   ia == ent_sigaction ? "sigaction" : ia == ent_signal ? "signal" : "atexit", (long)R.g.guest_r1);
+    if (ia == ent_sigaction) {
+        set_ret((ULong)guest_sigaction((int)R.g.guest_r1, (const struct sigaction *)R.g.guest_r2,
+                                       (struct sigaction *)R.g.guest_r3));
+        return 1;
+    }
+    if (ia == ent_signal) {   /* signal(sig, handler): the old handler */
+        int sig = (int)R.g.guest_r1;
+        struct sigaction a, o;
+        memset(&a, 0, sizeof(a));
+        a.sa_handler = (void (*)(int))R.g.guest_r2;
+        a.sa_flags = SA_RESTART;
+        set_ret(guest_sigaction(sig, &a, &o) ? (ULong)SIG_ERR : (ULong)o.sa_handler);
+        return 1;
+    }
+    /* LE's signal sending and masking run natively: translated, its
+     * delivery of a signal the thread sends itself waits for the latch
+     * the translated code still holds */
+    if (ia == ent_raise) {
+        set_ret((ULong)(long)raise((int)R.g.guest_r1));
+        return 1;
+    }
+    if (ia == ent_kill) {
+        set_ret((ULong)(long)kill((pid_t)R.g.guest_r1, (int)R.g.guest_r2));
+        return 1;
+    }
+    if (ia == ent_pthread_kill) {
+        pthread_t t;
+        ULong a1 = R.g.guest_r1;
+        memcpy(&t, &a1, sizeof(t) <= sizeof(a1) ? sizeof(t) : sizeof(a1));
+        set_ret((ULong)(long)pthread_kill(t, (int)R.g.guest_r2));
+        return 1;
+    }
+    if (ia == ent_sigprocmask || ia == ent_pthread_sigmask) {
+        sigset_t *old = (sigset_t *)R.g.guest_r3;
+        int rc = ia == ent_sigprocmask
+                     ? sigprocmask((int)R.g.guest_r1, (const sigset_t *)R.g.guest_r2, old)
+                     : pthread_sigmask((int)R.g.guest_r1, (const sigset_t *)R.g.guest_r2, old);
+        if (memcheck && old && !rc) mc_defined((Addr)old, sizeof(*old));
+        set_ret((ULong)(long)rc);
+        return 1;
+    }
+    if (ia == ent_atexit) {
+        /* (only a function's descriptor: zoslib's start-up hands LE's
+         * atexit something else, for LE to deal with) */
+        const ULong *d = (const ULong *)R.g.guest_r1;
+        if (!d || (ULong)d < 4096 || !is_entry(d[1])) return 0;
+        if (n_atexit == MAX_ATEXIT) set_ret((ULong)-1);
+        else {
+            atexit_fn[n_atexit++] = R.g.guest_r1;
+            if (schedtrace) {
+                const ULong *d = (const ULong *)R.g.guest_r1;
+                zv_eprintf("zvex: atexit(0x%lx): env 0x%lx entry 0x%lx, from 0x%lx\n", (unsigned long)R.g.guest_r1,
+                           (unsigned long)d[0], (unsigned long)d[1], (unsigned long)R.g.guest_r7);
+            }
+            set_ret(0);
+        }
         return 1;
     }
     return 0;
@@ -1062,6 +1253,21 @@ static Addr main_env(Addr load, ULong len, Addr entry, Addr wsa, SizeT *wsa_len)
     return 0;
 }
 
+static const char *command_line(int argc, char **argv) {
+    static char line[1024];
+    size_t o = 0;
+    for (int i = 0; i < argc && o + 2 < sizeof(line); i++)
+        o += (size_t)snprintf(line + o, sizeof(line) - o, "%s%s", i ? " " : "", argv[i]);
+    return line;
+}
+
+/* the exit status: the program's, or --error-exitcode's when memcheck
+ * found errors (as valgrind's) */
+static int end_status(long st, unsigned long errors) {
+    if (errors && mc_error_exitcode()) return mc_error_exitcode();
+    return (int)st;
+}
+
 static int run_program(int argc, char **argv) {
     static const UChar dllhadll[8] = { 0xC4, 0xD3, 0xD3, 0xC8, 0xC1, 0xC4, 0xD3, 0xD3 };
     const ULong *h = dlopen(argv[0], RTLD_NOW);
@@ -1104,14 +1310,18 @@ static int run_program(int argc, char **argv) {
         zv_eprintf("zvex: %s at 0x%lx (%lu bytes), static area 0x%lx (%lu bytes), main 0x%lx\n", argv[0],
                 (unsigned long)load, (unsigned long)len, (unsigned long)wsa, (unsigned long)wsa_len,
                 (unsigned long)entry);
-    if (memcheck) mc_add_root_area(wsa, wsa_len);
+    if (memcheck) {
+        mc_add_root_area(wsa, wsa_len);
+        mc_banner(command_line(argc, argv));
+    }
     unsigned long blocks;
     long st = run_desc(desc, (ULong)argc, (ULong)argv, &blocks);
+    run_atexit();
     fflush(stdout);
-    zv_eprintf("zvex: %s exited %ld (%u translations, %lu blocks run, %lu services, %lu system instructions, "
-               "%lu threads)\n", argv[0], st, ntrans, blocks, nservices, nsysinsns, nthreads + 1);
-    if (memcheck) mc_fini();
-    return (int)st;
+    if (!memcheck || !mc_quiet() || systrace)
+        zv_eprintf("zvex: %s exited %ld (%u translations, %lu blocks run, %lu services, %lu system instructions, "
+                   "%lu threads)\n", argv[0], st, ntrans, blocks, nservices, nsysinsns, nthreads + 1);
+    return end_status(st, memcheck ? mc_fini() : 0);
 }
 
 int main(int argc, char **argv) {
@@ -1141,7 +1351,8 @@ int main(int argc, char **argv) {
         argv[1] = argv[0];
         argv++;
         argc--;
-        while (argc >= 2 && !strncmp(argv[1], "--", 2) && strcmp(argv[1], "--dll") && strncmp(argv[1], "--probe", 7)) {
+        while (argc >= 2 && ((!strncmp(argv[1], "--", 2) && strcmp(argv[1], "--dll") && strncmp(argv[1], "--probe", 7)) ||
+                             !strcmp(argv[1], "-q") || !strcmp(argv[1], "-v"))) {
             if (!mc_option(argv[1])) {
                 zv_eprintf("zvex: memcheck does not take %s\n", argv[1]);
                 return 2;
@@ -1172,6 +1383,14 @@ int main(int argc, char **argv) {
     ent_pthread_create = ((const ULong *)(void *)pthread_create)[1];
     ent_pthread_exit = ((const ULong *)(void *)pthread_exit)[1];
     sync_entries();
+    ent_signal = ((const ULong *)(void *)signal)[1];
+    ent_sigaction = ((const ULong *)(void *)sigaction)[1];
+    ent_atexit = ((const ULong *)(void *)atexit)[1];
+    ent_raise = ((const ULong *)(void *)raise)[1];
+    ent_kill = ((const ULong *)(void *)kill)[1];
+    ent_pthread_kill = ((const ULong *)(void *)pthread_kill)[1];
+    ent_sigprocmask = ((const ULong *)(void *)sigprocmask)[1];
+    ent_pthread_sigmask = ((const ULong *)(void *)pthread_sigmask)[1];
     tc_next = tc + 4096;
     zv_acquire(&main_thread);   /* the main thread holds the big lock */
     ZVADDRS(cp);
@@ -1207,13 +1426,17 @@ int main(int argc, char **argv) {
         void *m = dlsym(h, "zvex_main");
         if (!m) { zv_eprintf("zvex: %s exports no zvex_main\n", argv[2]); return 2; }
         unsigned long blocks;
-        if (memcheck) mc_add_roots(((const ULong *)m)[0]);
+        if (memcheck) {
+            mc_add_roots(((const ULong *)m)[0]);
+            mc_banner(command_line(argc - 2, argv + 2));
+        }
         long st = run_desc((const ULong *)m, (ULong)(argc - 2), (ULong)(argv + 2), &blocks);
+        run_atexit();
         fflush(stdout);
-        zv_eprintf("zvex: %s exited %ld (%u translations, %lu blocks run, %lu services, %lu system instructions)\n",
-                   argv[2], st, ntrans, blocks, nservices, nsysinsns);
-        if (memcheck) mc_fini();
-        return (int)st;
+        if (!memcheck || !mc_quiet())
+            zv_eprintf("zvex: %s exited %ld (%u translations, %lu blocks run, %lu services, %lu system instructions)\n",
+                       argv[2], st, ntrans, blocks, nservices, nsysinsns);
+        return end_status(st, memcheck ? mc_fini() : 0);
     }
 
     int fails = 0;

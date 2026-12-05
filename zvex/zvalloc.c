@@ -18,6 +18,26 @@
  * closes stderr, then exits), and the summaries come after */
 static int log_fd = 2;
 
+/* --log-file=FILE (%p: the process ID) */
+int zv_log_open(const char *path) {
+    char name[1024];
+    size_t o = 0;
+    for (const char *p = path; *p && o + 24 < sizeof(name); p++)
+        if (p[0] == '%' && p[1] == 'p') {
+            o += (size_t)snprintf(name + o, sizeof(name) - o, "%d", (int)getpid());
+            p++;
+        } else
+            name[o++] = *p;
+    name[o] = 0;
+    int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    int hi = fcntl(fd, F_DUPFD, 500);
+    if (hi >= 0) { close(fd); fd = hi; }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    log_fd = fd;
+    return 0;
+}
+
 void zv_log_init(void) {
     int fd = fcntl(2, F_DUPFD, 500);
     if (fd >= 0) {

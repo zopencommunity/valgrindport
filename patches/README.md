@@ -330,13 +330,49 @@ Default suppressions:
 
 The LEAK SUMMARY reports suppressed leaks on their own line.
 
+## Signals, atexit, and the `valgrind` command
+
+- **Signals, as valgrind delivers them.**
+  - `signal` and `sigaction` are replaced. zvex installs its own native
+    handler, which only marks the signal pending.
+  - Each thread's run loop runs the guest's handler translated, between
+    two blocks, on a signal stack of its own, with the guest's state
+    saved around it.
+  - LE's signal sending and masking run natively: `raise`, `kill`,
+    `pthread_kill`, `sigprocmask`, `pthread_sigmask`. Translated, LE's
+    delivery of a signal the thread sends itself waited for the latch
+    the translated `raise` still held.
+  - `timeout` now stops a program under zvex: xz's SIGTERM handler runs
+    translated and its loop sees the flag.
+- **`atexit` handlers** registered with a function descriptor run
+  translated at the guest's end, in reverse order, before memcheck's
+  summaries. zoslib's start-up hands LE's `atexit` something that isn't
+  a descriptor, and that stays LE's.
+- **`zvex/valgrind`** is valgrind's command line:
+  `valgrind [--tool=memcheck|none] [OPTION]... PROGRAM [ARG]...`.
+  PROGRAM is looked up in PATH. Memcheck's options:
+  - `--leak-check=no|summary|full` (summary by default, as valgrind's);
+  - `--track-origins=yes`;
+  - `--suppressions=FILE`, `--gen-suppressions=yes`;
+  - `--error-exitcode=N`;
+  - `--log-file=FILE` (`%p` is the process ID);
+  - `-q`;
+  - `--show-leak-kinds=`, `-v` and `--num-callers=` are accepted.
+  
+  The banner shows the command, as valgrind's does.
+- `sig.c`: a SIGUSR1 handler run by `raise`, a SIGALRM that ends a busy
+  loop, and an `atexit` handler that leaks, which memcheck reports.
+
 Not done:
-- Signal handlers and `atexit` handlers the guest registers run
-  natively, in LE.
-- A guest stuck in a loop ignores SIGTERM, because its handler (xz's
-  sets one) runs natively and the loop never looks. Use `timeout -s
-  KILL`.
 - Translated code in 31-bit mode still computes addresses in 64 bits.
   Native SVCs and PCs run in the guest's mode.
+- Faults in the guest (a SIGSEGV of its own) are not delivered to its
+  handlers. zvex dies with LE's message.
+- Tools other than memcheck and none.
 
-Next: coregrind's z/OS layer, so this is `valgrind --tool=memcheck`.
+Next: coregrind's z/OS layer, so the tools run as valgrind's do and
+zvex's pieces become coregrind's:
+- the scheduler;
+- the replacements (as `vg_replace_malloc`);
+- syswrap for the callable services;
+- `m_aspacemgr` on z/OS storage.

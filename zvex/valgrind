@@ -1,0 +1,55 @@
+#!/bin/sh
+# valgrind - valgrind's command line on z/OS, run by zvex
+#
+#   valgrind [--tool=memcheck|none] [OPTION]... PROGRAM [ARG]...
+#
+# zvex (beside this script) runs PROGRAM, an ordinary z/OS executable,
+# translated by VEX; with memcheck (the default tool) under memcheck's
+# instrumentation. Memcheck's options as valgrind's:
+#   --leak-check=no|summary|full   --track-origins=yes|no
+#   --suppressions=FILE            --gen-suppressions=yes|no
+#   --error-exitcode=N             --log-file=FILE (%p: the PID)
+#   -q, --quiet                    --show-leak-kinds=..., -v (taken)
+# zvex's own: ZVEX_SYSTRACE, ZVEX_SCHEDTRACE, ZVEX_ARENA_MB.
+here=$(cd "$(dirname "$0")" && pwd)
+tool=memcheck
+usage() {
+  sed -n '2,/^$/s/^# \{0,1\}//p' "$0" | sed '/^$/q'
+  exit "${1:-0}"
+}
+n=0
+for a in "$@"; do   # (the options, up to the program)
+  case $a in
+    --tool=*) tool=${a#--tool=} ;;
+    --version) echo "valgrind-3.27.1 (z/OS, zvex)"; exit 0 ;;
+    -h|--help) usage 0 ;;
+    -*) ;;
+    *) break ;;
+  esac
+  n=$((n + 1))
+done
+opts=
+i=0
+while [ $i -lt $n ]; do
+  case $1 in
+    --tool=*) ;;
+    *) opts="$opts
+$1" ;;
+  esac
+  shift
+  i=$((i + 1))
+done
+[ $# -ge 1 ] || usage 1
+prog=$1
+shift
+case $prog in
+  */*) ;;
+  *) p=$(command -v "$prog") || { echo "valgrind: $prog: not found" >&2; exit 127; }; prog=$p ;;
+esac
+IFS='
+'
+case $tool in
+  memcheck) exec "$here/zvex" -m $opts "$prog" "$@" ;;
+  none|nulgrind) exec "$here/zvex" "$prog" "$@" ;;
+  *) echo "valgrind: --tool=$tool: not on z/OS yet (memcheck and none are)" >&2; exit 1 ;;
+esac

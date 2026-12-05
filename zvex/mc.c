@@ -759,8 +759,24 @@ static int error_suppressed(const char *what, const Addr *st, int sn) {
     return 1;
 }
 
+static int leak_mode = 1;      /* --leak-check: 0 no, 1 summary (valgrind's default), 2 full */
+static int quiet;              /* -q */
+static int error_exitcode;     /* --error-exitcode */
+
+int mc_error_exitcode(void) { return error_exitcode; }
+int mc_quiet(void) { return quiet; }
+
 int mc_option(const char *arg) {
     if (!strncmp(arg, "--suppressions=", 15)) return read_suppressions(arg + 15) == 0;
+    if (!strcmp(arg, "--leak-check=no")) return !(leak_mode = 0);
+    if (!strcmp(arg, "--leak-check=summary")) return leak_mode = 1;
+    if (!strcmp(arg, "--leak-check=full") || !strcmp(arg, "--leak-check=yes")) return leak_mode = 2;
+    if (!strncmp(arg, "--error-exitcode=", 17)) return (error_exitcode = atoi(arg + 17)), 1;
+    if (!strncmp(arg, "--log-file=", 11)) return zv_log_open(arg + 11) == 0;
+    if (!strcmp(arg, "-q") || !strcmp(arg, "--quiet")) return quiet = 1;
+    if (!strncmp(arg, "--show-leak-kinds=", 18) || !strncmp(arg, "--errors-for-leak-kinds=", 24) ||
+        !strcmp(arg, "-v") || !strcmp(arg, "--verbose") || !strncmp(arg, "--num-callers=", 14))
+        return 1;   /* (taken; as valgrind's defaults) */
     if (!strcmp(arg, "--gen-suppressions=yes") || !strcmp(arg, "--gen-suppressions=all")) return gen_supps = 1;
     if (!strcmp(arg, "--gen-suppressions=no")) return !(gen_supps = 0);
     if (!strcmp(arg, "--track-origins=yes")) return MC_(clo_mc_level) = 3;
@@ -1285,8 +1301,13 @@ void mc_init(struct mc_thread *t, Addr stop) {
     ent_putenv = ((const Addr *)(void *)putenv)[1];
     ent_setvbuf = ((const Addr *)(void *)setvbuf)[1];
     MC_(do_instrumentation_startup_checks)();
-    zv_eprintf("==%d== Memcheck, a memory error detector (zvex: VEX and memcheck's instrumentation on z/OS)\n", pid);
-    zv_eprintf("==%d==\n", pid);
+}
+
+void mc_banner(const char *command) {
+    if (quiet) return;
+    zv_eprintf("==%d== Memcheck, a memory error detector\n", pid);
+    zv_eprintf("==%d== Using Valgrind-3.27.1 (zvex: VEX and memcheck's instrumentation, natively on z/OS)\n", pid);
+    zv_eprintf("==%d== Command: %s\n==%d==\n", pid, command, pid);
 }
 
 static IRSB *instrument(void *closure, IRSB *sb, const VexGuestLayout *l, const VexGuestExtents *e,
@@ -1481,7 +1502,7 @@ static unsigned long leak_check(void) {
             blocks[k] -= rn;
             continue;
         }
-        if (k == 0 || k == 2) {
+        if ((k == 0 || k == 2) && leak_mode == 2) {
             zv_eprintf("==%d== %lu bytes in %lu blocks are %s\n", pid, (unsigned long)rb, rn, kind_name[k]);
             print_stack(b->astk, b->an);
             if (gen_supps) print_suppression("Leak", "", b->astk, b->an);
@@ -1491,6 +1512,7 @@ static unsigned long leak_check(void) {
             shown++;
         }
     }
+    if (quiet) return shown;
     zv_eprintf("==%d== LEAK SUMMARY:\n", pid);
     zv_eprintf("==%d==    definitely lost: %lu bytes in %lu blocks\n", pid, (unsigned long)bytes[0], blocks[0]);
     zv_eprintf("==%d==    indirectly lost: %lu bytes in %lu blocks\n", pid, (unsigned long)bytes[1], blocks[1]);
@@ -1504,6 +1526,10 @@ static unsigned long leak_check(void) {
 }
 
 unsigned long mc_fini(void) {
+    if (quiet) {   /* errors only: the leak records, under --leak-check=full */
+        if (n_live && leak_mode == 2) leak_check();
+        return n_err_total;
+    }
     zv_eprintf("==%d==\n==%d== HEAP SUMMARY:\n", pid, pid);
     SizeT in_use = 0;
     for (size_t i = 0; i < n_live; i++) in_use += live[i]->n;
@@ -1512,10 +1538,14 @@ unsigned long mc_fini(void) {
     zv_eprintf("==%d==   total heap usage: %lu allocs, %lu frees, %lu bytes allocated\n", pid, n_allocs,
             n_frees, (unsigned long)allocd_bytes);
     zv_eprintf("==%d==\n", pid);
-    if (n_live) {
+    if (n_live && leak_mode) {
         leak_check();
+        if (leak_mode == 1)
+            zv_eprintf("==%d== Rerun with --leak-check=full to see details of leaked memory\n", pid);
         zv_eprintf("==%d==\n", pid);
-    } else
+    } else if (n_live)
+        zv_eprintf("==%d== Rerun with --leak-check=full to see details of leaked memory\n==%d==\n", pid, pid);
+    else
         zv_eprintf("==%d== All heap blocks were freed -- no leaks are possible\n==%d==\n", pid, pid);
     if (n_supps) {
         zv_eprintf("==%d== used suppressions:\n", pid);

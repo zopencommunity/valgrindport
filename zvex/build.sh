@@ -18,12 +18,14 @@ clang $MF -c "$V/memcheck/mc_translate.c" -o mc_translate.o
 clang $MF -c "$V/memcheck/mc_machine.c" -o mc_machine.o
 clang $MF -I. -c mc.c -o mc.o
 clang -m64 -o zvex zvex.o guest.o pthr.o zvalloc.o mc.o mc_translate.o mc_machine.o zvexdisp.o "$V/VEX/libvex-s390x-zos.a"
-echo built zvex
+chmod +x valgrind
+echo built zvex, valgrind
 # the --dll test client: a DLL that exports main
 clang $CF -fvisibility=default -shared -o client.so client.c
 clang $CF -fvisibility=default -shared -o bugs.so bugs.c
 echo built client.so bugs.so
 clang $CF -o threads threads.c && echo built threads
+clang $CF -o sig sig.c && echo built sig
 # real programs, from zopen's libraries, if they are there
 Z=${ZOPEN_PKGINSTALL:-$HOME/zopen/usr/local/zopen}
 PROG="$CF -fvisibility=default -Dmain=zvex_main"

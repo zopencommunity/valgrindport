@@ -70,9 +70,15 @@ Addr le_element(Addr p, SizeT *len);
 /* The XPLINK function named name in [lo, hi): its entry, or 0 */
 Addr xpl_find_function(Addr lo, Addr hi, const char *name);
 
-/* A memcheck option (--suppressions=FILE, --gen-suppressions=yes):
- * 1 if taken */
+/* A memcheck option, valgrind's: --suppressions=FILE,
+ * --gen-suppressions=yes, --track-origins=yes, --leak-check=no|summary|
+ * full, --error-exitcode=N, --log-file=FILE, -q. 1 if taken */
 int mc_option(const char *arg);
+int mc_error_exitcode(void);
+int mc_quiet(void);
+
+/* The start of memcheck's output: the command run */
+void mc_banner(const char *command);
 
 /* The heap summary, the leak search and the error summary; returns the
  * number of errors */

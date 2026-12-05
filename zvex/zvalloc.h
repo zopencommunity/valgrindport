@@ -21,6 +21,7 @@ void zv_free(void *p);
 char *zv_strdup(const char *s);
 void *zv_alloc_perm(size_t n);          /* zeroed, never freed (shadow memory) */
 void zv_log_init(void);                 /* zvex's own copy of stderr */
+int zv_log_open(const char *path);      /* or a file (--log-file) */
 void zv_eprintf(const char *fmt, ...);  /* to it, by write() */
 
 #endif

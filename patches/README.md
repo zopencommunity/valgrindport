@@ -454,17 +454,44 @@ Milestone 1, done (`coregrind-zos-common.patch`):
   - `pub_core_initimg.h`'s z/OS image info (main's entry and
     environment, `argc`, `argv`).
 
+Milestone 2, done: the core and memcheck link and start.
+- `coregrind/build.sh VALGRIND_TREE` builds `memcheck-s390x-zos` from
+  coregrind's common files, `m_main.c`, memcheck's own sources and VEX,
+  with no unresolved symbols.
+- It runs as far as the address-space manager (`--version`, `-d`
+  logging, the command line, the stack checks). Each piece with no z/OS
+  implementation yet stops it with a panic naming itself:
+  `coregrind/zos-todo.c` holds them, 54 now, most in the aspacemgr.
+- z/OS pieces written:
+  - `m_dispatch/dispatch-s390x-zos.s` (HLASM, from `zvexdisp.s`): the
+    run loop, the continuation points, the fast-cache lookup with
+    coregrind's 4-way `VG_(tt_fast)`, and the helper thunk. The fast
+    cache's address comes in as a fourth argument and the continuation
+    points' code addresses from `VG_(disp_init_zos)`, since HLASM can't
+    name an XPLINK program's data and a C function's address is its
+    descriptor's.
+  - `m_libcsetjmp-s390x-zos.s`: `VG_MINIMAL_SETJMP`/`LONGJMP` (R4-R15,
+    F8-F15).
+  - `m_syscall.c`: `VG_(do_syscall)` calls LE (read, write, open,
+    mmap through `__moservices`, signals, threads...). The core's common
+    code names Linux's calls, so `vki-scnums-zos.h` takes the s390x Linux
+    numbers and numbers the z/OS-only calls from 1000.
+  - `m_main.c`: an LE `main`; the core stays on LE's stack (no
+    interim stack).
+  - `m_cache.c` (ECAG), `m_machine.c` (STFLE) and `m_debuglog.c` in
+    z/OS clang's HLASM-syntax inline assembly.
+  - `m_signals.c`: the ucontext accessors are placeholders (LE's
+    `mcontext_t` is opaque); `sigframe-s390x-zos.c` will need them.
+
 Next, the z/OS files of coregrind, each from zvex's counterpart:
 
 | File | From zvex |
 |---|---|
-| `m_dispatch/dispatch-s390x-zos.S` (HLASM) | `zvexdisp.s`: the run loop, chain-me, fast table, helper thunk |
-| `m_syscall.c` for z/OS | the core's calls as LE calls |
 | `m_syswrap/syswrap-zos.c`, `syswrap-s390x-zos.c` | `native_service`, the PC/SVC slot, the marker, read/write wrappers |
 | `m_initimg/initimg-zos.c` | `run_program`: `dlopen`, main by name, `CELQMAIN` |
 | `m_aspacemgr/aspacemgr-zos.c` | z/OS storage; no `/proc/self/maps` |
 | `m_sigframe/sigframe-s390x-zos.c` | `run_handler` |
 | `m_debuginfo` on z/OS | function names from PPA1, as zvex's stack traces |
-| `m_libcsetjmp`, `m_trampoline`, `m_machine` | HLASM `setjmp`; hwcaps from STFLE |
+| `m_trampoline`, `m_extension` | the redirect stubs; DFLTCC and the CPACF family natively |
 | `launcher-zos.c` | the `valgrind` script |
 | memcheck's malloc replacement | a DLL loaded into the client, redirected to as zvex replaces |

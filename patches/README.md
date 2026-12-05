@@ -535,11 +535,40 @@ How the pieces fit:
   debug log in HLASM-syntax inline assembly; no fake `/proc` files; no
   vgdb (yet).
 
+Milestone 4, done: memcheck's malloc replacement and stack traces.
+`coregrind/tests/mcbugs.c`'s four planted bugs are found, as on Linux:
+
+```
+==16777970== Invalid read of size 4
+==16777970==    at 0x27FFB378: leaf (in ???)
+==16777970==    by 0x27FFB16F: main (in ???)
+==16777970==  Address 0x500a260338 is 0 bytes after a block of size 40 alloc'd
+==16777970==    at 0x27CB99E8: malloc (in ???)
+==16777970==    by 0x27FFB10B: main (in ???)
+...
+==16777970== 100 bytes in 1 blocks are definitely lost in loss record 1 of 1
+```
+
+- **malloc, calloc, realloc and free** are replaced at LE's entry points
+  (the core's own: one LE environment). The scheduler calls the tool's
+  functions when the guest gets there, and returns to its R7+2 with
+  the result in R3.
+- **The client's blocks are LE's heap's** (`VG_(cli_malloc)` on z/OS),
+  as zvex has them:
+  - LE frees some of them through its own entries;
+  - LE's heap header is right before a block, so the redzone is after
+    it only;
+  - a block given back to LE becomes unseen (defined) again;
+  - a `free` or `realloc` of a block memcheck didn't hand out (LE's
+    own, such as `strdup`'s) goes to LE.
+- **Stack traces walk XPLINK frames** (`m_stacktrace.c`): a function
+  that has made its frame keeps its return address at SP+2072, and its
+  caller's SP is SP plus its DSA size (from its entry marker).
+
 Next, each from zvex's counterpart:
 
 | Piece | From zvex |
 |---|---|
-| memcheck's malloc replacement | redirect malloc, free... to memcheck's, as zvex's intercepts |
 | what services write | the parameter-list marker; read/write wrappers |
 | leak roots | the WSA, LE-kept pointers, thread stacks |
 | threads | `pthread_create` and LE's sync natively, under the big lock |

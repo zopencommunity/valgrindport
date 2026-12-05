@@ -489,20 +489,21 @@ index 485213d..aa40819 100644
     if (regno == 11) { *a = regs->fp; return True; }
  #  elif defined(VGP_mips32_linux) || defined(VGP_nanomips_linux)
 diff --git a/coregrind/m_debuginfo/debuginfo.c b/coregrind/m_debuginfo/debuginfo.c
-index 6f3c281..0f4778f 100644
+index 6f3c281..6b7b9db 100644
 --- a/coregrind/m_debuginfo/debuginfo.c
 +++ b/coregrind/m_debuginfo/debuginfo.c
-@@ -31,7 +31,8 @@
+@@ -31,7 +31,9 @@
  #include "pub_core_basics.h"
  #include "pub_core_vki.h"
  #include "pub_core_threadstate.h"
 -#include "pub_core_debuginfo.h"  /* self */
 +#include "pub_core_debuginfo.h"
-+#include "pub_core_syscall.h"   /* VG_(zos_readable) */  /* self */
++#include "pub_core_syscall.h"   /* VG_(zos_readable) */
++#include "pub_core_syswrap.h"   /* VG_(zos_intercept_name) */  /* self */
  #include "pub_core_debuglog.h"
  #include "pub_core_demangle.h"
  #include "pub_core_libcbase.h"
-@@ -57,7 +58,7 @@
+@@ -57,7 +59,7 @@
  #include "priv_tytypes.h"
  #include "priv_storage.h"
  #include "priv_readdwarf.h"
@@ -511,7 +512,7 @@ index 6f3c281..0f4778f 100644
  # include "priv_readelf.h"
  # include "priv_readdwarf3.h"
  #elif defined(VGO_darwin)
-@@ -837,7 +838,7 @@ void VG_(di_initialise) ( void )
+@@ -837,7 +839,7 @@ void VG_(di_initialise) ( void )
  /*---                                                        ---*/
  /*--------------------------------------------------------------*/
  
@@ -520,7 +521,7 @@ index 6f3c281..0f4778f 100644
  
  /* Helper (indirect) for di_notify_ACHIEVE_ACCEPT_STATE */
  static Bool overlaps_DebugInfoMappings ( const DebugInfoMapping* map1,
-@@ -988,7 +989,7 @@ static ULong di_notify_ACHIEVE_ACCEPT_STATE ( struct _DebugInfo* di )
+@@ -988,7 +990,7 @@ static ULong di_notify_ACHIEVE_ACCEPT_STATE ( struct _DebugInfo* di )
     truncate_DebugInfoMapping_overlaps( di, di->fsm.maps );
  
     /* And acquire new info. */
@@ -529,7 +530,7 @@ index 6f3c281..0f4778f 100644
     ok = ML_(read_elf_object)( di );
     if (ok)
        di->deferred = True;
-@@ -1313,7 +1314,7 @@ ULong VG_(di_notify_mmap)( Addr a, Bool allow_SkFileV, Int use_fd )
+@@ -1313,7 +1315,7 @@ ULong VG_(di_notify_mmap)( Addr a, Bool allow_SkFileV, Int use_fd )
          || defined(VGA_arm) || defined(VGA_arm64) || defined(VGA_riscv64)
     is_rx_map = seg->hasR && seg->hasX && !seg->hasW;
     is_rw_map = seg->hasR && seg->hasW && !seg->hasX;
@@ -538,7 +539,7 @@ index 6f3c281..0f4778f 100644
     is_rx_map = seg->hasR && seg->hasX && !seg->hasW;
     is_rw_map = seg->hasR && seg->hasW;
  #  else
-@@ -1892,7 +1893,7 @@ void VG_(di_notify_pdb_debuginfo)( Int fd_obj, Addr avma_obj,
+@@ -1892,7 +1894,7 @@ void VG_(di_notify_pdb_debuginfo)( Int fd_obj, Addr avma_obj,
     if (pdbname) ML_(dinfo_free)(pdbname);
  }
  
@@ -547,7 +548,7 @@ index 6f3c281..0f4778f 100644
  
  #if defined(VGO_darwin) && DARWIN_VERS >= DARWIN_11_00
  // Special version of VG_(di_notify_mmap) specifically to read debug info from the DYLD Shared Cache (DSC)
-@@ -2310,6 +2311,85 @@ static void sym_name_cache__invalidate ( void ) {
+@@ -2310,6 +2312,112 @@ static void sym_name_cache__invalidate ( void ) {
     Also, the returned string is owned by "somebody else". Callers must
     not free it or modify it. */
  static
@@ -580,25 +581,52 @@ index 6f3c281..0f4778f 100644
 +#define ZOS_N_NAMES 4096
 +static struct { Addr entry; HChar* name; } zos_names[ZOS_N_NAMES];
 +
++/* The entry point of the XPLINK function a is in, or 0: its marker
++   looked for backwards from a, within 64 KB, in pages the core can
++   read (cached) */
++#define ZOS_N_ENTRIES 4096
++static struct { Addr pc, entry; } zos_entries[ZOS_N_ENTRIES];
++
++Addr VG_(zos_entry_of) ( Addr a )
++{
++   static const UChar epm[8] = { 0x00, 0xC3, 0x00, 0xC5, 0x00, 0xC5, 0x00, 0xF1 };
++   UInt h;
++   Addr m, lo, entry = 0;
++   NSegment const* seg;
++   a &= ~(Addr)1;   /* (a stack trace's return addresses are less 1) */
++   h = (UInt)((a >> 1) % ZOS_N_ENTRIES);
++   if (zos_entries[h].pc == a) return zos_entries[h].entry;
++   seg = VG_(am_find_nsegment)(a);
++   if (a >= 0x1000
++       && !(seg && (seg->kind == SkAnonV || seg->kind == SkFileV))) {
++      lo = a > 65536 ? a - 65536 : 0x1000;
++      m = (a - 16) & ~(Addr)1;
++      if (VG_(zos_readable)(m, 8))
++         for (; m >= lo; m -= 2) {
++            if ((m & 4095) == 4094 && !VG_(zos_readable)(m - 4094, 4096))
++               break;   /* (a page it can't read: no marker before it) */
++            if (VG_(memcmp)((const void*)m, epm, 8) == 0) { entry = m + 16; break; }
++         }
++   }
++   zos_entries[h].pc = a;
++   zos_entries[h].entry = entry;
++   return entry;
++}
++
 +static Bool zos_ppa1_name ( Addr a, /*OUT*/const HChar** name,
 +                            /*OUT*/PtrdiffT* offset )
 +{
-+   static const UChar epm[8] = { 0x00, 0xC3, 0x00, 0xC5, 0x00, 0xC5, 0x00, 0xF1 };
-+   NSegment const* seg = VG_(am_find_nsegment)(a);
-+   Addr m, entry = 0, lo;
++   Addr entry;
 +   const UChar* ppa1;
 +   HChar nm[132];
 +   UInt h, off;
-+   if (a < 0x1000 || (seg && (seg->kind == SkAnonV || seg->kind == SkFileV)))
-+      return False;
-+   lo = a > 65536 ? a - 65536 : 0x1000;
-+   m = (a - 16) & ~(Addr)1;
-+   if (!VG_(zos_readable)(m, 8)) return False;
-+   for (; m >= lo; m -= 2) {
-+      if ((m & 4095) == 4094 && !VG_(zos_readable)(m - 4094, 4096))
-+         return False;   /* (a page it can't read: no marker before it) */
-+      if (VG_(memcmp)((const void*)m, epm, 8) == 0) { entry = m + 16; break; }
++   const HChar* in = VG_(zos_intercept_name)(a & ~(Addr)1);
++   if (in) {   /* (malloc, free...: memcheck's, at LE's entries) */
++      *name = in;
++      *offset = 0;
++      return True;
 +   }
++   entry = VG_(zos_entry_of)(a);
 +   if (!entry) return False;
 +   h = (UInt)((entry >> 1) % ZOS_N_NAMES);
 +   if (zos_names[h].entry == entry) {
@@ -633,7 +661,7 @@ index 6f3c281..0f4778f 100644
  Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
                      Bool do_below_main_renaming,
                      DiEpoch ep, Addr a, const HChar** buf,
-@@ -2336,9 +2416,17 @@ Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
+@@ -2336,9 +2444,17 @@ Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
        se->sym_epoch = ep;
        se->sym_avma = a;
        se->isText = findText;
@@ -653,7 +681,7 @@ index 6f3c281..0f4778f 100644
           vg_assert(di->symtab[sno].pri_name);
           se->sym_name = di->symtab[sno].pri_name;
           se->offset = a - di->symtab[sno].avmas.main;
-@@ -2562,7 +2650,7 @@ Vg_FnNameKind VG_(get_fnname_kind) ( const HChar* name )
+@@ -2562,7 +2678,7 @@ Vg_FnNameKind VG_(get_fnname_kind) ( const HChar* name )
        return Vg_FnNameMain;
  
     } else if (
@@ -2177,10 +2205,30 @@ index d28b0b9..780e45d 100644
                              vki_siginfo_t *info )
  {
 diff --git a/coregrind/m_machine.c b/coregrind/m_machine.c
-index 15227ef..a3175eb 100644
+index 15227ef..0511734 100644
 --- a/coregrind/m_machine.c
 +++ b/coregrind/m_machine.c
-@@ -1544,11 +1544,19 @@ Bool VG_(machine_get_hwcaps)( void )
+@@ -113,10 +113,19 @@ void VG_(get_UnwindStartRegs) ( /*OUT*/UnwindStartRegs* regs,
+ #  elif defined(VGA_s390x)
+    regs->r_pc = (ULong)VG_(threads)[tid].arch.vex.guest_IA;
+    regs->r_sp = (ULong)VG_(threads)[tid].arch.vex.guest_SP;
++#  if defined(VGO_zos)
++   /* XPLINK: no frame pointer (the stack pointer, R4, is it), and the
++      return address is R7 */
++   regs->misc.S390X.r_fp
++      = VG_(threads)[tid].arch.vex.guest_r4;
++   regs->misc.S390X.r_lr
++      = VG_(threads)[tid].arch.vex.guest_r7;
++#  else
+    regs->misc.S390X.r_fp
+       = VG_(threads)[tid].arch.vex.guest_FP;
+    regs->misc.S390X.r_lr
+       = VG_(threads)[tid].arch.vex.guest_LR;
++#  endif
+    /* ANDREAS 3 Apr 2019 FIXME r_f0..r_f7: is this correct? */
+    regs->misc.S390X.r_f0
+       = VG_(threads)[tid].arch.vex.guest_v0.w64[0];
+@@ -1544,11 +1553,19 @@ Bool VG_(machine_get_hwcaps)( void )
       /* Get number of double words to store all facilities */
       unsigned long long dummy[1];
  
@@ -2200,7 +2248,7 @@ index 15227ef..a3175eb 100644
       UInt num_dw = r0 + 1;
  
       /* Get the facility bits */
-@@ -1557,10 +1565,16 @@ Bool VG_(machine_get_hwcaps)( void )
+@@ -1557,10 +1574,16 @@ Bool VG_(machine_get_hwcaps)( void )
       for (i = 0; i < num_dw; ++i)
          hoststfle[i] = 0;
  
@@ -2217,7 +2265,7 @@ index 15227ef..a3175eb 100644
  
       va = VexArchS390X;
       vai.endness = VexEndnessBE;
-@@ -2403,7 +2417,7 @@ void* VG_(fnptr_to_fnentry)( void* f )
+@@ -2403,7 +2426,7 @@ void* VG_(fnptr_to_fnentry)( void* f )
  #  if defined(VGP_x86_linux) || defined(VGP_amd64_linux)  \
        || defined(VGP_arm_linux) || defined(VGO_darwin) || defined(VGO_freebsd) \
        || defined(VGP_ppc32_linux) || defined(VGP_ppc64le_linux) \
@@ -2553,10 +2601,18 @@ index 0c43731..b54afc7 100644
        // added in rsponse to BZ 327943
        add_hardwired_spec("ld64.so.1", "index",
 diff --git a/coregrind/m_replacemalloc/replacemalloc_core.c b/coregrind/m_replacemalloc/replacemalloc_core.c
-index 2bef110..39b91ce 100644
+index 2bef110..2d575e8 100644
 --- a/coregrind/m_replacemalloc/replacemalloc_core.c
 +++ b/coregrind/m_replacemalloc/replacemalloc_core.c
-@@ -45,7 +45,7 @@
+@@ -34,6 +34,7 @@
+ #include "pub_core_mallocfree.h"
+ #include "pub_core_options.h"
+ #include "pub_core_replacemalloc.h"
++#include "pub_core_syscall.h"
+ 
+ /*------------------------------------------------------------*/
+ /*--- Command line options                                 ---*/
+@@ -45,7 +46,7 @@
  
  /* DEBUG: print malloc details?  default: NO */
  Bool VG_(clo_trace_malloc)  = False;
@@ -2565,6 +2621,60 @@ index 2bef110..39b91ce 100644
  Bool   VG_(clo_realloc_zero_bytes_frees) = True;
  #else
  Bool   VG_(clo_realloc_zero_bytes_frees) = False;
+@@ -98,6 +99,45 @@ SizeT VG_(malloc_effective_client_redzone_size)(void)
+ /*--- Useful functions                                     ---*/
+ /*------------------------------------------------------------*/
+ 
++#if defined(VGO_zos)
++/* z/OS: the client's blocks are LE's heap's, as zvex has them: LE
++   frees some through its own entries, and LE's heap header is right
++   before a block, so the tool's redzone is after it only (made
++   unaddressable here; LE's storage is otherwise what the tool has not
++   seen, addressable). A block given back to LE is that again. */
++void* VG_(cli_malloc) ( SizeT align, SizeT nbytes )
++{
++   SizeT rz = VG_(tdict).tool_client_redzone_szB;
++   UChar* p;
++   if (align > 16)
++      VG_(core_panic)("z/OS: an allocation aligned past 16 bytes");
++   p = VG_(zos_le_malloc)( nbytes + rz );
++   if (p && rz)
++      VG_TRACK( die_mem_brk, (Addr)p + nbytes, rz );
++   return p;
++}
++
++void* VG_(cli_realloc) ( void* ptr, SizeT nbytes )
++{
++   return VG_(zos_le_realloc)( ptr, nbytes );
++}
++
++void VG_(cli_free) ( void* p )
++{
++   SizeT n = VG_(zos_le_size)( p );
++   if (n)
++      VG_TRACK( new_mem_startup, (Addr)p, n, True, True, False, 0 );
++   VG_(zos_le_free)( p );
++}
++
++SizeT VG_(cli_malloc_usable_size) ( void* p )
++{
++   SizeT n = VG_(zos_le_size)( p );
++   return n > VG_(tdict).tool_client_redzone_szB
++          ? n - VG_(tdict).tool_client_redzone_szB : 0;
++}
++
++#else
+ void* VG_(cli_malloc) ( SizeT align, SizeT nbytes )
+ {
+    // 'align' should be valid (ie. big enough and a power of two) by now.
+@@ -126,6 +166,7 @@ SizeT VG_(cli_malloc_usable_size) ( void* p )
+ {
+    return VG_(arena_malloc_usable_size)(VG_AR_CLIENT, p);
+ }
++#endif
+ 
+ Bool VG_(addr_is_in_block)( Addr a, Addr start, SizeT size, SizeT rz_szB )
+ {
 diff --git a/coregrind/m_scheduler/scheduler.c b/coregrind/m_scheduler/scheduler.c
 index 88f0c58..60fb4ef 100644
 --- a/coregrind/m_scheduler/scheduler.c
@@ -2793,10 +2903,18 @@ index 17069df..cf8cf71 100644
           qtid = tid;    /* directed to us specifically */
  #     endif
 diff --git a/coregrind/m_stacktrace.c b/coregrind/m_stacktrace.c
-index b9cf0e6..346a93e 100644
+index b9cf0e6..9b136fb 100644
 --- a/coregrind/m_stacktrace.c
 +++ b/coregrind/m_stacktrace.c
-@@ -242,7 +242,7 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
+@@ -29,6 +29,7 @@
+ */
+ 
+ #include "pub_core_basics.h"
++#include "pub_core_syscall.h"
+ #include "pub_core_vki.h"
+ #include "pub_core_threadstate.h"
+ #include "pub_core_debuginfo.h"     // XXX: circular dependency
+@@ -242,7 +243,7 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
     /* vg_assert(fp_min <= fp_max);*/
     // On Darwin, this kicks in for pthread-related stack traces, so they're
     // only 1 entry long which is wrong.
@@ -2805,7 +2923,7 @@ index b9cf0e6..346a93e 100644
     if (fp_min + 512 >= fp_max) {
        /* If the stack limits look bogus, don't poke around ... but
           don't bomb out either. */
-@@ -253,7 +253,7 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
+@@ -253,7 +254,7 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
           if the stack limits look bogus.
         */
  #  endif
@@ -2814,7 +2932,7 @@ index b9cf0e6..346a93e 100644
        if (sps) sps[0] = uregs.xsp;
        if (fps) fps[0] = uregs.xbp;
        ips[0] = uregs.xip;
-@@ -589,7 +589,7 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
+@@ -589,7 +590,7 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
     /* vg_assert(fp_min <= fp_max);*/
     // On Darwin, this kicks in for pthread-related stack traces, so they're
     // only 1 entry long which is wrong.
@@ -2823,7 +2941,7 @@ index b9cf0e6..346a93e 100644
     if (fp_min + 256 >= fp_max) {
        /* If the stack limits look bogus, don't poke around ... but
           don't bomb out either. */
-@@ -600,7 +600,7 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
+@@ -600,7 +601,7 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
           if the stack limits look bogus.
         */
  #  endif
@@ -2832,7 +2950,7 @@ index b9cf0e6..346a93e 100644
  
        if (sps) sps[0] = uregs.xsp;
        if (fps) fps[0] = uregs.xbp;
-@@ -1245,12 +1245,12 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
+@@ -1245,12 +1246,12 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
     /* vg_assert(fp_min <= fp_max);*/
     // On Darwin, this kicks in for pthread-related stack traces, so they're
     // only 1 entry long which is wrong.
@@ -2847,16 +2965,79 @@ index b9cf0e6..346a93e 100644
        /* If the stack limits look bogus, don't poke around ... but
           don't bomb out either. */
        if (sps) sps[0] = uregs.sp;
-@@ -1301,7 +1301,7 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
+@@ -1301,7 +1302,70 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
  
  /* ------------------------ s390x ------------------------- */
  
 -#if defined(VGP_s390x_linux)
-+#if (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
++#if defined(VGP_s390x_zos)
++
++/* z/OS: XPLINK has no unwind tables, and needs none. A function's
++   prologue stores its caller's R4-R15 in its new frame (STMG
++   R4,R15,2048-DSA(R4)) and moves R4 down by its DSA size, which its
++   entry marker has (entry-4). So in a function that has made its
++   frame, its return address (the caller's R7) is at SP+2072, and its
++   caller's SP is SP plus its DSA size. Before the frame is made (at
++   the entry, or in a leaf that makes none) the return address is
++   still in R7. A return address points past the call (BASR R7,R6),
++   at its NOP. */
++static UInt xpl_dsa ( Addr entry )
++{
++   return *(const UInt*)(entry - 4) & ~0xFu;
++}
++
++static Bool xpl_frame_made ( Addr entry, Addr pc )
++{
++   const UChar* p = (const UChar*)entry;
++   return p[0] == 0xEB && p[5] == 0x24 && (p[2] >> 4) == 4 && pc >= entry + 10;
++}
++
++UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
++                               /*OUT*/Addr* ips, UInt max_n_ips,
++                               /*OUT*/Addr* sps, /*OUT*/Addr* fps,
++                               const UnwindStartRegs* startRegs,
++                               Addr fp_max_orig )
++{
++   const Int cmrf = VG_(clo_merge_recursive_frames);
++   Addr pc = startRegs->r_pc, sp = startRegs->r_sp, ret, f;
++   Addr fp_max = VG_PGROUNDUP(fp_max_orig);
++   Int i = 1;
++
++   ips[0] = pc;
++   if (sps) sps[0] = sp;
++   if (fps) fps[0] = sp;
++
++   f = VG_(zos_entry_of)(pc);
++   if (f && xpl_frame_made(f, pc) && VG_(zos_readable)(sp + 2072, 8)) {
++      ret = *(const Addr*)(sp + 2072);
++      sp += xpl_dsa(f);
++   } else
++      ret = startRegs->misc.S390X.r_lr;
++
++   while (i < max_n_ips) {
++      Addr g, next;
++      if (!ret || (ret & 1) || ret < 0x1000) break;
++      if (ret > sp && ret < fp_max) break;   /* (main's return, on its stack) */
++      if (sps) sps[i] = sp;
++      if (fps) fps[i] = sp;
++      ips[i++] = ret - 1;   /* (in the call) */
++      RECURSIVE_MERGE(cmrf,ips,i);
++      g = VG_(zos_entry_of)(ret);
++      if (!g || !xpl_dsa(g) || sp >= fp_max
++          || !VG_(zos_readable)(sp + 2072, 8))
++         break;
++      next = *(const Addr*)(sp + 2072);
++      sp += xpl_dsa(g);
++      ret = next;
++   }
++   return i;
++}
++
++#elif defined(VGP_s390x_linux)
  
  UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
                                 /*OUT*/Addr* ips, UInt max_n_ips,
-@@ -1718,7 +1718,7 @@ UInt VG_(get_StackTrace_with_deltas)(
+@@ -1718,7 +1782,7 @@ UInt VG_(get_StackTrace_with_deltas)(
                                         &startRegs,
                                         stack_highest_byte);
  
@@ -2867,10 +3048,10 @@ index b9cf0e6..346a93e 100644
        involving checking syscall arguments. So when processing a syscall just
 diff --git a/coregrind/m_syscall-zos.c b/coregrind/m_syscall-zos.c
 new file mode 100644
-index 0000000..ec86eb1
+index 0000000..acdb923
 --- /dev/null
 +++ b/coregrind/m_syscall-zos.c
-@@ -0,0 +1,886 @@
+@@ -0,0 +1,939 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The core's system calls on z/OS: Linux's, done with LE's.    ---*/
 +/*---                                                 m_syscall-zos.c ---*/
@@ -2909,6 +3090,8 @@ index 0000000..ec86eb1
 +#include "pub_core_debuglog.h"
 +#include "pub_core_libcbase.h"
 +#include "pub_core_syscall.h"
++#include "pub_core_threadstate.h"
++#include "pub_core_scheduler.h"
 +
 +#include <errno.h>
 +#include <fcntl.h>
@@ -3599,6 +3782,57 @@ index 0000000..ec86eb1
 +   }
 +}
 +
++/* LE's heap, natively: the client's blocks are LE's (LE frees some
++   of them through its own entries). The big lock is let go meanwhile:
++   a guest thread may hold LE's heap latch, in translated code. */
++static ThreadId le_heap_enter ( void )
++{
++   ThreadId tid = VG_(running_tid);
++   if (tid != VG_INVALID_THREADID)
++      VG_(release_BigLock)( tid, VgTs_WaitSys, "LE's heap" );
++   return tid;
++}
++
++static void le_heap_leave ( ThreadId tid )
++{
++   if (tid != VG_INVALID_THREADID)
++      VG_(acquire_BigLock)( tid, "LE's heap" );
++}
++
++void* VG_(zos_le_malloc) ( SizeT n )
++{
++   ThreadId tid = le_heap_enter();
++   void* p = malloc(n);
++   le_heap_leave(tid);
++   return p;
++}
++
++void* VG_(zos_le_realloc) ( void* p, SizeT n )
++{
++   ThreadId tid = le_heap_enter();
++   void* q = realloc(p, n);
++   le_heap_leave(tid);
++   return q;
++}
++
++void VG_(zos_le_free) ( void* p )
++{
++   ThreadId tid = le_heap_enter();
++   free(p);
++   le_heap_leave(tid);
++}
++
++/* The length of LE's heap element at p (its header, 16 bytes before
++   it: the segment's address, then the element's length with the
++   header), or 0 */
++SizeT VG_(zos_le_size) ( void* p )
++{
++   const ULong* h = (const ULong*)((Addr)p - 16);
++   if (((Addr)p & 7) || !VG_(zos_readable)((Addr)h, 16)) return 0;
++   if (!h[0] || h[0] > (ULong)h || h[1] < 32 || h[1] >= (1UL << 40)) return 0;
++   return (SizeT)(h[1] - 16);
++}
++
 +/* Can the core read [a, a+n)? (z/OS has no list of what is mapped,
 +   and the core may look at memory it has not seen: a write of it to a
 +   pipe fails with EFAULT where it can't.) */
@@ -4137,10 +4371,10 @@ index 3342ff3..cbc3595 100644
     in_setup_to_restart
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..49a1a0f
+index 0000000..f6217f9
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,565 @@
+@@ -0,0 +1,608 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -4206,6 +4440,7 @@ index 0000000..49a1a0f
 +#include <stdio.h>    /* fflush */
 +#include <stdlib.h>   /* exit */
 +#include <unistd.h>   /* _exit */
++#include "pub_core_replacemalloc.h"
 +
 +/* VG_(zos_native_call)(entry, regs): dispatch-s390x-zos.s */
 +extern void VG_(zos_native_call) ( ULong entry, ULong* regs );
@@ -4240,6 +4475,7 @@ index 0000000..49a1a0f
 +static UInt stubs[N_STUBS];   /* sorted */
 +static UInt n_stubs;
 +static Addr ent_exit, ent__exit;
++static Addr ent_malloc, ent_calloc, ent_realloc, ent_free;
 +
 +static void find_stubs ( void )
 +{
@@ -4278,8 +4514,29 @@ index 0000000..49a1a0f
 +      entry) */
 +   ent_exit  = ((const ULong*)(void*)ex)[1];
 +   ent__exit = ((const ULong*)(void*)ex_)[1];
++   { void* (*m)(size_t) = malloc;
++     void* (*c)(size_t, size_t) = calloc;
++     void* (*r)(void*, size_t) = realloc;
++     void  (*f)(void*) = free;
++     ent_malloc  = ((const ULong*)(void*)m)[1];
++     ent_calloc  = ((const ULong*)(void*)c)[1];
++     ent_realloc = ((const ULong*)(void*)r)[1];
++     ent_free    = ((const ULong*)(void*)f)[1]; }
 +   VG_(debugLog)(1, "syswrap-zos", "%u callable service stubs; exit at "
 +                 "0x%lx, _exit at 0x%lx\n", n_stubs, ent_exit, ent__exit);
++}
++
++/* The name of the entry the core replaces at a (malloc...), or NULL */
++const HChar* VG_(zos_intercept_name) ( Addr a )
++{
++   if (!a) return NULL;
++   if (a == ent_malloc)  return "malloc";
++   if (a == ent_calloc)  return "calloc";
++   if (a == ent_realloc) return "realloc";
++   if (a == ent_free)    return "free";
++   if (a == ent_exit)    return "exit";
++   if (a == ent__exit)   return "_exit";
++   return NULL;
 +}
 +
 +/* The guest is at ip, which is not translated: a service's stub, or
@@ -4301,6 +4558,26 @@ index 0000000..49a1a0f
 +         VG_(threads)[t].exitreason = VgSrc_ExitProcess;
 +         VG_(threads)[t].os_state.exitcode = code;
 +      }
++      return True;
++   }
++   if (VG_(needs).malloc_replacement
++       && (ip == ent_malloc || ip == ent_calloc || ip == ent_realloc
++           || ip == ent_free)) {
++      /* the tool's (memcheck's: blocks on LE's heap, m_replacemalloc),
++         and back to the guest's caller: XPLINK returns to R7+2 with
++         the result in R3 */
++      ULong r3 = 0;
++      if (ip == ent_malloc)
++         r3 = (ULong)VG_(tdict).tool_malloc( tid, g->guest_r1 );
++      else if (ip == ent_calloc)
++         r3 = (ULong)VG_(tdict).tool_calloc( tid, g->guest_r1, g->guest_r2 );
++      else if (ip == ent_realloc)
++         r3 = (ULong)VG_(tdict).tool_realloc( tid, (void*)g->guest_r1, g->guest_r2 );
++      else
++         VG_(tdict).tool_free( tid, (void*)g->guest_r1 );
++      g->guest_r3 = r3;
++      regs_written( tid, OFF(guest_r3), 8 );
++      g->guest_IA = g->guest_r7 + 2;
 +      return True;
 +   }
 +   if (!is_stub(ip))
@@ -5034,7 +5311,7 @@ index 83bc622..297d2b9 100644
  
  const HChar* VG_(sysnum_string)(Word sysnum)
 diff --git a/coregrind/pub_core_debuginfo.h b/coregrind/pub_core_debuginfo.h
-index 68ffed8..ff67a63 100644
+index 68ffed8..da59653 100644
 --- a/coregrind/pub_core_debuginfo.h
 +++ b/coregrind/pub_core_debuginfo.h
 @@ -60,7 +60,7 @@ extern void VG_(di_initialise) ( void );
@@ -5046,6 +5323,18 @@ index 68ffed8..ff67a63 100644
  extern ULong VG_(di_notify_mmap)( Addr a, Bool allow_SkFileV, Int use_fd );
  
  extern void VG_(di_notify_munmap)( Addr a, SizeT len );
+@@ -256,6 +256,11 @@ Bool VG_(lookup_symbol_SLOW)(DiEpoch ep,
+                              const HChar* sopatt, const HChar* name,
+                              SymAVMAs* avmas);
+ 
++#if defined(VGO_zos)
++/* The entry point of the XPLINK function a is in (by its marker), or 0 */
++extern Addr VG_(zos_entry_of) ( Addr a );
++#endif
++
+ #endif   // __PUB_CORE_DEBUGINFO_H
+ 
+ /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_dispatch.h b/coregrind/pub_core_dispatch.h
 index 368f2bc..eb6ba7f 100644
 --- a/coregrind/pub_core_dispatch.h
@@ -5217,10 +5506,10 @@ index cd4969b..f4fade1 100644
  #endif
     Bool	clo_trace_malloc;
 diff --git a/coregrind/pub_core_syscall.h b/coregrind/pub_core_syscall.h
-index f8a5c3a..fb4a098 100644
+index f8a5c3a..9957cea 100644
 --- a/coregrind/pub_core_syscall.h
 +++ b/coregrind/pub_core_syscall.h
-@@ -126,6 +126,15 @@ extern SysRes VG_(mk_SysRes_SuccessEx)   ( UWord val, UWord valEx );
+@@ -126,6 +126,20 @@ extern SysRes VG_(mk_SysRes_SuccessEx)   ( UWord val, UWord valEx );
  
  extern const HChar* VG_(strerror) ( UWord errnum );
  
@@ -5229,6 +5518,11 @@ index f8a5c3a..fb4a098 100644
 +   with LE's C library */
 +extern SysRes VG_(zos_syscall) ( UWord sysno, UWord a1, UWord a2, UWord a3,
 +                                 UWord a4, UWord a5, UWord a6 );
++/* LE's heap, natively (the client's blocks are LE's) */
++extern void* VG_(zos_le_malloc)  ( SizeT n );
++extern void* VG_(zos_le_realloc) ( void* p, SizeT n );
++extern void  VG_(zos_le_free)    ( void* p );
++extern SizeT VG_(zos_le_size)    ( void* p );
 +/* Can the core read [a, a+n)? (memory it has not seen) */
 +extern Bool VG_(zos_readable) ( Addr a, SizeT n );
 +#endif
@@ -5237,10 +5531,10 @@ index f8a5c3a..fb4a098 100644
  
  /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_syswrap.h b/coregrind/pub_core_syswrap.h
-index 0b6fa5d..5bfeee1 100644
+index 0b6fa5d..95a4c4f 100644
 --- a/coregrind/pub_core_syswrap.h
 +++ b/coregrind/pub_core_syswrap.h
-@@ -111,6 +111,17 @@ extern void fd_before_pp_Error (const Error*);
+@@ -111,6 +111,19 @@ extern void fd_before_pp_Error (const Error*);
  extern void fd_pp_Error (const Error*);
  extern UInt fd_update_extra (const Error*);
  
@@ -5253,6 +5547,8 @@ index 0b6fa5d..5bfeee1 100644
 +extern Bool VG_(zos_service)      ( ThreadId tid, Addr ip );
 +extern Bool VG_(zos_system_insn)  ( ThreadId tid );
 +extern void VG_(zos_svc)          ( ThreadId tid );
++/* The name of the entry the core replaces at a (malloc...), or NULL */
++extern const HChar* VG_(zos_intercept_name) ( Addr a );
 +#endif
 +
  #endif   // __PUB_CORE_SYSWRAP_H
@@ -5699,3 +5995,70 @@ index 8e5a22d..c3faac1 100644
  
     /* Auxiliary primary maps */
     init_auxmap_L1_L2();
+diff --git a/memcheck/mc_malloc_wrappers.c b/memcheck/mc_malloc_wrappers.c
+index 737837d..2c8f06b 100644
+--- a/memcheck/mc_malloc_wrappers.c
++++ b/memcheck/mc_malloc_wrappers.c
+@@ -28,6 +28,10 @@
+ */
+ 
+ #include "pub_tool_basics.h"
++#if defined(VGO_zos)
++#include "pub_core_basics.h"
++#include "pub_core_syscall.h"   /* VG_(zos_le_*) */
++#endif
+ #include "pub_tool_execontext.h"
+ #include "pub_tool_poolalloc.h"
+ #include "pub_tool_hashtable.h"
+@@ -216,9 +220,12 @@ MC_Chunk* create_MC_Chunk ( ThreadId tid, Addr p, SizeT szB,
+       the mc->data field isn't visible to the leak checker.  If memory
+       management is working correctly, any pointer returned by VG_(malloc)
+       should be noaccess as far as the client is concerned. */
++#  if !defined(VGO_zos)   /* (z/OS: memory memcheck has not been told
++                               about, the core's included, is defined) */
+    if (!MC_(check_mem_is_noaccess)( (Addr)mc, sizeof(MC_Chunk), NULL )) {
+       VG_(tool_panic)("create_MC_Chunk: shadow area is accessible");
+    } 
++#  endif
+    return mc;
+ }
+ 
+@@ -524,6 +531,14 @@ void MC_(handle_free) ( ThreadId tid, Addr p, UInt rzB, MC_AllocKind kind )
+ 
+    mc = VG_(HT_remove) ( MC_(malloc_list), (UWord)p );
+    if (mc == NULL) {
++#     if defined(VGO_zos)
++      /* z/OS: a block LE handed out itself (strdup's, LE's own...):
++         LE's to free. (The client's blocks are LE's heap's too.) */
++      if (p && VG_(zos_le_size)((void*)p)) {
++         VG_(zos_le_free)( (void*)p );
++         return;
++      }
++#     endif
+       MC_(record_free_error) ( tid, p );
+    } else {
+       /* check if it is a matching free() / delete / delete [] */
+@@ -603,6 +618,10 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
+    /* Remove the old block */
+    old_mc = VG_(HT_remove) ( MC_(malloc_list), (UWord)p_old );
+    if (old_mc == NULL) {
++#     if defined(VGO_zos)
++      if (VG_(zos_le_size)(p_old))   /* (LE's own block: LE's realloc) */
++         return VG_(zos_le_realloc)( p_old, new_szB );
++#     endif
+       MC_(record_free_error) ( tid, (Addr)p_old );
+       /* We return to the program regardless. */
+       return NULL;
+@@ -824,9 +843,12 @@ void MC_(create_mempool)(Addr pool, UInt rzB, Bool is_zeroed,
+       management is working correctly, anything pointer returned by
+       VG_(malloc) should be noaccess as far as the client is
+       concerned. */
++#  if !defined(VGO_zos)   /* (z/OS: memory memcheck has not been told
++                               about, the core's included, is defined) */
+    if (!MC_(check_mem_is_noaccess)( (Addr)mp, sizeof(MC_Mempool), NULL )) {
+       VG_(tool_panic)("MC_(create_mempool): shadow area is accessible");
+    } 
++#  endif
+ 
+    VG_(HT_add_node)( MC_(mempool_list), mp );
+ }

@@ -63,6 +63,7 @@ m_xtree.c
 m_xtmemory.c
 m_aspacehl.c
 m_aspacemgr/aspacemgr-common.c
+m_aspacemgr/aspacemgr-linux.c
 m_aspacemgr/aspacemgr-segnames.c
 m_debuginfo/misc.c
 m_debuginfo/d3basics.c

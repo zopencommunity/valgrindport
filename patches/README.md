@@ -458,10 +458,19 @@ Milestone 2, done: the core and memcheck link and start.
 - `coregrind/build.sh VALGRIND_TREE` builds `memcheck-s390x-zos` from
   coregrind's common files, `m_main.c`, memcheck's own sources and VEX,
   with no unresolved symbols.
-- It runs as far as the address-space manager (`--version`, `-d`
-  logging, the command line, the stack checks). Each piece with no z/OS
-  implementation yet stops it with a panic naming itself:
-  `coregrind/zos-todo.c` holds them, 54 now, most in the aspacemgr.
+- Start-up runs as far as loading the client
+  (`VG_(ii_create_image)`): the address-space manager, the memory
+  manager, hardware and cache detection, the command line. Each piece
+  with no z/OS implementation yet stops it with a panic naming itself:
+  `coregrind/zos-todo.c` holds them (16 now).
+- The address-space manager is Linux's (`aspacemgr-linux.c`) with
+  z/OS branches: no `/proc/self/maps` (the segments are what valgrind
+  maps and sees the client map), the whole 64-bit space for the
+  segments, and anonymous maps where z/OS puts them (`__moservices`
+  takes no address; it needs a dump priority, or it fails with
+  EINVAL).
+- The environment is LE's ASCII table (`__EnvnA()`; the plain
+  `environ` symbol is EBCDIC).
 - z/OS pieces written:
   - `m_dispatch/dispatch-s390x-zos.s` (HLASM, from `zvexdisp.s`): the
     run loop, the continuation points, the fast-cache lookup with

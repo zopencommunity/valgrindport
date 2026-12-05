@@ -99,6 +99,279 @@ index 95473ff..a3ae909 100644
     Int i;
     HChar tmp[64];    // large enough
     for (i = 0; i < nbuf; i++) buf[i] = 0;
+diff --git a/coregrind/m_aspacemgr/aspacemgr-linux.c b/coregrind/m_aspacemgr/aspacemgr-linux.c
+index 4bc27fe..3f114ae 100644
+--- a/coregrind/m_aspacemgr/aspacemgr-linux.c
++++ b/coregrind/m_aspacemgr/aspacemgr-linux.c
+@@ -30,7 +30,7 @@
+    The GNU General Public License is contained in the file COPYING.
+ */
+ 
+-#if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ /* *************************************************************
+    DO NOT INCLUDE ANY OTHER FILES HERE.
+@@ -298,7 +298,7 @@ static NSegment nsegments[VG_N_SEGMENTS];
+ static Int      nsegments_used = 0;
+ 
+ /* bookkeeping for madvise() guard pages, bug 514297 */
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ static UInt     VG_N_GUARDS;
+ static Addr     *guardpages;
+ static Int      nguardpages_used = 0;
+@@ -311,7 +311,7 @@ static Int      nguardpages_used = 0;
+ 
+ 
+ Addr VG_(clo_aspacem_minAddr)
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    = (Addr) 0x04000000; // 64M
+ #elif defined(VGO_darwin)
+ # if VG_WORDSIZE == 4
+@@ -476,7 +476,7 @@ static void show_nsegment ( Int logLevel, Int segNo, const NSegment* seg )
+    show_len_concisely(len_buf, seg->start, seg->end);
+    const char *tail = "";
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    tail = seg->hasGuardPages ? " (G)" : " (g)";
+ #endif
+ 
+@@ -688,7 +688,7 @@ static Bool maybe_merge_nsegments ( NSegment* s1, const NSegment* s2 )
+ 
+       case SkFree:
+          s1->end = s2->end;
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+          s1->hasGuardPages |= s2->hasGuardPages;
+ #endif
+          return True;
+@@ -698,7 +698,7 @@ static Bool maybe_merge_nsegments ( NSegment* s1, const NSegment* s2 )
+              && s1->hasX == s2->hasX && s1->isCH == s2->isCH) {
+             s1->end = s2->end;
+             s1->hasT |= s2->hasT;
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+             s1->hasGuardPages |= s2->hasGuardPages;
+ #endif
+             return True;
+@@ -713,7 +713,7 @@ static Bool maybe_merge_nsegments ( NSegment* s1, const NSegment* s2 )
+                               + ((ULong)s2->start) - ((ULong)s1->start) ) {
+             s1->end = s2->end;
+             s1->hasT |= s2->hasT;
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+             s1->hasGuardPages |= s2->hasGuardPages;
+ #endif
+             ML_(am_dec_refcount)(s1->fnIdx);
+@@ -727,7 +727,7 @@ static Bool maybe_merge_nsegments ( NSegment* s1, const NSegment* s2 )
+       case SkResvn:
+          if (s1->smode == SmFixed && s2->smode == SmFixed) {
+             s1->end = s2->end;
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+             s1->hasGuardPages |= s2->hasGuardPages;
+ #endif
+             return True;
+@@ -911,7 +911,7 @@ static void sync_check_mapping_callback ( Addr addr, SizeT len, UInt prot,
+ #endif
+ 
+       /* Consider other reasons to not compare dev/inode */
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+       /* bproc does some godawful hack on /dev/zero at process
+          migration, which changes the name of it, and its dev & ino */
+       if (filename && 0==VG_(strcmp)(filename, "/dev/zero (deleted)"))
+@@ -1098,7 +1098,7 @@ void ML_(am_do_sanity_check)( void )
+ Bool is_guarded_segment( Int );
+ Bool is_guarded_interval( Addr, Addr );
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ static void guard_page_install ( Addr addr ) {
+    /* Note that this only installs guard pages into the
+       guardpages array.  But it doesn't flag hasGuardPages
+@@ -1520,7 +1520,7 @@ Bool is_valid_for( UInt kinds, Addr start, SizeT len, UInt prot )
+ {
+    Int  i, iLo, iHi;
+    Bool needR, needW, needX;
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    Bool needGuardPageCheck = False;
+ #endif
+ 
+@@ -1553,7 +1553,7 @@ Bool is_valid_for( UInt kinds, Addr start, SizeT len, UInt prot )
+            && (needW ? nsegments[i].hasW : True)
+            && (needX ? nsegments[i].hasX : True) ) {
+          /* ok */
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+            if ( ( nsegments[i].hasGuardPages )
+                 && (prot != VKI_PROT_NONE) ) {
+               needGuardPageCheck = True;
+@@ -1564,7 +1564,7 @@ Bool is_valid_for( UInt kinds, Addr start, SizeT len, UInt prot )
+       }
+    }
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    if (needGuardPageCheck && VG_(is_guarded)(start)) {
+       return False;
+    }
+@@ -1719,7 +1719,7 @@ static void split_nsegment_at ( Addr a )
+ 
+    ML_(am_inc_refcount)(nsegments[i].fnIdx);
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    nsegments[i].hasGuardPages = is_guarded_segment(i);
+    nsegments[i+1].hasGuardPages = is_guarded_segment(i+1);
+ #endif
+@@ -1843,7 +1843,7 @@ static void init_nsegment ( /*OUT*/NSegment* seg )
+    seg->isFF     = False;
+    seg->ignore_offset = False;
+ #endif
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    seg->hasGuardPages = False;
+ #endif
+ 
+@@ -2176,6 +2176,21 @@ Addr VG_(am_startup) ( Addr sp_at_startup )
+    suggested_clstack_end = (Addr) 0x57ff0000 - 1; // 64kB below V's text
+ #  endif
+ 
++   // --- z/OS ---------------------------------------------
++#elif defined(VGO_zos)
++
++   /* z/OS places storage itself (__moservices, LE's heap and stacks:
++      above the bar, anywhere in the address space) and maps nothing at
++      a fixed address: the whole space is the segments', and the
++      advisory only shapes the array (the float maps below take the
++      address z/OS gives). The client's stack is LE's, so the suggested
++      end is only nominal. */
++   aspacem_minAddr = VG_PGROUNDUP(aspacem_minAddr);
++   aspacem_maxAddr = Addr_MAX;
++   aspacem_cStart  = aspacem_minAddr;
++   aspacem_vStart  = (Addr)0x4000000000000000ULL;
++   suggested_clstack_end = VG_PGROUNDDN( sp_at_startup ) - 1;
++
+    // --- Linux --------------------------------------------
+ #else
+ 
+@@ -2275,7 +2290,7 @@ Addr VG_(am_startup) ( Addr sp_at_startup )
+ 
+    VG_(am_show_nsegments)(2, "With contents of /proc/self/maps");
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    /* With glibc upstream commit a6fbe36b7f31 and others, on x86_64,
+       a new madvise(MADV_GUARD_INSTALL ... ) guard page is installed for
+       each new thread. In the future, MADV_GUARD_INSTALL is likely to
+@@ -2753,7 +2768,7 @@ Bool VG_(am_notify_mprotect)( Addr start, SizeT len, UInt prot )
+ }
+ 
+ /* Notifiy aspacem about madvise(MADV_GUARD_INSTALL), bug 514297 */
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ Bool VG_(am_notify_madv_guard)( Addr start, SizeT len, Bool install )
+ {
+    aspacem_assert(VG_IS_PAGE_ALIGNED(start));
+@@ -2829,7 +2844,7 @@ Bool VG_(am_notify_munmap)( Addr start, SizeT len )
+    add_segment( &seg );
+ 
+    /* Unmapping drops guard pages (if present) */
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+       guard_pages_remove( start, len, False );
+ #endif
+ 
+@@ -3048,6 +3063,9 @@ static SysRes am_mmap_anon_float_client ( SizeT length, Int prot, Bool isCH )
+           );
+    if (sr_isError(sres))
+       return sres;
++#  if defined(VGO_zos)
++   advised = sr_Res(sres);   /* (z/OS puts it where it likes) */
++#  endif
+ 
+    if (sr_Res(sres) != advised) {
+       /* I don't think this can happen.  It means the kernel made a
+@@ -3150,8 +3168,11 @@ SysRes VG_(am_mmap_anon_float_valgrind)( SizeT length )
+ #endif
+    if (sr_isError(sres))
+       return sres;
++#  if defined(VGO_zos)
++   advised = sr_Res(sres);   /* (z/OS puts it where it likes) */
++#  endif
+ 
+-#if defined(VGO_linux) && !defined(ENABLE_INNER)
++#if (defined(VGO_linux) || defined(VGO_zos)) && !defined(ENABLE_INNER)
+    /* Doing the check only in linux not inner, as the below
+       check can fail when the kludge above has been used. */
+    if (sr_Res(sres) != advised) {
+@@ -3231,6 +3252,9 @@ static SysRes VG_(am_mmap_file_float_valgrind_flags) ( SizeT length, UInt prot,
+    /* We have been advised that the mapping is allowable at the
+       specified address.  So hand it off to the kernel, and propagate
+       any resulting failure immediately. */
++#  if defined(VGO_zos)
++   flags &= ~VKI_MAP_FIXED;
++#  endif
+    sres = VG_(am_do_mmap_NO_NOTIFY)( 
+              advised, length, prot, 
+              flags,
+@@ -3238,6 +3262,9 @@ static SysRes VG_(am_mmap_file_float_valgrind_flags) ( SizeT length, UInt prot,
+           );
+    if (sr_isError(sres))
+       return sres;
++#  if defined(VGO_zos)
++   advised = sr_Res(sres);   /* (z/OS puts it where it likes) */
++#  endif
+ 
+    if (sr_Res(sres) != advised) {
+       /* I don't think this can happen.  It means the kernel made a
+@@ -3773,7 +3800,7 @@ Bool VG_(am_relocate_nooverlap_client)( /*OUT*/Bool* need_discard,
+ #endif // HAVE_MREMAP
+ 
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ 
+ /*-----------------------------------------------------------------*/
+ /*---                                                           ---*/
+@@ -3928,6 +3955,14 @@ static void parse_procselfmaps (
+ 
+    foffset = ino = 0; /* keep gcc-4.1.0 happy */
+ 
++#  if defined(VGO_zos)
++   /* z/OS has no /proc/self/maps, and no list of what is mapped: the
++      segments are what valgrind maps and what it sees the client map
++      (address space it has not seen stays SkFree; memcheck takes it as
++      addressable and defined) */
++   return;
++#  endif
++
+    read_procselfmaps_into_buf();
+ 
+    aspacem_assert('\0' != procmap_buf[0] && 0 != buf_n_tot);
+@@ -4101,7 +4136,7 @@ static void parse_procselfmaps (
+    if (record_gap && gapStart < Addr_MAX)
+       (*record_gap) ( gapStart, Addr_MAX - gapStart + 1 );
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    // Iterate over guard pages
+    for (i = 0; i<nguardpages_used; i++) {
+       // Check if every guard page in V's evidence has respective
+@@ -5322,7 +5357,7 @@ Bool VG_(am_search_for_new_segment)(Addr *addr, SizeT *size, UInt *prot)
+ 
+ /*------END-procmaps-parser-for-Solaris--------------------------*/
+ 
+-#endif // defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#endif // (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ /*--------------------------------------------------------------------*/
+ /*--- end                                                          ---*/
 diff --git a/coregrind/m_aspacemgr/priv_aspacemgr.h b/coregrind/m_aspacemgr/priv_aspacemgr.h
 index e64ae5e..87a3949 100644
 --- a/coregrind/m_aspacemgr/priv_aspacemgr.h
@@ -1459,7 +1732,7 @@ index 15227ef..a3175eb 100644
        || defined(VGP_x86_solaris) || defined(VGP_amd64_solaris) \
        || defined(VGP_nanomips_linux) || defined(VGP_riscv64_linux)
 diff --git a/coregrind/m_main.c b/coregrind/m_main.c
-index 9a6bf04..209c02d 100644
+index 9a6bf04..7102d54 100644
 --- a/coregrind/m_main.c
 +++ b/coregrind/m_main.c
 @@ -124,7 +124,7 @@ static void usage_NORETURN ( int need_help )
@@ -1609,7 +1882,7 @@ index 9a6bf04..209c02d 100644
  /*
      This is the canonical entry point, usually the first thing in the text
      segment. Most registers' values are unspecified, except for:
-@@ -3227,6 +3233,42 @@ void _start_in_C_linux ( UWord* pArgc )
+@@ -3227,6 +3233,44 @@ void _start_in_C_linux ( UWord* pArgc )
  }
  
  
@@ -1624,7 +1897,9 @@ index 9a6bf04..209c02d 100644
 +   there is no _start here, and none of the gcc helpers Linux needs.
 +   The stack is LE's (XPLINK's R4, biased by 2048). */
 +#include "pub_core_dispatch.h"
-+extern char **environ;
++/* LE's environment table in ASCII (stdlib.h's environ is a macro for
++   __EnvnA() in an ASCII compile; the plain environ symbol is EBCDIC) */
++extern char ***__EnvnA(void);
 +extern ULong s390_host_zos_helper_thunk;   /* VEX/priv/host_s390_defs.c */
 +
 +HChar* VG_(disp_cp_zos)[6];
@@ -1644,7 +1919,7 @@ index 9a6bf04..209c02d 100644
 +   VG_(memset)( &the_iifii, 0, sizeof(the_iifii) );
 +   the_iicii.sp_at_startup = (Addr)r4 + 2048;
 +
-+   r = valgrind_main( (Int)argc, (HChar **)argv, (HChar **)environ );
++   r = valgrind_main( (Int)argc, (HChar **)argv, (HChar **)*__EnvnA() );
 +   /* NOTREACHED */
 +   VG_(exit)(r);
 +}
@@ -2002,18 +2277,19 @@ index b9cf0e6..346a93e 100644
        thread cancellation.  This breaks various suppressions and regtests
        involving checking syscall arguments. So when processing a syscall just
 diff --git a/coregrind/m_syscall.c b/coregrind/m_syscall.c
-index eb7d6ee..c73176d 100644
+index eb7d6ee..f5fe94e 100644
 --- a/coregrind/m_syscall.c
 +++ b/coregrind/m_syscall.c
-@@ -30,6 +30,7 @@
+@@ -30,6 +30,8 @@
  #include "pub_core_libcassert.h"
  #include "pub_core_vki.h"
  #include "pub_core_vkiscnums.h"
 +#include "pub_core_libcbase.h"
++#include "pub_core_debuglog.h"
  #include "pub_core_syscall.h"
  
  /* ---------------------------------------------------------------------
-@@ -85,7 +86,7 @@ SysRes VG_(mk_SysRes_SuccessEx) ( UWord res, UWord resEx ) {
+@@ -85,7 +87,7 @@ SysRes VG_(mk_SysRes_SuccessEx) ( UWord res, UWord resEx ) {
  }
  
  
@@ -2022,7 +2298,7 @@ index eb7d6ee..c73176d 100644
        && !defined(VGP_mips32_linux) && !defined(VGP_mips64_linux)
  
  /*
-@@ -967,6 +968,150 @@ asm(".private_extern _do_syscall_mach_WRK\n"
+@@ -967,6 +969,157 @@ asm(".private_extern _do_syscall_mach_WRK\n"
      "        retq                     \n"
      );
  
@@ -2067,12 +2343,19 @@ index eb7d6ee..c73176d 100644
 +      __mopl_t mopl;
 +      void *p = NULL;
 +      Int i;
-+      if (flags & VKI_MAP_FIXED)
-+         return VG_(mk_SysRes_Error)( VKI_ENOMEM );   /* (z/OS chooses where) */
++      /* z/OS chooses where, MAP_FIXED or not: the aspacemgr takes the
++         address it gets (aspacemgr-linux.c, VGO_zos), and a caller
++         that needs its own address finds it elsewhere */
 +      memset(&mopl, 0, sizeof(mopl));
 +      mopl.__moplrequestsize = (len + 0xFFFFF) >> 20;   /* in megabytes */
-+      if (__moservices(__MO_GETSTOR, sizeof(mopl), &mopl, &p) != 0 || !p)
++      mopl.__mopldumppriority = __MO_DUMP_PRIORITY_HEAP;   /* (EINVAL without one) */
++      if (prot & VKI_PROT_EXEC)
++         mopl.__moplgetstorflags = __MOPL_EXECUTABLE;   /* the translations */
++      if (__moservices(__MO_GETSTOR, sizeof(mopl), &mopl, &p) != 0 || !p) {
++         VG_(debugLog)(1, "syscall", "zos_mmap: __moservices %lu MB: errno %d\n",
++                       (unsigned long)mopl.__moplrequestsize, *__errno());
 +         return VG_(mk_SysRes_Error)( VKI_ENOMEM );
++      }
 +      memset(p, 0, len);   /* (as anonymous memory is) */
 +      for (i = 0; i < ZOS_MO_MAX && zos_mo[i].a; i++) ;
 +      if (i < ZOS_MO_MAX) { zos_mo[i].a = (Addr)p; zos_mo[i].len = len; }
@@ -2173,7 +2456,7 @@ index eb7d6ee..c73176d 100644
  #elif defined(VGP_s390x_linux)
  
  static UWord do_syscall_WRK (
-@@ -1316,6 +1461,10 @@ SysRes VG_(do_syscall) ( UWord sysno, RegWord a1, RegWord a2, RegWord a3,
+@@ -1316,6 +1469,10 @@ SysRes VG_(do_syscall) ( UWord sysno, RegWord a1, RegWord a2, RegWord a3,
     }
     return VG_(mk_SysRes_amd64_darwin)( scclass, err ? True : False, wHI, wLO );
    
@@ -2892,10 +3175,10 @@ index 45626eb..db62a08 100644
  #endif
 diff --git a/coregrind/zos-todo.c b/coregrind/zos-todo.c
 new file mode 100644
-index 0000000..26ec221
+index 0000000..2b487d6
 --- /dev/null
 +++ b/coregrind/zos-todo.c
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,194 @@
 +/*--------------------------------------------------------------------*/
 +/*--- z/OS: what the core has no z/OS implementation of yet.        ---*/
 +/*---                                                    zos-todo.c ---*/
@@ -2954,190 +3237,36 @@ index 0000000..26ec221
 +
 +/* --- aspacemgr --- */
 +
-+Bool VG_(am_is_valid_for_client_or_free_or_resvn)( Addr start, SizeT len, UInt prot )
-+{
-+   ZOS_TODO("VG_(am_is_valid_for_client_or_free_or_resvn)");
-+   return False;
-+}
 +
-+const NSegment *VG_(am_extend_into_adjacent_reservation_client)
-+   ( Addr addr, SSizeT delta, /*OUT*/Bool *overflow )
-+{
-+   ZOS_TODO("VG_(am_extend_into_adjacent_reservation_client)");
-+   return NULL;
-+}
 +
-+void ML_(am_do_sanity_check)(void)
-+{
-+   ZOS_TODO("ML_(am_do_sanity_check)");
-+}
 +
-+Bool VG_(am_addr_is_in_extensible_client_stack)(Addr addr)
-+{
-+   ZOS_TODO("VG_(am_addr_is_in_extensible_client_stack)");
-+   return (Bool)0;
-+}
 +
-+Bool VG_(am_change_ownership_v_to_c)(Addr start, SizeT len)
-+{
-+   ZOS_TODO("VG_(am_change_ownership_v_to_c)");
-+   return (Bool)0;
-+}
 +
-+Bool VG_(am_do_sync_check)(const HChar* fn, const HChar* file, Int line)
-+{
-+   ZOS_TODO("VG_(am_do_sync_check)");
-+   return (Bool)0;
-+}
 +
-+NSegment const * VG_(am_find_nsegment)(Addr a)
-+{
-+   ZOS_TODO("VG_(am_find_nsegment)");
-+   return (NSegment const *)0;
-+}
 +
-+Addr VG_(am_get_advisory)(const MapRequest* req, Bool forClient, /*OUT*/Bool* ok)
-+{
-+   ZOS_TODO("VG_(am_get_advisory)");
-+   return (Addr)0;
-+}
 +
-+Addr VG_(am_get_advisory_client_simple)(Addr start, SizeT len, /*OUT*/Bool* ok)
-+{
-+   ZOS_TODO("VG_(am_get_advisory_client_simple)");
-+   return (Addr)0;
-+}
 +
-+ULong VG_(am_get_anonsize_total)(void)
-+{
-+   ZOS_TODO("VG_(am_get_anonsize_total)");
-+   return (ULong)0;
-+}
 +
-+const HChar* VG_(am_get_filename)(NSegment const *)
-+{
-+   ZOS_TODO("VG_(am_get_filename)");
-+   return (const HChar*)0;
-+}
 +
-+Int VG_(am_get_segment_starts)(UInt kind_mask, Addr* starts, Int nStarts)
-+{
-+   ZOS_TODO("VG_(am_get_segment_starts)");
-+   return (Int)0;
-+}
 +
-+Bool VG_(am_is_valid_for_aspacem_minAddr)(Addr addr, const HChar **errmsg)
-+{
-+   ZOS_TODO("VG_(am_is_valid_for_aspacem_minAddr)");
-+   return (Bool)0;
-+}
 +
-+Bool VG_(am_is_valid_for_client)(Addr start, SizeT len, UInt prot)
-+{
-+   ZOS_TODO("VG_(am_is_valid_for_client)");
-+   return (Bool)0;
-+}
 +
-+Bool VG_(am_is_valid_for_valgrind)(Addr start, SizeT len, UInt prot)
-+{
-+   ZOS_TODO("VG_(am_is_valid_for_valgrind)");
-+   return (Bool)0;
-+}
 +
-+SysRes VG_(am_mmap_anon_float_valgrind)(SizeT cszB)
-+{
-+   ZOS_TODO("VG_(am_mmap_anon_float_valgrind)");
-+   return VG_(mk_SysRes_Error)(VKI_ENOSYS);
-+}
 +
-+SysRes VG_(am_mmap_client_heap)(SizeT length, Int prot)
-+{
-+   ZOS_TODO("VG_(am_mmap_client_heap)");
-+   return VG_(mk_SysRes_Error)(VKI_ENOSYS);
-+}
 +
-+SysRes VG_(am_munmap_client)(/*OUT*/Bool* need_discard, Addr start, SizeT length)
-+{
-+   ZOS_TODO("VG_(am_munmap_client)");
-+   return VG_(mk_SysRes_Error)(VKI_ENOSYS);
-+}
 +
-+SysRes VG_(am_munmap_valgrind)(Addr start, SizeT length)
-+{
-+   ZOS_TODO("VG_(am_munmap_valgrind)");
-+   return VG_(mk_SysRes_Error)(VKI_ENOSYS);
-+}
 +
-+NSegment const* VG_(am_next_nsegment)(const NSegment* here, Bool fwds)
-+{
-+   ZOS_TODO("VG_(am_next_nsegment)");
-+   return (NSegment const*)0;
-+}
 +
-+Bool VG_(am_notify_client_mmap)(Addr a, SizeT len, UInt prot, UInt flags, Int fd, Off64T offset)
-+{
-+   ZOS_TODO("VG_(am_notify_client_mmap)");
-+   return (Bool)0;
-+}
 +
-+Bool VG_(am_notify_client_shmat)(Addr a, SizeT len, UInt prot)
-+{
-+   ZOS_TODO("VG_(am_notify_client_shmat)");
-+   return (Bool)0;
-+}
 +
-+Bool VG_(am_notify_madv_guard)(Addr start, SizeT len, Bool install)
-+{
-+   ZOS_TODO("VG_(am_notify_madv_guard)");
-+   return (Bool)0;
-+}
 +
-+Bool VG_(am_notify_mprotect)(Addr start, SizeT len, UInt prot)
-+{
-+   ZOS_TODO("VG_(am_notify_mprotect)");
-+   return (Bool)0;
-+}
 +
-+Bool VG_(am_notify_munmap)(Addr start, SizeT len)
-+{
-+   ZOS_TODO("VG_(am_notify_munmap)");
-+   return (Bool)0;
-+}
 +
-+void VG_(am_set_segment_hasT)(Addr addr)
-+{
-+   ZOS_TODO("VG_(am_set_segment_hasT)");
-+}
 +
-+SysRes VG_(am_shadow_alloc)(SizeT size)
-+{
-+   ZOS_TODO("VG_(am_shadow_alloc)");
-+   return VG_(mk_SysRes_Error)(VKI_ENOSYS);
-+}
 +
-+SysRes VG_(am_shared_mmap_file_float_valgrind)(SizeT length, UInt prot, Int fd, Off64T offset)
-+{
-+   ZOS_TODO("VG_(am_shared_mmap_file_float_valgrind)");
-+   return VG_(mk_SysRes_Error)(VKI_ENOSYS);
-+}
 +
-+void VG_(am_show_nsegments)(Int logLevel, const HChar* who)
-+{
-+   ZOS_TODO("VG_(am_show_nsegments)");
-+}
 +
-+Addr VG_(am_startup)(Addr sp_at_startup)
-+{
-+   ZOS_TODO("VG_(am_startup)");
-+   return (Addr)0;
-+}
 +
-+Addr VG_(clo_aspacem_minAddr);
-+Bool VG_(is_guarded)(Addr addr)
-+{
-+   ZOS_TODO("VG_(is_guarded)");
-+   return (Bool)0;
-+}
 +
 +
 +/* --- initimg --- */

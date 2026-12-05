@@ -4371,10 +4371,10 @@ index 3342ff3..cbc3595 100644
     in_setup_to_restart
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..f6217f9
+index 0000000..e8fb7bc
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,612 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -4587,10 +4587,12 @@ index 0000000..f6217f9
 +   VG_(debugLog)(2, "syswrap-zos", "service 0x%lx R1 0x%llx\n", ip, regs[1]);
 +   /* (it may wait: the big lock is let go meanwhile, as for a system
 +      call) */
++   VG_TRACK( zos_native_pre, tid, regs );
 +   VG_(release_BigLock)( tid, VgTs_WaitSys, "VG_(zos_service)" );
 +   VG_(zos_native_call)( (ULong)ip, regs );
 +   VG_(acquire_BigLock)( tid, "VG_(zos_service)" );
 +   vg_assert(tst->status == VgTs_Runnable);
++   VG_TRACK( zos_native_post, tid );
 +
 +   g->guest_r0  = regs[0];
 +   g->guest_r1  = regs[1];
@@ -4757,10 +4759,12 @@ index 0000000..f6217f9
 +
 +   d = s->desc;   /* (a function pointer is a descriptor's address) */
 +   fn = (void (*)(void))d;
++   VG_TRACK( zos_native_pre, tid, s->regs );
 +   VG_(release_BigLock)( tid, VgTs_WaitSys, "native_insn" );
 +   fn();
 +   VG_(acquire_BigLock)( tid, "native_insn" );
 +   vg_assert(tst->status == VgTs_Runnable);
++   VG_TRACK( zos_native_post, tid );
 +
 +   VG_(memcpy)( &g->guest_r0, s->regs, 16 * sizeof(ULong) );
 +   regs_written( tid, OFF(guest_r0), 16 * 8 );
@@ -5124,6 +5128,22 @@ index 0000000..f3e2b51
 +/*--------------------------------------------------------------------*/
 +/*--- end                                                          ---*/
 +/*--------------------------------------------------------------------*/
+diff --git a/coregrind/m_tooliface.c b/coregrind/m_tooliface.c
+index 1362cd1..b7587eb 100644
+--- a/coregrind/m_tooliface.c
++++ b/coregrind/m_tooliface.c
+@@ -465,6 +465,11 @@ DEF0(track_copy_reg_to_mem,       CorePart, ThreadId, PtrdiffT, Addr, SizeT)
+ 
+ DEF0(track_post_reg_write_clientcall_return, ThreadId, PtrdiffT, SizeT, Addr)
+ 
++#if defined(VGO_zos)
++DEF0(track_zos_native_pre,        ThreadId, const ULong*)
++DEF0(track_zos_native_post,       ThreadId)
++#endif
++
+ DEF0(track_start_client_code,     ThreadId, ULong)
+ DEF0(track_stop_client_code,      ThreadId, ULong)
+ 
 diff --git a/coregrind/m_translate.c b/coregrind/m_translate.c
 index 4f1c287..c2a43d1 100644
 --- a/coregrind/m_translate.c
@@ -5554,6 +5574,24 @@ index 0b6fa5d..95a4c4f 100644
  #endif   // __PUB_CORE_SYSWRAP_H
  
  /*--------------------------------------------------------------------*/
+diff --git a/coregrind/pub_core_tooliface.h b/coregrind/pub_core_tooliface.h
+index 069e603..b79d4d0 100644
+--- a/coregrind/pub_core_tooliface.h
++++ b/coregrind/pub_core_tooliface.h
+@@ -245,6 +245,13 @@ typedef struct {
+    void (*track_copy_mem_to_reg)(CorePart, ThreadId, Addr, PtrdiffT, SizeT);
+    void (*track_copy_reg_to_mem)(CorePart, ThreadId, PtrdiffT, Addr, SizeT);
+ 
++#  if defined(VGO_zos)
++   /* z/OS: before and after native code runs for the guest (a callable
++      service, PC, SVC): what it writes, the core does not see */
++   void (*track_zos_native_pre) (ThreadId, const ULong*);
++   void (*track_zos_native_post)(ThreadId);
++#  endif
++
+    void (*track_start_client_code)(ThreadId, ULong);
+    void (*track_stop_client_code) (ThreadId, ULong);
+ 
 diff --git a/coregrind/pub_core_trampoline.h b/coregrind/pub_core_trampoline.h
 index 67875ff..5bb31f3 100644
 --- a/coregrind/pub_core_trampoline.h
@@ -5891,6 +5929,25 @@ index e2cbac4..b86aece 100644
  #define VG_WRAP_THREAD_FUNCTION_LIBC_AND_LIBPTHREAD
  #else
  #  error "Unknown platform"
+diff --git a/include/pub_tool_tooliface.h b/include/pub_tool_tooliface.h
+index 01cefa6..520250d 100644
+--- a/include/pub_tool_tooliface.h
++++ b/include/pub_tool_tooliface.h
+@@ -635,6 +635,14 @@ void VG_(track_post_reg_write)(void(*f)(CorePart part, ThreadId tid,
+                                         PtrdiffT guest_state_offset,
+                                         SizeT size));
+ 
++#if defined(VGO_zos)
++/* z/OS: native code (a callable service, PC, SVC) is about to run for
++   the guest, with its registers regs (R0-R15; R1 is often a parameter
++   list), and has run. The core does not see what it writes. */
++void VG_(track_zos_native_pre) (void(*f)(ThreadId tid, const ULong* regs));
++void VG_(track_zos_native_post)(void(*f)(ThreadId tid));
++#endif
++
+ /* This one is called for malloc() et al if they are replaced by a tool. */
+ void VG_(track_post_reg_write_clientcall_return)(
+       void(*f)(ThreadId tid, PtrdiffT guest_state_offset, SizeT size, Addr f));
 diff --git a/include/pub_tool_vki.h b/include/pub_tool_vki.h
 index 9ca5195..8ac2ffe 100644
 --- a/include/pub_tool_vki.h
@@ -5948,10 +6005,22 @@ index 0000000..31b28da
 +/*--- end                                              vki-scnums-zos.h ---*/
 +/*--------------------------------------------------------------------*/
 diff --git a/memcheck/mc_main.c b/memcheck/mc_main.c
-index 8e5a22d..c3faac1 100644
+index 8e5a22d..d620425 100644
 --- a/memcheck/mc_main.c
 +++ b/memcheck/mc_main.c
-@@ -292,6 +292,16 @@ typedef
+@@ -30,6 +30,11 @@
+ */
+ 
+ #include "pub_tool_basics.h"
++#if defined(VGO_zos)
++#include "pub_core_basics.h"
++#include "pub_core_syscall.h"   /* VG_(zos_readable) */
++#include "pub_core_threadstate.h"
++#endif
+ #include "pub_tool_aspacemgr.h"
+ #include "pub_tool_gdbserver.h"
+ #include "pub_tool_poolalloc.h"
+@@ -292,6 +297,16 @@ typedef
  
  static SecMap sm_distinguished[3];
  
@@ -5968,7 +6037,7 @@ index 8e5a22d..c3faac1 100644
  static INLINE Bool is_distinguished_sm ( SecMap* sm ) {
     return sm >= &sm_distinguished[0] && sm <= &sm_distinguished[2];
  }
-@@ -601,7 +611,7 @@ static AuxMapEnt* find_or_alloc_in_auxmap ( Addr a )
+@@ -601,7 +616,7 @@ static AuxMapEnt* find_or_alloc_in_auxmap ( Addr a )
  
     nyu = (AuxMapEnt*) VG_(OSetGen_AllocNode)( auxmap_L2, sizeof(AuxMapEnt) );
     nyu->base = a;
@@ -5977,7 +6046,7 @@ index 8e5a22d..c3faac1 100644
     VG_(OSetGen_Insert)( auxmap_L2, nyu );
     insert_into_auxmap_L1_at( AUXMAP_L1_INSERT_IX, nyu );
     n_auxmap_L2_nodes++;
-@@ -1353,7 +1363,7 @@ void mc_LOADV_128_or_256_slow ( /*OUT*/ULong* res,
+@@ -1353,7 +1368,7 @@ void mc_LOADV_128_or_256_slow ( /*OUT*/ULong* res,
        ok |= pessim[j] != V_BITS64_DEFINED;
     tl_assert(ok);
  
@@ -5986,7 +6055,7 @@ index 8e5a22d..c3faac1 100644
     tl_assert(szB == 16); // s390 doesn't have > 128 bit SIMD
     /* OK if all loaded bytes are from the same page. */
     Bool alignedOK = ((a & 0xfff) <= 0x1000 - szB);
-@@ -5935,7 +5945,7 @@ static void init_shadow_memory ( void )
+@@ -5935,7 +5950,7 @@ static void init_shadow_memory ( void )
     /* These entries gradually get overwritten as the used address
        space expands. */
     for (i = 0; i < N_PRIMARY_MAP; i++)
@@ -5995,6 +6064,113 @@ index 8e5a22d..c3faac1 100644
  
     /* Auxiliary primary maps */
     init_auxmap_L1_L2();
+@@ -8558,6 +8573,95 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
+    return True;
+ }
+ 
++#if defined(VGO_zos)
++/* z/OS: what native code writes for the guest (a callable service, PC,
++   SVC), as zvex finds it. Memory memcheck does not see written stays
++   as it was: undefined, if it is a new frame or a new block. Without a
++   wrapper for each service saying what it writes: before it runs, the
++   undefined bytes it could write (the live stack, and the blocks its
++   registers and parameter list point to) are filled with a marker;
++   after, each that no longer is the marker was written, and is
++   defined. (An undefined byte has no value a correct program can use,
++   so changing it is safe. A byte written with the marker itself stays
++   undefined: putting the old byte back would undo a real write.) */
++#define ZOS_MARK       0xA5
++#define ZOS_MAX_MARKED 64
++typedef struct { Addr a; SizeT n; } ZosRange;
++static ZosRange* zos_marked;   /* per thread: it may wait in the call */
++static Int*      zos_n_marked;
++
++static void zos_mark_range ( ThreadId tid, Addr a, SizeT n )
++{
++   ZosRange* m = &zos_marked[tid * ZOS_MAX_MARKED];
++   Int* nm = &zos_n_marked[tid];
++   SizeT i;
++   Int k;
++   for (k = 0; k < *nm; k++)
++      if (m[k].a == a) return;
++   if (*nm == ZOS_MAX_MARKED) return;
++   m[*nm].a = a;
++   m[*nm].n = n;
++   (*nm)++;
++   for (i = 0; i < n; i++)
++      if (get_vabits2(a + i) == VA_BITS2_UNDEFINED)
++         *(UChar*)(a + i) = ZOS_MARK;
++}
++
++static void zos_mark_pointee ( ThreadId tid, Addr c )
++{
++   MC_Chunk* mc;
++   if (!c || (c & 7)) return;
++   mc = VG_(HT_lookup)( MC_(malloc_list), (UWord)c );
++   if (mc) zos_mark_range( tid, mc->data, mc->szB );
++}
++
++static void mc_zos_native_pre ( ThreadId tid, const ULong* regs )
++{
++   ThreadState* tst = VG_(get_ThreadState)(tid);
++   Addr sp = regs[4] + 2048, top = tst->client_stack_highest_byte;
++   Addr plist = regs[1];
++   Int r, i;
++   if (!zos_marked) {
++      zos_marked = VG_(calloc)( "mc.zos_marked", VG_N_THREADS * ZOS_MAX_MARKED,
++                                sizeof(ZosRange) );
++      zos_n_marked = VG_(calloc)( "mc.zos_n_marked", VG_N_THREADS, sizeof(Int) );
++   }
++   zos_n_marked[tid] = 0;
++   if (top && sp <= top && top - sp < tst->client_stack_szB)
++      zos_mark_range( tid, sp, top + 1 - sp );
++   for (r = 0; r < 16; r++)
++      zos_mark_pointee( tid, regs[r] );
++   if (plist && !(plist & 7))
++      for (i = 0; i < 12; i++) {
++         ULong p;
++         if (!VG_(zos_readable)( plist + 8 * i, 8 )) break;
++         p = *(const ULong*)(plist + 8 * i);
++         zos_mark_pointee( tid, p );
++         if (p && !(p & 7) && VG_(zos_readable)( p, 8 ))
++            zos_mark_pointee( tid, *(const ULong*)p );
++      }
++}
++
++static void mc_zos_native_post ( ThreadId tid )
++{
++   ZosRange* m;
++   Int k;
++   if (!zos_marked) return;
++   m = &zos_marked[tid * ZOS_MAX_MARKED];
++   for (k = 0; k < zos_n_marked[tid]; k++) {
++      Addr a = m[k].a, run = 0;
++      SizeT i, n = m[k].n;
++      for (i = 0; i <= n; i++) {   /* (runs of written bytes, defined) */
++         Bool w = i < n && get_vabits2(a + i) == VA_BITS2_UNDEFINED
++                  && *(const UChar*)(a + i) != ZOS_MARK;
++         if (w && !run) run = a + i;
++         if (!w && run) { MC_(make_mem_defined)( run, a + i - run ); run = 0; }
++      }
++   }
++   zos_n_marked[tid] = 0;
++}
++#endif
++
+ static void mc_pre_clo_init(void)
+ {
+    VG_(details_name)            ("Memcheck");
+@@ -8656,6 +8760,10 @@ static void mc_pre_clo_init(void)
+    VG_(track_post_mem_write)      ( mc_post_mem_write );
+ 
+    VG_(track_post_reg_write)                  ( mc_post_reg_write );
++#  if defined(VGO_zos)
++   VG_(track_zos_native_pre)  ( mc_zos_native_pre );
++   VG_(track_zos_native_post) ( mc_zos_native_post );
++#  endif
+    VG_(track_post_reg_write_clientcall_return)( mc_post_reg_write_clientcall );
+ 
+    if (MC_(clo_mc_level) >= 2) {
 diff --git a/memcheck/mc_malloc_wrappers.c b/memcheck/mc_malloc_wrappers.c
 index 737837d..2c8f06b 100644
 --- a/memcheck/mc_malloc_wrappers.c

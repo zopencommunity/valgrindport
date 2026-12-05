@@ -565,11 +565,20 @@ Milestone 4, done: memcheck's malloc replacement and stack traces.
   that has made its frame keeps its return address at SP+2072, and its
   caller's SP is SP plus its DSA size (from its entry marker).
 
+- **What native code writes** (a callable service, PC, SVC) is found
+  as zvex finds it. The core tells the tool before and after each
+  native call: `VG_(track_zos_native_pre/post)`, events that exist only
+  on z/OS. memcheck fills the undefined bytes the call could write with
+  a marker (0xA5): the live stack, and the blocks the registers and
+  parameter list point to. After the call, every byte that is no longer
+  the marker is defined. `coregrind/tests/svcdef.c` reads into a heap
+  and a stack buffer and uses them: 0 errors.
+
 Next, each from zvex's counterpart:
 
 | Piece | From zvex |
 |---|---|
-| what services write | the parameter-list marker; read/write wrappers |
+| what services read | write()'s buffer checked for undefined bytes (the stub found by a probe) |
 | leak roots | the WSA, LE-kept pointers, thread stacks |
 | threads | `pthread_create` and LE's sync natively, under the big lock |
 | `m_sigframe/sigframe-s390x-zos.c` | `run_handler`; signals translated |

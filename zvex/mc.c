@@ -835,6 +835,14 @@ static void describe(Addr a) {
     zv_eprintf("==%d==\n", pid);
 }
 
+/* A stack trace without memcheck (zvex alone, at a fault) */
+void zv_backtrace(struct mc_thread *t, Addr stop) {
+    stop_ia = stop;
+    mc_switch(t);
+    pid = (int)getpid();
+    mc_backtrace();
+}
+
 void mc_backtrace(void) {
     Addr st[MAX_STACK];
     print_stack(st, stack_walk(G->guest_IA, G->guest_r4, G->guest_r7, 0, st));

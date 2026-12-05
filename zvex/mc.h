@@ -56,8 +56,9 @@ void mc_native_post(void);
 /* The guest state's shadow: registers a native call has set */
 void mc_reg_defined(UInt offset, UInt size);
 
-/* Where the guest is, as a stack trace */
+/* Where the guest is, as a stack trace; zv_backtrace: without memcheck */
 void mc_backtrace(void);
+void zv_backtrace(struct mc_thread *t, Addr stop);
 
 /* The client's static data, for the leak search: env is a function
  * descriptor's environment */

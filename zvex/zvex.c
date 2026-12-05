@@ -1099,6 +1099,54 @@ static long guest_sigaction(int sig, const struct sigaction *act, struct sigacti
     return rc;
 }
 
+/*
+ * A fault in the guest (a protection exception in translated code, say):
+ * as valgrind, say what it was and where the guest was, give the
+ * summaries, then end with the signal. The guest's instruction address
+ * is exact at a memory access (VEX keeps it up to date there).
+ */
+static const char *sig_name(int sig) {
+    switch (sig) {
+        case SIGSEGV: return "SIGSEGV";
+        case SIGILL: return "SIGILL";
+        case SIGFPE: return "SIGFPE";
+        case SIGBUS: return "SIGBUS";
+#ifdef SIGABND
+        case SIGABND: return "SIGABND";
+#endif
+    }
+    return "?";
+}
+
+static void zv_fault(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    static volatile int once;
+    if (once++) _exit(128 + sig);
+    int pid = (int)getpid();
+    zv_eprintf("==%d==\n==%d== Process terminating with default action of signal %d (%s)\n", pid, pid, sig,
+               sig_name(sig));
+    (void)si;   /* (z/OS's si_addr is the instruction's address, in zvex's translations, not the data's) */
+    if (memcheck) mc_backtrace();
+    else zv_backtrace(&cur->mc, (Addr)stop_here + 2);
+    if (memcheck) mc_fini();
+    signal(sig, SIG_DFL);
+    raise(sig);
+    _exit(128 + sig);
+}
+
+static void catch_faults(void) {
+    static const int sigs[] = { SIGSEGV, SIGILL, SIGFPE, SIGBUS,
+#ifdef SIGABND
+                                SIGABND
+#endif
+    };
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = zv_fault;
+    sa.sa_flags = SA_SIGINFO;
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) sigaction(sigs[i], &sa, NULL);
+}
+
 /* atexit: the guest's handlers, run translated at its end (in reverse) */
 #define MAX_ATEXIT 64
 static ULong atexit_fn[MAX_ATEXIT];
@@ -1387,6 +1435,7 @@ int main(int argc, char **argv) {
     ent_sigaction = ((const ULong *)(void *)sigaction)[1];
     ent_atexit = ((const ULong *)(void *)atexit)[1];
     ent_raise = ((const ULong *)(void *)raise)[1];
+    catch_faults();
     ent_kill = ((const ULong *)(void *)kill)[1];
     ent_pthread_kill = ((const ULong *)(void *)pthread_kill)[1];
     ent_sigprocmask = ((const ULong *)(void *)sigprocmask)[1];
@@ -1404,10 +1453,10 @@ int main(int argc, char **argv) {
     archinfo.endness = VexEndnessBE;
     archinfo.hwcaps = VEX_S390X_MODEL_Z14 | host_hwcaps();
     LibVEX_default_VexAbiInfo(&abiinfo);
+    main_thread.mc.g = &R.g;   /* (memcheck's view; zvex's stack traces use it too) */
+    main_thread.mc.stack_lo = (Addr)stack;
+    main_thread.mc.stack_hi = (Addr)stack + STACK_SIZE;
     if (memcheck) {
-        main_thread.mc.g = &R.g;
-        main_thread.mc.stack_lo = (Addr)stack;
-        main_thread.mc.stack_hi = (Addr)stack + STACK_SIZE;
         mc_init(&main_thread.mc, (Addr)stop_here + 2);
         probe_services();
     }

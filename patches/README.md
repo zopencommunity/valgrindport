@@ -366,8 +366,17 @@ The LEAK SUMMARY reports suppressed leaks on their own line.
 Not done:
 - Translated code in 31-bit mode still computes addresses in 64 bits.
   Native SVCs and PCs run in the guest's mode.
-- Faults in the guest (a SIGSEGV of its own) are not delivered to its
-  handlers. zvex dies with LE's message.
+- Faults in the guest are reported as valgrind does:
+  - "Process terminating with default action of signal 11 (SIGSEGV)"
+    and the guest's stack (exact at a memory access), with or without
+    memcheck;
+  - then memcheck's summaries;
+  - then zvex ends with the same signal.
+  
+  They are not delivered to the guest's own handler for the signal.
+  z/OS's `si_addr` is the faulting instruction's address, in zvex's
+  translations, so the data address isn't reported. `crash.c` tests
+  this.
 - Tools other than memcheck and none.
 
 Next: coregrind's z/OS layer, so the tools run as valgrind's do and

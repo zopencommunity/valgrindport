@@ -454,53 +454,98 @@ Milestone 1, done (`coregrind-zos-common.patch`):
   - `pub_core_initimg.h`'s z/OS image info (main's entry and
     environment, `argc`, `argv`).
 
-Milestone 2, done: the core and memcheck link and start.
-- `coregrind/build.sh VALGRIND_TREE` builds `memcheck-s390x-zos` from
-  coregrind's common files, `m_main.c`, memcheck's own sources and VEX,
-  with no unresolved symbols.
-- Start-up runs as far as loading the client
-  (`VG_(ii_create_image)`): the address-space manager, the memory
-  manager, hardware and cache detection, the command line. Each piece
-  with no z/OS implementation yet stops it with a panic naming itself:
-  `coregrind/zos-todo.c` holds them (16 now).
-- The address-space manager is Linux's (`aspacemgr-linux.c`) with
-  z/OS branches: no `/proc/self/maps` (the segments are what valgrind
-  maps and sees the client map), the whole 64-bit space for the
-  segments, and anonymous maps where z/OS puts them (`__moservices`
-  takes no address; it needs a dump priority, or it fails with
-  EINVAL).
-- The environment is LE's ASCII table (`__EnvnA()`; the plain
-  `environ` symbol is EBCDIC).
-- z/OS pieces written:
-  - `m_dispatch/dispatch-s390x-zos.s` (HLASM, from `zvexdisp.s`): the
-    run loop, the continuation points, the fast-cache lookup with
-    coregrind's 4-way `VG_(tt_fast)`, and the helper thunk. The fast
-    cache's address comes in as a fourth argument and the continuation
-    points' code addresses from `VG_(disp_init_zos)`, since HLASM can't
-    name an XPLINK program's data and a C function's address is its
-    descriptor's.
-  - `m_libcsetjmp-s390x-zos.s`: `VG_MINIMAL_SETJMP`/`LONGJMP` (R4-R15,
-    F8-F15).
-  - `m_syscall.c`: `VG_(do_syscall)` calls LE (read, write, open,
-    mmap through `__moservices`, signals, threads...). The core's common
-    code names Linux's calls, so `vki-scnums-zos.h` takes the s390x Linux
-    numbers and numbers the z/OS-only calls from 1000.
-  - `m_main.c`: an LE `main`; the core stays on LE's stack (no
-    interim stack).
-  - `m_cache.c` (ECAG), `m_machine.c` (STFLE) and `m_debuglog.c` in
-    z/OS clang's HLASM-syntax inline assembly.
-  - `m_signals.c`: the ucontext accessors are placeholders (LE's
-    `mcontext_t` is opaque); `sigframe-s390x-zos.c` will need them.
+Milestone 2, done: the core and memcheck link and start
+(`coregrind/build.sh VALGRIND_TREE` builds `memcheck-s390x-zos`, with
+no unresolved symbols).
 
-Next, the z/OS files of coregrind, each from zvex's counterpart:
+Milestone 3, done: valgrind's own core runs a z/OS program to its end.
+memcheck's instrumentation runs on it, and the core prints its summary.
+The exit status is the program's:
 
-| File | From zvex |
+```
+$ VALGRIND_LAUNCHER=x VALGRIND_LIB=dir-with-default.supp \
+    cgbuild/memcheck-s390x-zos -q ./hello a b
+hello 3 b
+$ echo $?
+3
+```
+
+How the pieces fit:
+- **The core is built as Linux's.** Its common code takes `VGO_zos`
+  for `VGO_linux`, and its kernel interface is `vki-linux.h` with
+  s390x Linux's call numbers. `m_syscall-zos.c` does each call the core
+  makes with LE's C library and translates Linux's values (errno, open
+  flags, modes, `stat`, signal numbers and sets, `sigaction`,
+  `rlimit`, `poll`, wait status), as zsl does the other way round. The
+  core's signal handlers get Linux's signal number and siginfo, and
+  LE's context.
+- **LE's context**: its `mcontext_t` is opaque (`long[160]`). Faulting
+  with known registers put the GPRs at byte 128 and the PSW at 552 (mask)
+  and 560 (address). `m_signals.c`'s z/OS `VG_UCONTEXT_*` read them.
+- **Memory.** The aspacemgr is Linux's (`aspacemgr-linux.c`) with z/OS
+  branches:
+  - no `/proc/self/maps`: the segments are what valgrind maps and what
+    it sees the client map;
+  - the whole 64-bit space belongs to the segments;
+  - anonymous maps go where z/OS puts them (`__moservices` takes no
+    address, and fails with EINVAL without a dump priority).
+
+  Code the core hasn't seen (the program, LE, the LPA) is free space to
+  it, and translation is allowed there.
+- **memcheck** takes memory it hasn't been told about as addressable
+  and defined (`SM_DIST_UNSEEN`), as zvex did. z/OS and LE set up
+  storage the core never sees: the PSA, control blocks, the program's
+  static data.
+- **The stack pointer** is XPLINK's R4: VEX's `guest_SP` is R4 on z/OS.
+  R4 is biased by 2048, and a function stores its registers in its new
+  frame before it moves R4 down, so `VG_STACK_REDZONE_SZB` is
+  65536 - 2048. The live stack reaches 64 KB below R4 + 2048.
+- **The client** (`m_initimg/initimg-zos.c`):
+  - loaded by LE's `dlopen` into the core's own LE environment, with
+    `main` found by its PPA1 name and its environment from its
+    descriptor or `CELQMAIN`;
+  - run on a stack the aspacemgr knows (SkAnonC), with `argc`/`argv` at
+    its top;
+  - `main` returns to a few instructions there that call `exit`.
+- **The system** (`m_syswrap/syswrap-s390x-zos.c`, from zvex):
+  - callable services' stubs are not translated: the scheduler calls a
+    stub natively (OS linkage, `VG_(zos_native_call)`) when the guest
+    gets there, with the big lock released;
+  - SVC and the instructions VEX doesn't decode run natively in a slot
+    (PC, system instructions), or are done for the guest (SAC, the
+    linkage stack, addressing modes);
+  - VEX's extensions (the CPACF family, DFLTCC, STFLE) run natively;
+  - `exit()` ends the run.
+- **Function names** come from each function's PPA1, for any z/OS code
+  (the client's, LE's, the core's own in its host stack traces). The
+  backward search for the entry marker only reads pages it can read: a
+  page counts as readable if `write()` from it to a pipe doesn't fail
+  with EFAULT.
+- **The dispatcher** (`m_dispatch/dispatch-s390x-zos.s`, HLASM, from
+  `zvexdisp.s`):
+  - the fast cache's address comes as a fourth argument, and the
+    continuation points' code addresses from `VG_(disp_init_zos)`
+    (HLASM can't name an XPLINK program's data, and a C function's
+    address is its descriptor's);
+  - helpers run with R4 1 KB below the dispatcher's, since an XPLINK
+    callee may store its arguments in its caller's argument area
+    (`2176(R4)` up).
+- Also: an LE `main` (the core stays on LE's stack); LE's ASCII
+  environment (`__EnvnA()`); `setjmp` in HLASM; ECAG, STFLE and the
+  debug log in HLASM-syntax inline assembly; no fake `/proc` files; no
+  vgdb (yet).
+
+Next, each from zvex's counterpart:
+
+| Piece | From zvex |
 |---|---|
-| `m_syswrap/syswrap-zos.c`, `syswrap-s390x-zos.c` | `native_service`, the PC/SVC slot, the marker, read/write wrappers |
-| `m_initimg/initimg-zos.c` | `run_program`: `dlopen`, main by name, `CELQMAIN` |
-| `m_aspacemgr/aspacemgr-zos.c` | z/OS storage; no `/proc/self/maps` |
-| `m_sigframe/sigframe-s390x-zos.c` | `run_handler` |
-| `m_debuginfo` on z/OS | function names from PPA1, as zvex's stack traces |
-| `m_trampoline`, `m_extension` | the redirect stubs; DFLTCC and the CPACF family natively |
-| `launcher-zos.c` | the `valgrind` script |
-| memcheck's malloc replacement | a DLL loaded into the client, redirected to as zvex replaces |
+| memcheck's malloc replacement | redirect malloc, free... to memcheck's, as zvex's intercepts |
+| what services write | the parameter-list marker; read/write wrappers |
+| leak roots | the WSA, LE-kept pointers, thread stacks |
+| threads | `pthread_create` and LE's sync natively, under the big lock |
+| `m_sigframe/sigframe-s390x-zos.c` | `run_handler`; signals translated |
+| EBCDIC programs | the arguments and environment in EBCDIC |
+| the launcher | the `valgrind` script, `VALGRIND_LAUNCHER`/`VALGRIND_LIB` |
+
+`coregrind/zos-todo.c` names what is left (12 stubs, each a panic
+naming itself).

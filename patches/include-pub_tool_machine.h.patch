@@ -1,13 +1,21 @@
 diff --git a/include/pub_tool_machine.h b/include/pub_tool_machine.h
-index b4f1895..2bc8cfd 100644
+index b4f1895..604b9f7 100644
 --- a/include/pub_tool_machine.h
 +++ b/include/pub_tool_machine.h
-@@ -71,7 +71,7 @@
- #  define VG_CLREQ_SZB             20
- #  define VG_STACK_REDZONE_SZB      0
- 
--#elif defined(VGP_s390x_linux)
-+#elif defined(VGP_s390x_linux) || defined(VGP_s390x_zos)
- #  define VG_MIN_INSTR_SZB          2
- #  define VG_MAX_INSTR_SZB          6
+@@ -77,6 +77,16 @@
  #  define VG_CLREQ_SZB             10
+ #  define VG_STACK_REDZONE_SZB      0  // s390 has no redzone
+ 
++#elif defined(VGP_s390x_zos)
++#  define VG_MIN_INSTR_SZB          2
++#  define VG_MAX_INSTR_SZB          6
++#  define VG_CLREQ_SZB             10
++   // XPLINK's stack pointer (R4, guest_SP) is biased by 2048, and a
++   // function stores its registers in its new frame (STMG
++   // R4,R15,2048-DSA(R4)) before it moves R4 down: the live part of
++   // the stack is 64 KB below R4 + 2048
++#  define VG_STACK_REDZONE_SZB      (65536 - 2048)
++
+ #elif defined(VGP_mips32_linux)
+ #  define VG_MIN_INSTR_SZB          4
+ #  define VG_MAX_INSTR_SZB          8

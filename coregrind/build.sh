@@ -3,8 +3,8 @@
 #
 # Builds valgrind's own core and memcheck for z/OS (s390x-zos) into
 # OUT_DIR/memcheck-s390x-zos, from a valgrind tree with this port's
-# patches applied and VEX built (VEX/libvex-s390x-zos.a, as zvex/build.sh
-# builds it). Run on z/OS with clang and as (HLASM).
+# patches applied and configured (zopen-build does both; VEX is
+# rebuilt here). Run on z/OS with clang and as (HLASM).
 #
 # Work in progress (patches/README.md, "Coregrind on z/OS"): the core
 # links, and what has no z/OS implementation yet stops it with a panic
@@ -105,10 +105,15 @@ m_syswrap/syswrap-generic.c
 m_libcsetjmp.c
 m_stacks.c
 m_gdbserver/m_gdbserver.c
+m_initimg/initimg-zos.c
+m_syscall-zos.c
+m_syswrap/syswrap-zos.c
+m_syswrap/syswrap-s390x-zos.c
 m_main.c
 zos-todo.c
 "
 fail=0
+(cd "$V/VEX" && make -s libvex-s390x-zos.a) || exit 1
 cd "$V/coregrind"
 for f in $FILES; do
   o=$B/cg_$(echo $f | tr / _ | sed 's/\.c$/.o/')

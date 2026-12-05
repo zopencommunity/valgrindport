@@ -100,7 +100,7 @@ index 95473ff..a3ae909 100644
     HChar tmp[64];    // large enough
     for (i = 0; i < nbuf; i++) buf[i] = 0;
 diff --git a/coregrind/m_aspacemgr/aspacemgr-linux.c b/coregrind/m_aspacemgr/aspacemgr-linux.c
-index 4bc27fe..3f114ae 100644
+index 4bc27fe..27f7fb5 100644
 --- a/coregrind/m_aspacemgr/aspacemgr-linux.c
 +++ b/coregrind/m_aspacemgr/aspacemgr-linux.c
 @@ -30,7 +30,7 @@
@@ -330,7 +330,18 @@ index 4bc27fe..3f114ae 100644
  
     if (sr_Res(sres) != advised) {
        /* I don't think this can happen.  It means the kernel made a
-@@ -3773,7 +3800,7 @@ Bool VG_(am_relocate_nooverlap_client)( /*OUT*/Bool* need_discard,
+@@ -3430,6 +3457,10 @@ void VG_(am_set_segment_hasT)( Addr addr )
+ {
+    Int i = find_nsegment_idx(addr);
+    SegKind kind = nsegments[i].kind;
++#  if defined(VGO_zos)
++   if (kind == SkFree)   /* (code where z/OS loaded it: not seen) */
++      return;
++#  endif
+    aspacem_assert(kind == SkAnonC || kind == SkFileC || kind == SkShmC);
+    nsegments[i].hasT = True;
+ }
+@@ -3773,7 +3804,7 @@ Bool VG_(am_relocate_nooverlap_client)( /*OUT*/Bool* need_discard,
  #endif // HAVE_MREMAP
  
  
@@ -339,7 +350,7 @@ index 4bc27fe..3f114ae 100644
  
  /*-----------------------------------------------------------------*/
  /*---                                                           ---*/
-@@ -3928,6 +3955,14 @@ static void parse_procselfmaps (
+@@ -3928,6 +3959,14 @@ static void parse_procselfmaps (
  
     foffset = ino = 0; /* keep gcc-4.1.0 happy */
  
@@ -354,7 +365,7 @@ index 4bc27fe..3f114ae 100644
     read_procselfmaps_into_buf();
  
     aspacem_assert('\0' != procmap_buf[0] && 0 != buf_n_tot);
-@@ -4101,7 +4136,7 @@ static void parse_procselfmaps (
+@@ -4101,7 +4140,7 @@ static void parse_procselfmaps (
     if (record_gap && gapStart < Addr_MAX)
        (*record_gap) ( gapStart, Addr_MAX - gapStart + 1 );
  
@@ -363,7 +374,7 @@ index 4bc27fe..3f114ae 100644
     // Iterate over guard pages
     for (i = 0; i<nguardpages_used; i++) {
        // Check if every guard page in V's evidence has respective
-@@ -5322,7 +5357,7 @@ Bool VG_(am_search_for_new_segment)(Addr *addr, SizeT *size, UInt *prot)
+@@ -5322,7 +5361,7 @@ Bool VG_(am_search_for_new_segment)(Addr *addr, SizeT *size, UInt *prot)
  
  /*------END-procmaps-parser-for-Solaris--------------------------*/
  
@@ -478,10 +489,20 @@ index 485213d..aa40819 100644
     if (regno == 11) { *a = regs->fp; return True; }
  #  elif defined(VGP_mips32_linux) || defined(VGP_nanomips_linux)
 diff --git a/coregrind/m_debuginfo/debuginfo.c b/coregrind/m_debuginfo/debuginfo.c
-index 6f3c281..60ce004 100644
+index 6f3c281..0f4778f 100644
 --- a/coregrind/m_debuginfo/debuginfo.c
 +++ b/coregrind/m_debuginfo/debuginfo.c
-@@ -57,7 +57,7 @@
+@@ -31,7 +31,8 @@
+ #include "pub_core_basics.h"
+ #include "pub_core_vki.h"
+ #include "pub_core_threadstate.h"
+-#include "pub_core_debuginfo.h"  /* self */
++#include "pub_core_debuginfo.h"
++#include "pub_core_syscall.h"   /* VG_(zos_readable) */  /* self */
+ #include "pub_core_debuglog.h"
+ #include "pub_core_demangle.h"
+ #include "pub_core_libcbase.h"
+@@ -57,7 +58,7 @@
  #include "priv_tytypes.h"
  #include "priv_storage.h"
  #include "priv_readdwarf.h"
@@ -490,7 +511,7 @@ index 6f3c281..60ce004 100644
  # include "priv_readelf.h"
  # include "priv_readdwarf3.h"
  #elif defined(VGO_darwin)
-@@ -837,7 +837,7 @@ void VG_(di_initialise) ( void )
+@@ -837,7 +838,7 @@ void VG_(di_initialise) ( void )
  /*---                                                        ---*/
  /*--------------------------------------------------------------*/
  
@@ -499,7 +520,7 @@ index 6f3c281..60ce004 100644
  
  /* Helper (indirect) for di_notify_ACHIEVE_ACCEPT_STATE */
  static Bool overlaps_DebugInfoMappings ( const DebugInfoMapping* map1,
-@@ -988,7 +988,7 @@ static ULong di_notify_ACHIEVE_ACCEPT_STATE ( struct _DebugInfo* di )
+@@ -988,7 +989,7 @@ static ULong di_notify_ACHIEVE_ACCEPT_STATE ( struct _DebugInfo* di )
     truncate_DebugInfoMapping_overlaps( di, di->fsm.maps );
  
     /* And acquire new info. */
@@ -508,7 +529,7 @@ index 6f3c281..60ce004 100644
     ok = ML_(read_elf_object)( di );
     if (ok)
        di->deferred = True;
-@@ -1313,7 +1313,7 @@ ULong VG_(di_notify_mmap)( Addr a, Bool allow_SkFileV, Int use_fd )
+@@ -1313,7 +1314,7 @@ ULong VG_(di_notify_mmap)( Addr a, Bool allow_SkFileV, Int use_fd )
          || defined(VGA_arm) || defined(VGA_arm64) || defined(VGA_riscv64)
     is_rx_map = seg->hasR && seg->hasX && !seg->hasW;
     is_rw_map = seg->hasR && seg->hasW && !seg->hasX;
@@ -517,7 +538,7 @@ index 6f3c281..60ce004 100644
     is_rx_map = seg->hasR && seg->hasX && !seg->hasW;
     is_rw_map = seg->hasR && seg->hasW;
  #  else
-@@ -1892,7 +1892,7 @@ void VG_(di_notify_pdb_debuginfo)( Int fd_obj, Addr avma_obj,
+@@ -1892,7 +1893,7 @@ void VG_(di_notify_pdb_debuginfo)( Int fd_obj, Addr avma_obj,
     if (pdbname) ML_(dinfo_free)(pdbname);
  }
  
@@ -526,7 +547,113 @@ index 6f3c281..60ce004 100644
  
  #if defined(VGO_darwin) && DARWIN_VERS >= DARWIN_11_00
  // Special version of VG_(di_notify_mmap) specifically to read debug info from the DYLD Shared Cache (DSC)
-@@ -2562,7 +2562,7 @@ Vg_FnNameKind VG_(get_fnname_kind) ( const HChar* name )
+@@ -2310,6 +2311,85 @@ static void sym_name_cache__invalidate ( void ) {
+    Also, the returned string is owned by "somebody else". Callers must
+    not free it or modify it. */
+ static
++#if defined(VGO_zos)
++/* z/OS: a function's name from its PPA1, for code with no debug info
++   (z/OS programs are GOFF, not ELF: LE's, the client's, the core's
++   own). An XPLINK function's entry point is 16 bytes past its marker
++   (00C300C500C500F1), with the PPA1's offset from the marker at
++   entry-8; the PPA1 (byte 1 X'CE') has a halfword length and the
++   name in EBCDIC, past its fixed part and whatever optional fields
++   its flags add. The marker is looked for backwards from a, within
++   64 KB, in code the core does not own (the translations are not
++   XPLINK). */
++static HChar zos_e2a ( UChar c )
++{
++   if (c >= 0x81 && c <= 0x89) return (HChar)('a' + c - 0x81);
++   if (c >= 0x91 && c <= 0x99) return (HChar)('j' + c - 0x91);
++   if (c >= 0xA2 && c <= 0xA9) return (HChar)('s' + c - 0xA2);
++   if (c >= 0xC1 && c <= 0xC9) return (HChar)('A' + c - 0xC1);
++   if (c >= 0xD1 && c <= 0xD9) return (HChar)('J' + c - 0xD1);
++   if (c >= 0xE2 && c <= 0xE9) return (HChar)('S' + c - 0xE2);
++   if (c >= 0xF0 && c <= 0xF9) return (HChar)('0' + c - 0xF0);
++   if (c == 0x6D) return '_';
++   if (c == 0x7C) return '@';
++   if (c == 0x7B) return '#';
++   if (c == 0x5B) return '$';
++   return 0;
++}
++
++#define ZOS_N_NAMES 4096
++static struct { Addr entry; HChar* name; } zos_names[ZOS_N_NAMES];
++
++static Bool zos_ppa1_name ( Addr a, /*OUT*/const HChar** name,
++                            /*OUT*/PtrdiffT* offset )
++{
++   static const UChar epm[8] = { 0x00, 0xC3, 0x00, 0xC5, 0x00, 0xC5, 0x00, 0xF1 };
++   NSegment const* seg = VG_(am_find_nsegment)(a);
++   Addr m, entry = 0, lo;
++   const UChar* ppa1;
++   HChar nm[132];
++   UInt h, off;
++   if (a < 0x1000 || (seg && (seg->kind == SkAnonV || seg->kind == SkFileV)))
++      return False;
++   lo = a > 65536 ? a - 65536 : 0x1000;
++   m = (a - 16) & ~(Addr)1;
++   if (!VG_(zos_readable)(m, 8)) return False;
++   for (; m >= lo; m -= 2) {
++      if ((m & 4095) == 4094 && !VG_(zos_readable)(m - 4094, 4096))
++         return False;   /* (a page it can't read: no marker before it) */
++      if (VG_(memcmp)((const void*)m, epm, 8) == 0) { entry = m + 16; break; }
++   }
++   if (!entry) return False;
++   h = (UInt)((entry >> 1) % ZOS_N_NAMES);
++   if (zos_names[h].entry == entry) {
++      *name = zos_names[h].name;
++      *offset = (PtrdiffT)(a - entry);
++      return True;
++   }
++   ppa1 = (const UChar*)(entry - 16 + *(const Int*)(entry - 8));
++   if (!VG_(zos_readable)((Addr)ppa1, 200) || ppa1[1] != 0xCE) return False;
++   for (off = 20; off <= 64; off += 2) {
++      UInt len = (UInt)ppa1[off] << 8 | ppa1[off + 1], i;
++      if (len == 0 || len >= sizeof(nm) || len > 128) continue;
++      for (i = 0; i < len; i++) {
++         HChar c = zos_e2a(ppa1[off + 2 + i]);
++         if (!c) break;
++         nm[i] = c;
++      }
++      if (i == len) {
++         nm[len] = 0;
++         if (zos_names[h].name) ML_(dinfo_free)(zos_names[h].name);
++         zos_names[h].entry = entry;
++         zos_names[h].name = ML_(dinfo_strdup)("di.zos_ppa1_name", nm);
++         *name = zos_names[h].name;
++         *offset = (PtrdiffT)(a - entry);
++         return True;
++      }
++   }
++   return False;
++}
++#endif
++
+ Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
+                     Bool do_below_main_renaming,
+                     DiEpoch ep, Addr a, const HChar** buf,
+@@ -2336,9 +2416,17 @@ Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
+       se->sym_epoch = ep;
+       se->sym_avma = a;
+       se->isText = findText;
+-      if (di == NULL || a == 0)
++      if (di == NULL || a == 0) {
+          se->sym_name = no_sym_name;
+-      else {
++#        if defined(VGO_zos)
++         { const HChar* nm; PtrdiffT off;
++           if (findText && zos_ppa1_name(a, &nm, &off)) {
++              se->sym_name = (HChar*)nm;
++              se->offset = off;
++           }
++         }
++#        endif
++      } else {
+          vg_assert(di->symtab[sno].pri_name);
+          se->sym_name = di->symtab[sno].pri_name;
+          se->offset = a - di->symtab[sno].avmas.main;
+@@ -2562,7 +2650,7 @@ Vg_FnNameKind VG_(get_fnname_kind) ( const HChar* name )
        return Vg_FnNameMain;
  
     } else if (
@@ -749,10 +876,10 @@ index ca69624..6ec7b0e 100644
  #endif
 diff --git a/coregrind/m_dispatch/dispatch-s390x-zos.s b/coregrind/m_dispatch/dispatch-s390x-zos.s
 new file mode 100644
-index 0000000..33eaa5d
+index 0000000..fbd3317
 --- /dev/null
 +++ b/coregrind/m_dispatch/dispatch-s390x-zos.s
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,247 @@
 +*---------------------------------------------------------------------
 +* dispatch-s390x-zos.s - valgrind's dispatcher on z/OS (XPLINK, HLASM)
 +*
@@ -768,12 +895,16 @@ index 0000000..33eaa5d
 +*
 +* The context is the dispatcher's frame on the LE stack:
 +*   R15 = R4 + 2048 after the prologue; the caller's R4-R15 there.
-+* Helpers run on the stack 64 bytes below it, past where a V128 result
-+* goes (R15 - 16).
++* Helpers run with R4 1024 below the dispatcher's: an XPLINK callee
++* may store its arguments in its caller's argument area (2176(R4) up),
++* which must not be the context, and a V128 result goes at R15 - 16.
 +*---------------------------------------------------------------------
 +VGDISP   CSECT
 +VGDISP   AMODE 64
 +VGDISP   RMODE ANY
++*        (an entry at offset 0 of the section is taken for the
++*        section by an XPLINK caller's descriptor: none there)
++         DC    XL8'00'
 +R0       EQU   0
 +R1       EQU   1
 +R2       EQU   2
@@ -844,7 +975,7 @@ index 0000000..33eaa5d
 +         STFPC CTX_FPC(R15)
 +         STG   R1,CTX_TWO(,R15)
 +         STG   R0,CTX_FAST(,R15)
-+         LAY   R0,-64(,R4)         Helpers' stack: below the V128
++         LAY   R0,-1024(,R4)       Helpers' stack (see the top)
 +         STG   R0,CTX_LER4(,R15)
 +         STG   R12,CTX_LR12(,R15)
 +         STG   R15,GST_CTX(,R2)
@@ -950,6 +1081,30 @@ index 0000000..33eaa5d
 +         BR    R14
 +*
 +*---------------------------------------------------------------------
++* VG_(zos_native_call)(entry, regs) (XPLINK): call a z/OS callable
++* service (a BPX stub) natively, with OS linkage: R1 = regs[1] (the
++* parameter list), R13 = regs[13] (the save area), R14 = here. The
++* stub keeps R2-R13 (OS linkage), so R2 holds our own registers' save
++* area across it; regs[0], regs[1] and regs[15] get what it left there.
++* regs: 16 words (R0-R15), then 12 for ours (R4-R15).
++*---------------------------------------------------------------------
++NCALL    ALIAS C'vgPlain_zos_native_call'
++         ENTRY NCALL
++NCALL    XATTR LINKAGE(XPLINK),SCOPE(X)
++NCALL    DS    0H
++         STMG  R4,R15,128(R2)      Ours
++         LGR   R15,R1              The stub
++         LG    R0,0(,R2)
++         LG    R1,8(,R2)
++         LG    R13,104(,R2)
++         BALR  R14,R15
++         STG   R0,0(,R2)
++         STG   R1,8(,R2)
++         STG   R15,120(,R2)
++         LMG   R4,R15,128(R2)
++         B     2(,R7)
++*
++*---------------------------------------------------------------------
 +* VG_(disp_init_zos)(out): the code addresses of the continuation
 +* points and the thunk, for the C code (pub_core_dispatch.h), and
 +* the thunk for VEX (s390_host_zos_helper_thunk)
@@ -1011,6 +1166,343 @@ index de0991c..3c78dc5 100644
  #include <sys/prctl.h>
  #  endif
  
+diff --git a/coregrind/m_initimg/initimg-zos.c b/coregrind/m_initimg/initimg-zos.c
+new file mode 100644
+index 0000000..9728a30
+--- /dev/null
++++ b/coregrind/m_initimg/initimg-zos.c
+@@ -0,0 +1,331 @@
++/*--------------------------------------------------------------------*/
++/*--- Startup: create initial process image on z/OS                ---*/
++/*---                                                 initimg-zos.c ---*/
++/*--------------------------------------------------------------------*/
++
++/*
++   This file is part of Valgrind, a dynamic binary instrumentation
++   framework.
++
++   This program is free software; you can redistribute it and/or
++   modify it under the terms of the GNU General Public License as
++   published by the Free Software Foundation; either version 3 of the
++   License, or (at your option) any later version.
++
++   The GNU General Public License is contained in the file COPYING.
++*/
++
++/* The client is a z/OS program (64-bit, XPLINK, LE). It is loaded by
++   LE's dlopen into the core's own LE environment, so LE's start-up is
++   never translated, and run from its main, as zvex runs it
++   (zopencommunity/valgrindport, zvex/zvex.c, run_program):
++
++   - LE's handle for the loaded program has its load point and length,
++     and its writable static area (WSA);
++   - main is found by its name in its PPA1;
++   - main's environment (R5) is its descriptor's in the WSA, or worked
++     out from the CELQMAIN block: XL4'04nnnnnn', XL4'0', A(main),
++     A(CELQINPL), R(main), R(main) being the environment's offset in
++     the WSA.
++
++   main gets its own stack (an SkAnonC segment), with the arguments at
++   its top, and returns to a few instructions there that call exit()
++   with its result. */
++
++#if defined(VGO_zos)
++
++#include "pub_core_basics.h"
++#include "pub_core_vki.h"
++#include "pub_core_debuglog.h"
++#include "pub_core_libcbase.h"
++#include "pub_core_libcassert.h"
++#include "pub_core_libcprint.h"
++#include "pub_core_libcproc.h"
++#include "pub_core_clientstate.h"
++#include "pub_core_aspacemgr.h"
++#include "pub_core_mallocfree.h"
++#include "pub_core_machine.h"
++#include "pub_core_options.h"
++#include "pub_core_threadstate.h"
++#include "pub_core_tooliface.h"
++#include "pub_core_xarray.h"
++#include "pub_core_initimg.h"
++#include "pub_core_pathscan.h"
++#include "pub_core_syswrap.h"
++#include "pub_core_dispatch.h"
++#include "pub_core_transtab.h"
++#include "pub_core_libcfile.h"
++
++#include <dlfcn.h>
++#include <stdlib.h>   /* exit */
++
++/* the XPLINK entry point marker, at entry-16 */
++static const UChar epm[8] = { 0x00, 0xC3, 0x00, 0xC5, 0x00, 0xC5, 0x00, 0xF1 };
++
++static HChar e2a ( UChar c )
++{
++   if (c >= 0x81 && c <= 0x89) return (HChar)('a' + c - 0x81);
++   if (c >= 0x91 && c <= 0x99) return (HChar)('j' + c - 0x91);
++   if (c >= 0xA2 && c <= 0xA9) return (HChar)('s' + c - 0xA2);
++   if (c >= 0xC1 && c <= 0xC9) return (HChar)('A' + c - 0xC1);
++   if (c >= 0xD1 && c <= 0xD9) return (HChar)('J' + c - 0xD1);
++   if (c >= 0xE2 && c <= 0xE9) return (HChar)('S' + c - 0xE2);
++   if (c >= 0xF0 && c <= 0xF9) return (HChar)('0' + c - 0xF0);
++   if (c == 0x6D) return '_';
++   if (c == 0x7C) return '@';
++   if (c == 0x7B) return '#';
++   if (c == 0x5B) return '$';
++   return 0;
++}
++
++/* The name in a function's PPA1: a halfword length, then the name
++   (EBCDIC), after the fixed part and the optional fields its flags
++   add */
++static const HChar* name_of ( Addr entry, HChar* buf, SizeT sz )
++{
++   const UChar* ppa1 = (const UChar*)(entry - 16 + *(const Int*)(entry - 8));
++   Int off;
++   if (ppa1[1] != 0xCE) return NULL;
++   for (off = 20; off <= 64; off += 2) {
++      UInt len = (UInt)ppa1[off] << 8 | ppa1[off + 1], i;
++      if (len == 0 || len >= sz || len > 128) continue;
++      for (i = 0; i < len; i++) {
++         HChar c = e2a(ppa1[off + 2 + i]);
++         if (!c) break;
++         buf[i] = c;
++      }
++      if (i == len) {
++         buf[len] = 0;
++         return buf;
++      }
++   }
++   return NULL;
++}
++
++/* The XPLINK function named name in [lo, hi): its entry, or 0 */
++static Addr find_function ( Addr lo, Addr hi, const HChar* name )
++{
++   HChar nm[132];
++   Addr m;
++   for (m = (lo + 1) & ~(Addr)1; m + 16 < hi; m += 2)
++      if (VG_(memcmp)((const void*)m, epm, 8) == 0) {
++         const HChar* s = name_of(m + 16, nm, sizeof(nm));
++         if (s && VG_(strcmp)(s, name) == 0) return m + 16;
++      }
++   return 0;
++}
++
++/* main's environment from the CELQMAIN block, or 0 */
++static Addr main_env ( Addr load, ULong len, Addr entry, Addr wsa,
++                       SizeT* wsa_len )
++{
++   Addr a;
++   for (a = (load + 7) & ~(Addr)7; a + 24 <= load + len; a += 8) {
++      const ULong* q = (const ULong*)a;
++      if ((q[0] >> 56) == 0x04 && (q[0] & 0xFFFFFFFF) == 0 && q[1] == entry
++          && (*wsa_len ? q[3] < *wsa_len : q[3] < (1UL << 28))) {
++         if (!*wsa_len) *wsa_len = q[3] + 65536;   /* (at least) */
++         return wsa + q[3];
++      }
++   }
++   return 0;
++}
++
++/* What ii_create_image found, for ii_finalise_image */
++static Addr   client_r12;         /* LE's anchor (CAA): the core's */
++static Addr   client_ret;         /* where main returns: exit(R3) */
++static Addr   client_wsa;
++static SizeT  client_wsa_len;
++static Addr   client_load;
++static SizeT  client_load_len;
++
++IIFinaliseImageInfo VG_(ii_create_image)( IICreateImageInfo iicii,
++                                          const VexArchInfo* vex_archinfo )
++{
++   static const UChar dllhadll[8]
++      = { 0xC4, 0xD3, 0xD3, 0xC8, 0xC1, 0xC4, 0xD3, 0xD3 };
++   IIFinaliseImageInfo iifii;
++   const HChar* exe;
++   const ULong *h, *b1, *b2;
++   Addr entry, env = 0, wsa, a, top, sp;
++   ULong r12;
++   SizeT stack_size, wsa_len = 0, strs = 0;
++   Int argc, i;
++   HChar** argv;
++   HChar* s;
++   SysRes sres;
++
++   VG_(memset)( &iifii, 0, sizeof(iifii) );
++   VG_(debugLog)(2, "initimg", "z/OS: tt_fast %p, continuation points "
++                 "%p %p %p %p %p, thunk %p\n", (void*)VG_(tt_fast),
++                 VG_(disp_cp_zos)[0], VG_(disp_cp_zos)[1], VG_(disp_cp_zos)[2],
++                 VG_(disp_cp_zos)[3], VG_(disp_cp_zos)[4], VG_(disp_cp_zos)[5]);
++   { const ULong* d1 = (const ULong*)(void*)VG_(disp_run_translations_zos);
++     const ULong* d2 = (const ULong*)(void*)VG_(disp_init_zos);
++     VG_(debugLog)(2, "initimg", "z/OS: run_translations desc %p: %llx %llx; "
++                   "init desc %p: %llx %llx\n", d1, d1[0], d1[1], d2, d2[0], d2[1]); }
++
++   vg_assert( VG_(args_the_exename) != NULL );
++   exe = VG_(find_executable)( VG_(args_the_exename) );
++   if (!exe) {
++      VG_(printf)("valgrind: %s: command not found\n", VG_(args_the_exename));
++      VG_(exit)(127);
++   }
++   if (exe[0] != '/') {   /* (LE's dlopen may not find a relative one) */
++      const HChar* wd = VG_(get_startup_wd)();
++      HChar* abs = VG_(malloc)( "initimg-zos.exe",
++                                VG_(strlen)(wd) + VG_(strlen)(exe) + 2 );
++      VG_(sprintf)( abs, "%s/%s", wd, exe );
++      exe = abs;
++   }
++   VG_(debugLog)(1, "initimg", "Loading client: %s\n", exe);
++
++   /* LE loads it: its handle (eyecatcher DLLHADLL); h[2] has the load
++      point (+8) and length (+24), h[1][5] is the WSA */
++   h = dlopen( exe, RTLD_NOW );
++   if (!h) {
++      VG_(printf)("valgrind: %s: %s\n", exe, dlerror());
++      VG_(exit)(126);
++   }
++   if (VG_(memcmp)(h, dllhadll, 8) != 0) {
++      VG_(printf)("valgrind: %s: LE's handle is not as expected\n", exe);
++      VG_(exit)(126);
++   }
++   b1 = (const ULong*)h[1];
++   b2 = (const ULong*)h[2];
++   client_load     = b2[1];
++   client_load_len = *(const UInt*)((const UChar*)b2 + 24);
++   wsa             = b1[5];
++   /* the WSA's length: LE's block has its address again with the
++      length after it */
++   for (i = 6; i < 96 && !wsa_len; i++)
++      if (b1[i] == wsa && b1[i + 1] && b1[i + 1] < (1UL << 28)
++          && !(b1[i + 1] & 7))
++         wsa_len = b1[i + 1];
++
++   entry = find_function( client_load, client_load + client_load_len, "main" );
++   if (!entry) {
++      VG_(printf)("valgrind: %s: no main in it\n", exe);
++      VG_(exit)(126);
++   }
++   /* main's descriptor in the WSA, else CELQMAIN's offset */
++   for (a = wsa + 8; a + 8 <= wsa + wsa_len; a += 8)
++      if (*(const ULong*)a == entry) { env = *(const ULong*)(a - 8); break; }
++   if (!env)
++      env = main_env( client_load, client_load_len, entry, wsa, &wsa_len );
++   if (!env) {
++      VG_(printf)("valgrind: %s: main's environment not found\n", exe);
++      VG_(exit)(126);
++   }
++   client_wsa = wsa;
++   client_wsa_len = wsa_len;
++   VG_(zos_syswrap_init)();
++   VG_(debugLog)(1, "initimg", "%s at 0x%lx (%lu bytes), WSA 0x%lx "
++                 "(%lu bytes), main 0x%lx, environment 0x%lx\n", exe,
++                 client_load, client_load_len, wsa, wsa_len, entry, env);
++
++   /* main's stack */
++   stack_size = VG_(clo_main_stacksize) > 0 ? VG_(clo_main_stacksize)
++                                            : 16 * 1024 * 1024;
++   stack_size = VG_PGROUNDUP(stack_size);
++   sres = VG_(am_mmap_anon_float_client)
++             ( stack_size, VKI_PROT_READ|VKI_PROT_WRITE|VKI_PROT_EXEC );
++   if (sr_isError(sres)) {
++      VG_(printf)("valgrind: no storage for the client's stack "
++                  "(%lu bytes)\n", stack_size);
++      VG_(exit)(1);
++   }
++   top = sr_Res(sres) + stack_size;
++
++   /* At its top: where main returns to (LGR 1,3; LARL 15,data;
++      LG 5,0(15); LG 6,8(15); BASR 7,6; BCR 0,0; data: exit's
++      descriptor) */
++   {
++      static const UChar code[32] = {
++         0xB9, 0x04, 0x00, 0x13,               /* LGR  R1,R3       */
++         0xC0, 0xF0, 0x00, 0x00, 0x00, 0x0E,   /* LARL R15,*+28    */
++         0xE3, 0x50, 0xF0, 0x00, 0x00, 0x04,   /* LG   R5,0(,R15)  */
++         0xE3, 0x60, 0xF0, 0x08, 0x00, 0x04,   /* LG   R6,8(,R15)  */
++         0x0D, 0x76,                           /* BASR R7,R6       */
++         0x07, 0x00,                           /* BCR  0,0         */
++         0x07, 0x00, 0x07, 0x00, 0x07, 0x00
++      };
++      void (*ex)(int) = exit;
++      top -= 64;
++      VG_(memcpy)( (void*)top, code, sizeof(code) );
++      ((ULong*)(top + 32))[0] = ((const ULong*)(void*)ex)[0];
++      ((ULong*)(top + 32))[1] = ((const ULong*)(void*)ex)[1];
++      client_ret = top - 2;   /* (XPLINK returns to R7+2) */
++   }
++
++   /* the arguments: argv[0] the program, then the client's */
++   argc = 1 + VG_(sizeXA)( VG_(args_for_client) );
++   strs = VG_(strlen)(exe) + 1;
++   for (i = 1; i < argc; i++)
++      strs += VG_(strlen)(* (HChar**)VG_(indexXA)( VG_(args_for_client), i - 1 )) + 1;
++   s = (HChar*)(top - VG_ROUNDUP(strs, 8));
++   argv = (HChar**)((Addr)s - (argc + 1) * sizeof(HChar*));
++   for (i = 0; i < argc; i++) {
++      const HChar* arg = i == 0 ? exe
++                         : * (HChar**)VG_(indexXA)( VG_(args_for_client), i - 1 );
++      argv[i] = s;
++      VG_(strcpy)( s, arg );
++      s += VG_(strlen)(arg) + 1;
++   }
++   argv[argc] = NULL;
++
++   /* The stack pointer (R4 + 2048): room above it for the caller's
++      frame, which main may store into (its arguments' area) */
++   sp = ((Addr)argv - 4096) & ~(Addr)15;
++
++   __asm__ __volatile__( " LGR %0,12\n" : "=r"(r12) );
++   client_r12 = r12;
++
++   iifii.clstack_max_size   = stack_size;
++   iifii.initial_client_SP  = sp - 2048;   /* R4 (guest_SP), biased */
++   iifii.initial_client_IP  = entry;
++   iifii.initial_client_ENV = env;
++   iifii.client_argc        = argc;
++   iifii.client_argv        = argv;
++   return iifii;
++}
++
++void VG_(ii_finalise_image)( IIFinaliseImageInfo iifii )
++{
++   ThreadArchState* arch = &VG_(threads)[1].arch;
++
++   vg_assert(0 == sizeof(VexGuestS390XState) % LibVEX_GUEST_STATE_ALIGN);
++   LibVEX_GuestS390X_initialise(&arch->vex);
++
++   /* main(argc, argv), XPLINK: arguments in R1 and R2, R4 the stack
++      pointer biased by 2048, R5 the environment, R6 the entry, R7
++      where to return (to R7+2), R12 LE's anchor */
++   arch->vex.guest_r1  = (ULong)iifii.client_argc;
++   arch->vex.guest_r2  = (ULong)iifii.client_argv;
++   arch->vex.guest_r4  = iifii.initial_client_SP;
++   arch->vex.guest_r5  = iifii.initial_client_ENV;
++   arch->vex.guest_r6  = iifii.initial_client_IP;
++   arch->vex.guest_r7  = client_ret;
++   arch->vex.guest_r12 = client_r12;
++   arch->vex.guest_IA  = iifii.initial_client_IP;
++   arch->vex.guest_fpc = 0;
++
++   /* All registers defined: LE has set them (as zvex has it) */
++   VG_(memset)(&arch->vex_shadow1, 0x00, sizeof(VexGuestS390XState));
++   VG_(memset)(&arch->vex_shadow2, 0x00, sizeof(VexGuestS390XState));
++   VG_TRACK( post_reg_write, Vg_CoreStartup, /*tid*/1, /*offset*/0,
++             sizeof(VexGuestArchState));
++
++   /* The program's static data and the WSA are the client's */
++   VG_TRACK( new_mem_startup, client_load, client_load_len,
++             True, False, True, 0 );
++   if (client_wsa_len)
++      VG_TRACK( new_mem_startup, client_wsa, client_wsa_len,
++                True, True, False, 0 );
++}
++
++#endif // defined(VGO_zos)
++
++/*--------------------------------------------------------------------*/
++/*--- end                                                          ---*/
++/*--------------------------------------------------------------------*/
 diff --git a/coregrind/m_libcassert.c b/coregrind/m_libcassert.c
 index e757aa5..a810168 100644
 --- a/coregrind/m_libcassert.c
@@ -1568,10 +2060,10 @@ index 4c4b96e..59275ea 100644
        VG_(memset)(&ru, 0, sizeof(ru));
 diff --git a/coregrind/m_libcsetjmp-s390x-zos.s b/coregrind/m_libcsetjmp-s390x-zos.s
 new file mode 100644
-index 0000000..9522cd3
+index 0000000..4ea895a
 --- /dev/null
 +++ b/coregrind/m_libcsetjmp-s390x-zos.s
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,50 @@
 +*---------------------------------------------------------------------
 +* m_libcsetjmp-s390x-zos.s - valgrind's minimal setjmp and longjmp for
 +* z/OS (XPLINK), as m_libcsetjmp.c has them for the other platforms.
@@ -1583,6 +2075,9 @@ index 0000000..9522cd3
 +VGSETJMP CSECT
 +VGSETJMP AMODE 64
 +VGSETJMP RMODE ANY
++*        (an entry at offset 0 of the section is taken for the
++*        section by an XPLINK caller's descriptor: none there)
++         DC    XL8'00'
 +R1       EQU   1
 +R3       EQU   3
 +R4       EQU   4
@@ -1732,7 +2227,7 @@ index 15227ef..a3175eb 100644
        || defined(VGP_x86_solaris) || defined(VGP_amd64_solaris) \
        || defined(VGP_nanomips_linux) || defined(VGP_riscv64_linux)
 diff --git a/coregrind/m_main.c b/coregrind/m_main.c
-index 9a6bf04..7102d54 100644
+index 9a6bf04..ec025fe 100644
 --- a/coregrind/m_main.c
 +++ b/coregrind/m_main.c
 @@ -124,7 +124,7 @@ static void usage_NORETURN ( int need_help )
@@ -1789,7 +2284,16 @@ index 9a6bf04..7102d54 100644
     else if VG_BOOL_CLO(arg, "--enable-debuginfod", VG_(clo_enable_debuginfod)) {}
  #endif
     else if VG_BOOL_CLOM(cloPD, arg, "--time-stamp",       VG_(clo_time_stamp)) {}
-@@ -1375,7 +1375,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+@@ -1228,6 +1228,8 @@ static void setup_file_descriptors(void)
+    }
+ #  endif
+ 
++   VG_(debugLog)(2, "main", "fd limits: host, before: cur %llu max %llu\n",
++                 (ULong)rl.rlim_cur, (ULong)rl.rlim_max);
+    if (show)
+       VG_(printf)("fd limits: host, before: cur %llu max %llu\n",
+                   (ULong)rl.rlim_cur, (ULong)rl.rlim_max);
+@@ -1375,7 +1377,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
              VG_(fmsg_bad_option)(argv[i], "%s\n", errmsg);
        }
        if VG_INT_CLOM(cloE, argv[i], "--max-threads", VG_(clo_max_threads)) {
@@ -1798,7 +2302,7 @@ index 9a6bf04..7102d54 100644
           // VG_(clo_max_guard_pages) defaults to VG_(clo_max_threads)
           // unless explititly set otherwise - below.  With glibc upstream
           // commit a6fbe36b7f31 and others, a guard page is installed for
-@@ -1383,7 +1383,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+@@ -1383,7 +1385,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
           VG_(clo_max_guard_pages) = VG_(clo_max_threads);
  #endif
        }
@@ -1807,7 +2311,7 @@ index 9a6bf04..7102d54 100644
        if VG_INT_CLOM(cloE, argv[i], "--max-guard-pages", VG_(clo_max_guard_pages)) {}
  #endif
     }
-@@ -1419,7 +1419,13 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+@@ -1419,7 +1421,13 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
          assumption that it points into the same aggregate as the other
          pointer its compared against.  I.e. the behaviour is possibly
          defined." (Analysis by Florian Krohm). */
@@ -1821,7 +2325,7 @@ index 9a6bf04..7102d54 100644
          /* something's wrong.  Stop. */
          VG_(debugLog)(0, "main", "Root stack %p to %p, a local %p\n",
                            limLo, limHi, aLocal );
-@@ -1670,7 +1676,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+@@ -1670,7 +1678,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
     if (!need_help) {
        VG_(debugLog)(1, "main", "Create initial image\n");
  
@@ -1830,12 +2334,12 @@ index 9a6bf04..7102d54 100644
        the_iicii.argv              = argv;
        the_iicii.envp              = envp;
        the_iicii.toolname          = VG_(clo_toolname);
-@@ -1709,13 +1715,13 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+@@ -1709,13 +1717,13 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
     VG_(cl_psinfo_fd) = -1;
  #endif
  
 -#if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
-+#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)   /* (z/OS: no /proc) */
     if (!need_help) {
        HChar  buf[50];   // large enough
        HChar  buf2[VG_(mkstemp_fullname_bufsz)(sizeof buf - 1)];
@@ -1846,7 +2350,7 @@ index 9a6bf04..7102d54 100644
        /* Fake /proc/<pid>/cmdline only on Linux and Solaris if supported. */
        HChar  nul[1];
        const HChar* exename;
-@@ -1748,7 +1754,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+@@ -1748,7 +1756,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
           VG_(err_config_error)("Can't delete client cmdline file in %s\n", buf2);
  
        VG_(cl_cmdline_fd) = fd;
@@ -1855,7 +2359,7 @@ index 9a6bf04..7102d54 100644
  
  #if !defined(VGO_freebsd)
  
-@@ -1945,7 +1951,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+@@ -1945,7 +1953,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
     addr2dihandle = VG_(newXA)( VG_(malloc), "main.vm.2",
                                 VG_(free), sizeof(Addr_n_ULong) );
  
@@ -1864,7 +2368,23 @@ index 9a6bf04..7102d54 100644
     { Addr* seg_starts;
       Int   n_seg_starts;
       Addr_n_ULong anu;
-@@ -2463,7 +2469,7 @@ void shutdown_actions_NORETURN( ThreadId tid,
+@@ -1980,6 +1988,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+    // address range for the stage2 binary confuses the debug info reader.
+    //   p: aspacem
+    //--------------------------------------------------------------
++#  if !defined(VGO_zos)   /* (z/OS: no trampoline page yet) */
+    { Bool change_ownership_v_c_OK;
+      Addr co_start   = VG_PGROUNDDN( (Addr)&VG_(trampoline_stuff_start) );
+      Addr co_endPlus = VG_PGROUNDUP( (Addr)&VG_(trampoline_stuff_end) );
+@@ -1991,6 +2000,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+         = VG_(am_change_ownership_v_to_c)( co_start, co_endPlus - co_start );
+      vg_assert(change_ownership_v_c_OK);
+    }
++#  endif
+ 
+    if (VG_(clo_xml)) {
+       HChar buf[50];    // large enough
+@@ -2463,7 +2473,7 @@ void shutdown_actions_NORETURN( ThreadId tid,
  */
  static void final_tidyup(ThreadId tid)
  {
@@ -1873,7 +2393,7 @@ index 9a6bf04..7102d54 100644
     Addr freeres_wrapper = VG_(client_freeres_wrapper);
  
     vg_assert(VG_(is_running_thread)(tid));
-@@ -2936,7 +2942,7 @@ asm("\n"
+@@ -2936,7 +2946,7 @@ asm("\n"
      "\tnop\n"
      "\ttrap\n"
  );
@@ -1882,7 +2402,7 @@ index 9a6bf04..7102d54 100644
  /*
      This is the canonical entry point, usually the first thing in the text
      segment. Most registers' values are unspecified, except for:
-@@ -3227,6 +3233,44 @@ void _start_in_C_linux ( UWord* pArgc )
+@@ -3227,6 +3237,44 @@ void _start_in_C_linux ( UWord* pArgc )
  }
  
  
@@ -1950,10 +2470,22 @@ index 3a08520..80ccec2 100644
  // used for the fields is too small.
  void VG_(mallinfo2) ( ThreadId tid, struct vg_mallinfo2* mi )
 diff --git a/coregrind/m_options.c b/coregrind/m_options.c
-index 5373cbf..393b612 100644
+index 5373cbf..b10c07d 100644
 --- a/coregrind/m_options.c
 +++ b/coregrind/m_options.c
-@@ -168,7 +168,7 @@ VgXTMemory VG_(clo_xtree_memory) =  Vg_XTMemory_None;
+@@ -99,8 +99,10 @@ Int   VG_(clo_show_error_list) = 0;
+     || defined(VGPV_x86_linux_android) \
+     || defined(VGPV_mips32_linux_android) \
+     || defined(VGPV_arm64_linux_android) \
+-    || defined(VGP_nanomips_linux)
++    || defined(VGP_nanomips_linux) \
++    || defined(VGO_zos)
+ VgVgdb VG_(clo_vgdb)           = Vg_VgdbNo; // currently disabled on Android
++                                            // (z/OS: no vgdb yet)
+ #else
+ VgVgdb VG_(clo_vgdb)           = Vg_VgdbYes;
+ #endif
+@@ -168,7 +170,7 @@ VgXTMemory VG_(clo_xtree_memory) =  Vg_XTMemory_None;
  const HChar* VG_(clo_xtree_memory_file) = "xtmemory.kcg.%p";
  Bool VG_(clo_xtree_compress_strings) = True;
  
@@ -1962,7 +2494,7 @@ index 5373cbf..393b612 100644
  Bool VG_(clo_enable_debuginfod) = True;
  #endif
  Int    VG_(clo_dump_error)     = 0;
-@@ -188,7 +188,7 @@ Bool   VG_(clo_keep_debuginfo) = False;
+@@ -188,7 +190,7 @@ Bool   VG_(clo_keep_debuginfo) = False;
  Bool   VG_(clo_show_emwarns)   = False;
  Word   VG_(clo_max_stackframe) = 2000000;
  UInt   VG_(clo_max_threads)    = MAX_THREADS_DEFAULT;
@@ -2034,7 +2566,7 @@ index 2bef110..39b91ce 100644
  #else
  Bool   VG_(clo_realloc_zero_bytes_frees) = False;
 diff --git a/coregrind/m_scheduler/scheduler.c b/coregrind/m_scheduler/scheduler.c
-index 88f0c58..22da6b0 100644
+index 88f0c58..60fb4ef 100644
 --- a/coregrind/m_scheduler/scheduler.c
 +++ b/coregrind/m_scheduler/scheduler.c
 @@ -516,7 +516,7 @@ void VG_(vg_yield)(void)
@@ -2055,7 +2587,56 @@ index 88f0c58..22da6b0 100644
     /* no other fields to clear */
  #  elif defined(VGO_freebsd)
     /* no other fields to clear */
-@@ -2167,10 +2167,10 @@ void do_client_request ( ThreadId tid )
+@@ -1135,6 +1135,12 @@ static void handle_tt_miss ( ThreadId tid )
+    Bool found;
+    Addr ip = VG_(get_IP)(tid);
+ 
++#  if defined(VGO_zos)
++   /* a callable service's stub, or exit(): not translated */
++   if (VG_(zos_service)(tid, ip))
++      return;
++#  endif
++
+    /* Trivial event.  Miss in the fast-cache.  Do a full
+       lookup for it. */
+    found = VG_(search_transtab)( NULL, NULL, NULL,
+@@ -1165,6 +1171,11 @@ void handle_chain_me ( ThreadId tid, void* place_to_chain, Bool toFastEP )
+    SECno to_sNo         = INV_SNO;
+    TTEno to_tteNo       = INV_TTE;
+ 
++#  if defined(VGO_zos)
++   if (VG_(zos_service)(tid, ip))   /* (not translated: not chained to) */
++      return;
++#  endif
++
+    found = VG_(search_transtab)( NULL, &to_sNo, &to_tteNo,
+                                  ip, False/*dont_upd_fast_cache*/ );
+    if (!found) {
+@@ -1585,6 +1596,10 @@ VgSchedReturnCode VG_(scheduler) ( ThreadId tid )
+       case VEX_TRC_JMP_SYS_INT210:  /* x86-solaris */
+       /* amd64-linux, ppc32-linux, amd64-darwin, amd64-solaris */
+       case VEX_TRC_JMP_SYS_SYSCALL:
++#        if defined(VGO_zos)
++         VG_(zos_svc)(tid);   /* (an SVC: natively, syswrap-s390x-zos.c) */
++         break;
++#        endif
+ 	 handle_syscall(tid, trc[0]);
+          if (VG_(clo_sanity_level) >= 3)
+ 	    VG_(sanity_check_general)(True); /* sanity-check every syscall */
+@@ -1696,6 +1711,12 @@ VgSchedReturnCode VG_(scheduler) ( ThreadId tid )
+       case VEX_TRC_JMP_NODECODE: {
+          Addr addr = VG_(get_IP)(tid);
+ 
++#        if defined(VGO_zos)
++         /* PC, SAC, the linkage stack's, SAM...: syswrap-s390x-zos.c */
++         if (VG_(zos_system_insn)(tid))
++            break;
++#        endif
++
+          if (VG_(clo_sigill_diag)) {
+             VG_(umsg)(
+                "valgrind: Unrecognised instruction at address %#lx.\n", addr);
+@@ -2167,10 +2188,10 @@ void do_client_request ( ThreadId tid )
  	 info->tl___builtin_vec_delete = VG_(tdict).tool___builtin_vec_delete;
  	 info->tl___builtin_vec_delete_aligned = VG_(tdict).tool___builtin_vec_delete_aligned;
  	 info->tl_malloc_usable_size   = VG_(tdict).tool_malloc_usable_size;
@@ -2082,31 +2663,39 @@ index 628a032..05abb91 100644
  /* Extend the stack segment downwards if needed so as to ensure the
     new signal frames are mapped to something.  Return a Bool
 diff --git a/coregrind/m_signals.c b/coregrind/m_signals.c
-index 17069df..e141d1f 100644
+index 17069df..cf8cf71 100644
 --- a/coregrind/m_signals.c
 +++ b/coregrind/m_signals.c
-@@ -565,6 +565,20 @@ VgHashTable *ht_sigchld_ignore = NULL;
+@@ -565,6 +565,28 @@ VgHashTable *ht_sigchld_ignore = NULL;
          (srP)->misc.ARM64.x30 = (uc)->uc_mcontext.mc_gpregs.gp_lr; \
        }
  
 +#elif defined(VGP_s390x_zos)
 +
-+/* z/OS: LE's mcontext_t is opaque (long[160]): until its layout is
-+   known here, a signal's context says nothing of where it came from,
-+   and the core takes every signal as asynchronous, not from its own or
-+   the client's code. FIXME: the PSW and registers from mcontext. */
-+#  define VG_UCONTEXT_INSTR_PTR(uc)       ((UWord)0)
-+#  define VG_UCONTEXT_STACK_PTR(uc)       ((UWord)0)
-+#  define VG_UCONTEXT_FRAME_PTR(uc)       ((UWord)0)
-+#  define VG_UCONTEXT_SYSCALL_SYSRES(uc)  VG_(mk_SysRes_Success)(0)
-+#  define VG_UCONTEXT_LINK_REG(uc)        ((UWord)0)
-+#  define VG_UCONTEXT_TO_UnwindStartRegs(srP, uc)        \
-+      { VG_(memset)((srP), 0, sizeof(*(srP))); }
++/* z/OS: the context LE gives a handler (m_syscall-zos.c passes it
++   on). LE's mcontext_t is opaque (long[160]); found by faulting with
++   known registers: the GPRs from byte 128, the PSW's mask at 552 and
++   its address at 560. XPLINK's stack pointer is R4 (biased by 2048),
++   its return address R7. */
++#  define ZOS_UC_WORD(uc, i)              (((const ULong*)(uc))[(i)])
++#  define ZOS_UC_GPR(uc, n)               ZOS_UC_WORD(uc, 16 + (n))
++#  define VG_UCONTEXT_INSTR_PTR(uc)       ((UWord)ZOS_UC_WORD(uc, 70))
++#  define VG_UCONTEXT_STACK_PTR(uc)       ((UWord)ZOS_UC_GPR(uc, 4))
++#  define VG_UCONTEXT_FRAME_PTR(uc)       ((UWord)ZOS_UC_GPR(uc, 4))
++#  define VG_UCONTEXT_SYSCALL_SYSRES(uc)  VG_(mk_SysRes_Success)(ZOS_UC_GPR(uc, 3))
++#  define VG_UCONTEXT_LINK_REG(uc)        ((UWord)ZOS_UC_GPR(uc, 7))
++#  define VG_UCONTEXT_TO_UnwindStartRegs(srP, uc)            \
++      { VG_(memset)((srP), 0, sizeof(*(srP)));              \
++        (srP)->r_pc = ZOS_UC_WORD(uc, 70);                  \
++        (srP)->r_sp = ZOS_UC_GPR(uc, 4);                    \
++        (srP)->misc.S390X.r_fp = ZOS_UC_GPR(uc, 4);         \
++        (srP)->misc.S390X.r_lr = ZOS_UC_GPR(uc, 7);         \
++      }
 +
  #elif defined(VGP_s390x_linux)
  
  #  define VG_UCONTEXT_INSTR_PTR(uc)       ((uc)->uc_mcontext.regs.psw.addr)
-@@ -693,7 +707,7 @@ VgHashTable *ht_sigchld_ignore = NULL;
+@@ -693,7 +715,7 @@ VgHashTable *ht_sigchld_ignore = NULL;
  
  /* These macros allow use of uniform names when working with
     both the Linux and Darwin vki definitions. */
@@ -2115,7 +2704,7 @@ index 17069df..e141d1f 100644
  #  define VKI_SIGINFO_si_addr  _sifields._sigfault._addr
  #  define VKI_SIGINFO_si_pid   _sifields._kill._pid
  #elif defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
-@@ -1052,7 +1066,7 @@ extern void my_sigreturn(void);
+@@ -1052,7 +1074,7 @@ extern void my_sigreturn(void);
     "    movq $" VG_STRINGIFY(__NR_darwin_fake_sigreturn) ",%rax\n" \
     "    syscall\n"
  
@@ -2124,7 +2713,7 @@ index 17069df..e141d1f 100644
  #  define _MY_SIGRETURN(name) \
     ".text\n" \
     ".globl my_sigreturn\n" \
-@@ -1122,9 +1136,15 @@ extern void my_sigreturn(void);
+@@ -1122,9 +1144,15 @@ extern void my_sigreturn(void);
  #endif
  
  #define MY_SIGRETURN(name)  _MY_SIGRETURN(name)
@@ -2140,7 +2729,7 @@ index 17069df..e141d1f 100644
  
  
  static void handle_SCSS_change ( Bool force_update )
-@@ -1731,7 +1751,7 @@ void VG_(kill_self)(Int sigNo)
+@@ -1731,7 +1759,7 @@ void VG_(kill_self)(Int sigNo)
  // pass in some other details that can help when si_code is unreliable.
  static Bool is_signal_from_kernel(ThreadId tid, int signum, int si_code)
  {
@@ -2149,7 +2738,7 @@ index 17069df..e141d1f 100644
     // On Linux, SI_USER is zero, negative values are from the user, positive
     // values are from the kernel.  There are SI_FROMUSER and SI_FROMKERNEL
     // macros but we don't use them here because other platforms don't have
-@@ -1866,7 +1886,7 @@ static void default_action(const vki_siginfo_t *info, ThreadId tid)
+@@ -1866,7 +1894,7 @@ static void default_action(const vki_siginfo_t *info, ThreadId tid)
     if (!terminate)
        return;			/* nothing to do */
  
@@ -2158,7 +2747,7 @@ index 17069df..e141d1f 100644
     if (terminate && (tst->ptrace & VKI_PT_PTRACED)
         && (sigNo != VKI_SIGKILL)) {
        VG_(kill)(VG_(getpid)(), VKI_SIGSTOP);
-@@ -2006,7 +2026,7 @@ static void default_action(const vki_siginfo_t *info, ThreadId tid)
+@@ -2006,7 +2034,7 @@ static void default_action(const vki_siginfo_t *info, ThreadId tid)
           likely cause a segfault. */
        if (VG_(is_valid_tid)(tid)) {
           Word first_ip_delta = 0;
@@ -2167,7 +2756,7 @@ index 17069df..e141d1f 100644
           /* Make sure that the address stored in the stack pointer is 
              located in a mapped page. That is not necessarily so. E.g.
              consider the scenario where the stack pointer was decreased
-@@ -2113,7 +2133,7 @@ static void deliver_signal ( ThreadId tid, const vki_siginfo_t *info,
+@@ -2113,7 +2141,7 @@ static void deliver_signal ( ThreadId tid, const vki_siginfo_t *info,
     void			*handler_fn;
     ThreadState		*tst = VG_(get_ThreadState)(tid);
  
@@ -2176,7 +2765,7 @@ index 17069df..e141d1f 100644
     /* If this signal is SIGCHLD and it came from a process which valgrind
        created for some internal use, then it should not be delivered to
        the client.  */
-@@ -2458,7 +2478,7 @@ static vki_siginfo_t *next_queued(ThreadId tid, const vki_sigset_t *set)
+@@ -2458,7 +2486,7 @@ static vki_siginfo_t *next_queued(ThreadId tid, const vki_sigset_t *set)
  
  static int sanitize_si_code(int si_code)
  {
@@ -2185,7 +2774,7 @@ index 17069df..e141d1f 100644
     /* The linux kernel uses the top 16 bits of si_code for it's own
        use and only exports the bottom 16 bits to user space - at least
        that is the theory, but it turns out that there are some kernels
-@@ -2801,7 +2821,7 @@ void sync_signalhandler_from_user ( ThreadId tid,
+@@ -2801,7 +2829,7 @@ void sync_signalhandler_from_user ( ThreadId tid,
        if (VG_(clo_trace_signals))
           VG_(dmsg)("Routing user-sent sync signal %d via queue\n", sigNo);
  
@@ -2194,7 +2783,7 @@ index 17069df..e141d1f 100644
        /* On Linux, first we have to do a sanity check of the siginfo. */
        if (info->VKI_SIGINFO_si_pid == 0) {
           /* There's a per-user limit of pending siginfo signals.  If
-@@ -2838,7 +2858,7 @@ void sync_signalhandler_from_user ( ThreadId tid,
+@@ -2838,7 +2866,7 @@ void sync_signalhandler_from_user ( ThreadId tid,
  #     endif
  
        qtid = 0;         /* shared pending by default */
@@ -2276,8 +2865,900 @@ index b9cf0e6..346a93e 100644
     /* glibc might insert some extra frames before doing a syscall to support
        thread cancellation.  This breaks various suppressions and regtests
        involving checking syscall arguments. So when processing a syscall just
+diff --git a/coregrind/m_syscall-zos.c b/coregrind/m_syscall-zos.c
+new file mode 100644
+index 0000000..ec86eb1
+--- /dev/null
++++ b/coregrind/m_syscall-zos.c
+@@ -0,0 +1,886 @@
++/*--------------------------------------------------------------------*/
++/*--- The core's system calls on z/OS: Linux's, done with LE's.    ---*/
++/*---                                                 m_syscall-zos.c ---*/
++/*--------------------------------------------------------------------*/
++
++/*
++   This file is part of Valgrind, a dynamic binary instrumentation
++   framework.
++
++   This program is free software; you can redistribute it and/or
++   modify it under the terms of the GNU General Public License as
++   published by the Free Software Foundation; either version 3 of the
++   License, or (at your option) any later version.
++
++   The GNU General Public License is contained in the file COPYING.
++*/
++
++/* Valgrind's core on z/OS is built as Linux's (VGO_zos taken for
++   VGO_linux in the common code, vki-linux.h its kernel interface), so
++   it asks for Linux's system calls, with s390x Linux's numbers, flags,
++   structures and errno values. z/OS has no system call numbers: its
++   kernel interface is the z/OS UNIX callable services, which LE's C
++   library calls. Here each call the core makes is done with LE's,
++   translating its arguments and results between Linux's values and
++   LE's (zsl, which runs Linux programs on z/OS, does the same the
++   other way round).
++
++   The client's calls are not these: they are the callable services
++   themselves, run natively (m_syswrap). */
++
++#if defined(VGO_zos)
++
++#include "pub_core_basics.h"
++#include "pub_core_vki.h"
++#include "pub_core_vkiscnums.h"
++#include "pub_core_debuglog.h"
++#include "pub_core_libcbase.h"
++#include "pub_core_syscall.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <pthread.h>
++#include <sched.h>
++#include <dirent.h>
++#include <sys/mman.h>
++#include <sys/resource.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/time.h>
++#include <sys/utsname.h>
++#include <sys/wait.h>
++
++/* ------------------------------------------------------------------ */
++/* errno                                                              */
++/* ------------------------------------------------------------------ */
++
++/* (Linux values vki-linux.h does not name) */
++#ifndef VKI_RLIMIT_CPU
++#  define VKI_RLIMIT_CPU 0
++#endif
++#ifndef VKI_RLIMIT_FSIZE
++#  define VKI_RLIMIT_FSIZE 1
++#endif
++#ifndef VKI_RLIMIT_AS
++#  define VKI_RLIMIT_AS 9
++#endif
++#ifndef VKI_POLLOUT
++#  define VKI_POLLOUT 0x0004
++#endif
++#ifndef VKI_POLLPRI
++#  define VKI_POLLPRI 0x0002
++#endif
++#ifndef VKI_POLLERR
++#  define VKI_POLLERR 0x0008
++#endif
++#ifndef VKI_POLLHUP
++#  define VKI_POLLHUP 0x0010
++#endif
++#ifndef VKI_POLLNVAL
++#  define VKI_POLLNVAL 0x0020
++#endif
++/* (Linux errnos vki-linux.h does not name) */
++#ifndef VKI_EDEADLK
++#  define VKI_EDEADLK 35
++#endif
++#ifndef VKI_ENAMETOOLONG
++#  define VKI_ENAMETOOLONG 36
++#endif
++#ifndef VKI_ENOLCK
++#  define VKI_ENOLCK 37
++#endif
++#ifndef VKI_ENOTEMPTY
++#  define VKI_ENOTEMPTY 39
++#endif
++#ifndef VKI_ELOOP
++#  define VKI_ELOOP 40
++#endif
++#ifndef VKI_ETXTBSY
++#  define VKI_ETXTBSY 26
++#endif
++#ifndef VKI_EOVERFLOW
++#  define VKI_EOVERFLOW 75
++#endif
++#ifndef VKI_ENOTSOCK
++#  define VKI_ENOTSOCK 88
++#endif
++#ifndef VKI_EOPNOTSUPP
++#  define VKI_EOPNOTSUPP 95
++#endif
++#ifndef VKI_EAFNOSUPPORT
++#  define VKI_EAFNOSUPPORT 97
++#endif
++#ifndef VKI_EADDRINUSE
++#  define VKI_EADDRINUSE 98
++#endif
++#ifndef VKI_ECONNRESET
++#  define VKI_ECONNRESET 104
++#endif
++#ifndef VKI_ENOTCONN
++#  define VKI_ENOTCONN 107
++#endif
++#ifndef VKI_ETIMEDOUT
++#  define VKI_ETIMEDOUT 110
++#endif
++#ifndef VKI_ECONNREFUSED
++#  define VKI_ECONNREFUSED 111
++#endif
++#ifndef VKI_EINPROGRESS
++#  define VKI_EINPROGRESS 115
++#endif
++#ifndef VKI_ENOSYS
++#  define VKI_ENOSYS 38
++#endif
++#ifndef VKI_EDOM
++#  define VKI_EDOM 33
++#endif
++#ifndef VKI_ERANGE
++#  define VKI_ERANGE 34
++#endif
++#ifndef VKI_EMLINK
++#  define VKI_EMLINK 31
++#endif
++#ifndef VKI_EPIPE
++#  define VKI_EPIPE 32
++#endif
++
++static const struct { int z; int l; } errno_map[] = {
++   { EPERM, VKI_EPERM }, { ENOENT, VKI_ENOENT }, { ESRCH, VKI_ESRCH },
++   { EINTR, VKI_EINTR }, { EIO, VKI_EIO }, { ENXIO, VKI_ENXIO },
++   { E2BIG, VKI_E2BIG }, { ENOEXEC, VKI_ENOEXEC }, { EBADF, VKI_EBADF },
++   { ECHILD, VKI_ECHILD }, { EAGAIN, VKI_EAGAIN }, { ENOMEM, VKI_ENOMEM },
++   { EACCES, VKI_EACCES }, { EFAULT, VKI_EFAULT }, { EBUSY, VKI_EBUSY },
++   { EEXIST, VKI_EEXIST }, { EXDEV, VKI_EXDEV }, { ENODEV, VKI_ENODEV },
++   { ENOTDIR, VKI_ENOTDIR }, { EISDIR, VKI_EISDIR }, { EINVAL, VKI_EINVAL },
++   { ENFILE, VKI_ENFILE }, { EMFILE, VKI_EMFILE }, { ENOTTY, VKI_ENOTTY },
++   { EFBIG, VKI_EFBIG }, { ENOSPC, VKI_ENOSPC }, { ESPIPE, VKI_ESPIPE },
++   { EROFS, VKI_EROFS }, { EMLINK, VKI_EMLINK }, { EPIPE, VKI_EPIPE },
++   { EDOM, VKI_EDOM }, { ERANGE, VKI_ERANGE }, { EDEADLK, VKI_EDEADLK },
++   { ENAMETOOLONG, VKI_ENAMETOOLONG }, { ENOLCK, VKI_ENOLCK },
++   { ENOSYS, VKI_ENOSYS }, { ENOTEMPTY, VKI_ENOTEMPTY }, { ELOOP, VKI_ELOOP },
++   { ETXTBSY, VKI_ETXTBSY }, { EOVERFLOW, VKI_EOVERFLOW },
++   { ENOTSOCK, VKI_ENOTSOCK }, { EOPNOTSUPP, VKI_EOPNOTSUPP },
++   { EAFNOSUPPORT, VKI_EAFNOSUPPORT }, { EADDRINUSE, VKI_EADDRINUSE },
++   { ECONNRESET, VKI_ECONNRESET }, { ENOTCONN, VKI_ENOTCONN },
++   { ETIMEDOUT, VKI_ETIMEDOUT }, { ECONNREFUSED, VKI_ECONNREFUSED },
++   { EINPROGRESS, VKI_EINPROGRESS }, { EWOULDBLOCK, VKI_EAGAIN },
++};
++
++static UWord l_errno ( int e )
++{
++   UInt i;
++   for (i = 0; i < sizeof(errno_map) / sizeof(errno_map[0]); i++)
++      if (errno_map[i].z == e) return (UWord)errno_map[i].l;
++   VG_(debugLog)(2, "syscall", "z/OS errno %d: EIO\n", e);
++   return VKI_EIO;
++}
++
++static SysRes res ( long r )
++{
++   return r == -1 ? VG_(mk_SysRes_Error)( l_errno(errno) )
++                  : VG_(mk_SysRes_Success)( (UWord)r );
++}
++
++static SysRes err ( UWord lerr ) { return VG_(mk_SysRes_Error)( lerr ); }
++
++/* ------------------------------------------------------------------ */
++/* open flags, file modes, stat                                       */
++/* ------------------------------------------------------------------ */
++
++/* Linux's (s390x, the generic values) */
++#define L_O_ACCMODE   00000003
++#define L_O_CREAT     00000100
++#define L_O_EXCL      00000200
++#define L_O_NOCTTY    00000400
++#define L_O_TRUNC     00001000
++#define L_O_APPEND    00002000
++#define L_O_NONBLOCK  00004000
++#define L_O_DSYNC     00010000
++#define L_O_LARGEFILE 00100000
++#define L_O_DIRECTORY 00200000
++#define L_O_NOFOLLOW  00400000
++#define L_O_CLOEXEC   02000000
++#define L_O_SYNC      04010000
++
++static int open_flags_to_zos ( UWord lf )
++{
++   int zf;
++   switch (lf & L_O_ACCMODE) {
++      case 1:  zf = O_WRONLY; break;
++      case 2:  zf = O_RDWR;   break;
++      default: zf = O_RDONLY; break;
++   }
++   if (lf & L_O_CREAT)    zf |= O_CREAT;
++   if (lf & L_O_EXCL)     zf |= O_EXCL;
++   if (lf & L_O_NOCTTY)   zf |= O_NOCTTY;
++   if (lf & L_O_TRUNC)    zf |= O_TRUNC;
++   if (lf & L_O_APPEND)   zf |= O_APPEND;
++   if (lf & L_O_NONBLOCK) zf |= O_NONBLOCK;
++   if ((lf & L_O_SYNC) == L_O_SYNC) zf |= O_SYNC;
++#  ifdef O_CLOEXEC
++   if (lf & L_O_CLOEXEC)  zf |= O_CLOEXEC;
++#  endif
++#  ifdef O_NOFOLLOW
++   if (lf & L_O_NOFOLLOW) zf |= O_NOFOLLOW;
++#  endif
++   return zf;
++}
++
++static UWord open_flags_from_zos ( int zf )
++{
++   UWord lf;
++   switch (zf & O_ACCMODE) {
++      case O_WRONLY: lf = 1; break;
++      case O_RDWR:   lf = 2; break;
++      default:       lf = 0; break;
++   }
++   if (zf & O_APPEND)   lf |= L_O_APPEND;
++   if (zf & O_NONBLOCK) lf |= L_O_NONBLOCK;
++   if (zf & O_SYNC)     lf |= L_O_SYNC;
++   return lf;
++}
++
++static UInt mode_from_zos ( mode_t m )
++{
++   UInt l = m & 07777;
++   if (S_ISREG(m))       l |= VKI_S_IFREG;
++   else if (S_ISDIR(m))  l |= VKI_S_IFDIR;
++   else if (S_ISLNK(m))  l |= VKI_S_IFLNK;
++   else if (S_ISCHR(m))  l |= VKI_S_IFCHR;
++   else if (S_ISBLK(m))  l |= VKI_S_IFBLK;
++   else if (S_ISFIFO(m)) l |= VKI_S_IFIFO;
++   else if (S_ISSOCK(m)) l |= VKI_S_IFSOCK;
++   return l;
++}
++
++static void stat_from_zos ( const struct stat* z, struct vki_stat* l )
++{
++   VG_(memset)( l, 0, sizeof(*l) );
++   l->st_dev     = z->st_dev;
++   l->st_ino     = z->st_ino;
++   l->st_nlink   = z->st_nlink;
++   l->st_mode    = mode_from_zos(z->st_mode);
++   l->st_uid     = z->st_uid;
++   l->st_gid     = z->st_gid;
++   l->st_rdev    = z->st_rdev;
++   l->st_size    = z->st_size;
++   l->st_atime   = z->st_atime;
++   l->st_mtime   = z->st_mtime;
++   l->st_ctime   = z->st_ctime;
++   l->st_blksize = z->st_blksize;
++   l->st_blocks  = z->st_blocks;
++}
++
++static SysRes do_stat ( int r, const struct stat* z, UWord lbuf )
++{
++   if (r == -1) return res(-1);
++   stat_from_zos( z, (struct vki_stat*)lbuf );
++   return VG_(mk_SysRes_Success)( 0 );
++}
++
++/* ------------------------------------------------------------------ */
++/* signals                                                            */
++/* ------------------------------------------------------------------ */
++
++/* Linux's signal numbers (VKI_SIG*) and LE's */
++static const struct { int l; int z; } sig_map[] = {
++   { VKI_SIGHUP, SIGHUP }, { VKI_SIGINT, SIGINT }, { VKI_SIGQUIT, SIGQUIT },
++   { VKI_SIGILL, SIGILL }, { VKI_SIGTRAP, SIGTRAP }, { VKI_SIGABRT, SIGABRT },
++   { VKI_SIGBUS, SIGBUS }, { VKI_SIGFPE, SIGFPE }, { VKI_SIGKILL, SIGKILL },
++   { VKI_SIGUSR1, SIGUSR1 }, { VKI_SIGSEGV, SIGSEGV }, { VKI_SIGUSR2, SIGUSR2 },
++   { VKI_SIGPIPE, SIGPIPE }, { VKI_SIGALRM, SIGALRM }, { VKI_SIGTERM, SIGTERM },
++   { VKI_SIGCHLD, SIGCHLD }, { VKI_SIGCONT, SIGCONT }, { VKI_SIGSTOP, SIGSTOP },
++   { VKI_SIGTSTP, SIGTSTP }, { VKI_SIGTTIN, SIGTTIN }, { VKI_SIGTTOU, SIGTTOU },
++   { VKI_SIGURG, SIGURG }, { VKI_SIGXCPU, SIGXCPU }, { VKI_SIGXFSZ, SIGXFSZ },
++   { VKI_SIGVTALRM, SIGVTALRM }, { VKI_SIGPROF, SIGPROF },
++   { VKI_SIGWINCH, SIGWINCH }, { VKI_SIGIO, SIGIO }, { VKI_SIGSYS, SIGSYS },
++};
++#define N_SIG_MAP (sizeof(sig_map) / sizeof(sig_map[0]))
++
++static int sig_to_zos ( int l )
++{
++   UInt i;
++   if (l == 0) return 0;
++   for (i = 0; i < N_SIG_MAP; i++)
++      if (sig_map[i].l == l) return sig_map[i].z;
++   return -1;
++}
++
++static int sig_from_zos ( int z )
++{
++   UInt i;
++   for (i = 0; i < N_SIG_MAP; i++)
++      if (sig_map[i].z == z) return sig_map[i].l;
++   return -1;
++}
++
++static void sigset_to_zos ( const vki_sigset_t* l, sigset_t* z )
++{
++   UInt i;
++   sigemptyset(z);
++   if (!l) return;
++   for (i = 0; i < N_SIG_MAP; i++)
++      if (l->sig[0] & (1UL << (sig_map[i].l - 1)))
++         sigaddset(z, sig_map[i].z);
++}
++
++static void sigset_from_zos ( const sigset_t* z, vki_sigset_t* l )
++{
++   UInt i;
++   VG_(memset)( l, 0, sizeof(*l) );
++   for (i = 0; i < N_SIG_MAP; i++)
++      if (sigismember(z, sig_map[i].z) == 1)
++         l->sig[0] |= 1UL << (sig_map[i].l - 1);
++}
++
++static void siginfo_from_zos ( int lsig, const siginfo_t* z, vki_siginfo_t* l )
++{
++   VG_(memset)( l, 0, sizeof(*l) );
++   l->si_signo = lsig;
++   if (!z) return;
++   l->si_errno = z->si_errno;
++   l->si_code  = z->si_code;
++   switch (lsig) {
++      case VKI_SIGSEGV: case VKI_SIGBUS: case VKI_SIGILL: case VKI_SIGFPE:
++      case VKI_SIGTRAP:
++         l->_sifields._sigfault._addr = z->si_addr;
++         break;
++      case VKI_SIGCHLD:
++         l->_sifields._sigchld._pid    = z->si_pid;
++         l->_sifields._sigchld._uid    = z->si_uid;
++         l->_sifields._sigchld._status = z->si_status;
++         break;
++      default:
++         l->_sifields._kill._pid = z->si_pid;
++         l->_sifields._kill._uid = z->si_uid;
++         break;
++   }
++}
++
++/* The core's handlers take Linux's (signal, siginfo, ucontext): LE
++   calls this one, which calls the core's with Linux's signal number
++   and siginfo. The ucontext is LE's (m_signals.c's VG_UCONTEXT_* for
++   z/OS read it). */
++typedef void (*l_handler_t)(Int, vki_siginfo_t*, void*);
++static l_handler_t l_handlers[_VKI_NSIG + 1];
++
++static void sig_dispatch ( int zsig, siginfo_t* zi, void* uc )
++{
++   vki_siginfo_t li;
++   int lsig = sig_from_zos(zsig);
++   if (lsig <= 0 || !l_handlers[lsig]) return;
++   siginfo_from_zos( lsig, zi, &li );
++   if ((lsig == VKI_SIGSEGV || lsig == VKI_SIGILL || lsig == VKI_SIGBUS
++        || lsig == VKI_SIGFPE) && VG_(debugLog_getLevel)() >= 2) {
++      /* (LE's context: GPRs from word 16, the PSW at words 69 and 70) */
++      const ULong* w = (const ULong*)uc;
++      Int i;
++      VG_(debugLog)(2, "syscall", "z/OS signal %d at PSW %016llx %016llx\n",
++                    lsig, w[69], w[70]);
++      for (i = 0; i < 16; i += 4)
++         VG_(debugLog)(2, "syscall", "  R%-2d %016llx %016llx %016llx %016llx\n",
++                       i, w[16 + i], w[17 + i], w[18 + i], w[19 + i]);
++   }
++   l_handlers[lsig]( lsig, &li, uc );
++}
++
++static SysRes do_sigaction ( UWord lsig, const struct vki_sigaction* lact,
++                             struct vki_sigaction* lold )
++{
++   struct sigaction za, zo;
++   int zsig = sig_to_zos((int)lsig);
++   l_handler_t prev;
++   if (zsig <= 0 || lsig > _VKI_NSIG) return err(VKI_EINVAL);
++   prev = l_handlers[lsig];
++   if (lact) {
++      VG_(memset)( &za, 0, sizeof(za) );
++      if (lact->ksa_handler == VKI_SIG_DFL || lact->ksa_handler == VKI_SIG_IGN) {
++         za.sa_handler = lact->ksa_handler == VKI_SIG_DFL ? SIG_DFL : SIG_IGN;
++      } else {
++         za.sa_sigaction = sig_dispatch;
++         za.sa_flags |= SA_SIGINFO;
++      }
++      sigset_to_zos( &lact->sa_mask, &za.sa_mask );
++      if (lact->sa_flags & VKI_SA_ONSTACK)   za.sa_flags |= SA_ONSTACK;
++      if (lact->sa_flags & VKI_SA_RESTART)   za.sa_flags |= SA_RESTART;
++      if (lact->sa_flags & VKI_SA_NODEFER)   za.sa_flags |= SA_NODEFER;
++      if (lact->sa_flags & VKI_SA_RESETHAND) za.sa_flags |= SA_RESETHAND;
++      if (lact->sa_flags & VKI_SA_NOCLDSTOP) za.sa_flags |= SA_NOCLDSTOP;
++   }
++   if (sigaction( zsig, lact ? &za : NULL, &zo ) == -1)
++      return res(-1);
++   if (lact)
++      l_handlers[lsig] = (lact->ksa_handler == VKI_SIG_DFL
++                          || lact->ksa_handler == VKI_SIG_IGN)
++                         ? NULL : (l_handler_t)lact->ksa_handler;
++   if (lold) {
++      VG_(memset)( lold, 0, sizeof(*lold) );
++      if ((zo.sa_flags & SA_SIGINFO) && zo.sa_sigaction == sig_dispatch && prev)
++         lold->ksa_handler = (__vki_sighandler_t)prev;
++      else if (zo.sa_handler == SIG_IGN)
++         lold->ksa_handler = VKI_SIG_IGN;
++      else
++         lold->ksa_handler = VKI_SIG_DFL;
++      sigset_from_zos( &zo.sa_mask, &lold->sa_mask );
++      if (zo.sa_flags & SA_ONSTACK)   lold->sa_flags |= VKI_SA_ONSTACK;
++      if (zo.sa_flags & SA_RESTART)   lold->sa_flags |= VKI_SA_RESTART;
++      if (zo.sa_flags & SA_NODEFER)   lold->sa_flags |= VKI_SA_NODEFER;
++      if (zo.sa_flags & SA_RESETHAND) lold->sa_flags |= VKI_SA_RESETHAND;
++      if (zo.sa_flags & SA_NOCLDSTOP) lold->sa_flags |= VKI_SA_NOCLDSTOP;
++      if (lold->ksa_handler != VKI_SIG_DFL && lold->ksa_handler != VKI_SIG_IGN)
++         lold->sa_flags |= VKI_SA_SIGINFO;
++   }
++   return VG_(mk_SysRes_Success)( 0 );
++}
++
++static int how_to_zos ( UWord how )
++{
++   return how == VKI_SIG_BLOCK ? SIG_BLOCK
++        : how == VKI_SIG_UNBLOCK ? SIG_UNBLOCK : SIG_SETMASK;
++}
++
++static SysRes do_sigmask ( UWord how, const vki_sigset_t* set,
++                           vki_sigset_t* old )
++{
++   sigset_t zs, zo;
++   int e;
++   if (set) sigset_to_zos( set, &zs );
++   /* (the thread's mask: the core may have threads) */
++   e = pthread_sigmask( how_to_zos(how), set ? &zs : NULL, &zo );
++   if (e) return err( l_errno(e) );
++   if (old) sigset_from_zos( &zo, old );
++   return VG_(mk_SysRes_Success)( 0 );
++}
++
++static SysRes do_sigtimedwait ( const vki_sigset_t* set, vki_siginfo_t* info,
++                                const struct vki_timespec* ts )
++{
++   sigset_t zs;
++   siginfo_t zi;
++   struct timespec zt;
++   int zsig, lsig;
++   sigset_to_zos( set, &zs );
++   if (ts) { zt.tv_sec = ts->tv_sec; zt.tv_nsec = ts->tv_nsec; }
++   zsig = sigtimedwait( &zs, &zi, ts ? &zt : NULL );
++   if (zsig == -1) return res(-1);
++   lsig = sig_from_zos(zsig);
++   if (info) siginfo_from_zos( lsig, &zi, info );
++   return VG_(mk_SysRes_Success)( (UWord)lsig );
++}
++
++static SysRes do_sigaltstack ( const vki_stack_t* lss, vki_stack_t* loss )
++{
++   stack_t zs, zo;
++   if (lss) {
++      zs.ss_sp    = lss->ss_sp;
++      zs.ss_size  = lss->ss_size;
++      zs.ss_flags = (lss->ss_flags & VKI_SS_DISABLE) ? SS_DISABLE : 0;
++   }
++   if (sigaltstack( lss ? &zs : NULL, &zo ) == -1) return res(-1);
++   if (loss) {
++      loss->ss_sp    = zo.ss_sp;
++      loss->ss_size  = zo.ss_size;
++      loss->ss_flags = ((zo.ss_flags & SS_DISABLE) ? VKI_SS_DISABLE : 0)
++                       | ((zo.ss_flags & SS_ONSTACK) ? VKI_SS_ONSTACK : 0);
++   }
++   return VG_(mk_SysRes_Success)( 0 );
++}
++
++/* a wait status: z/OS's and Linux's macros may differ */
++static int wait_status_from_zos ( int st )
++{
++   if (WIFEXITED(st))   return (WEXITSTATUS(st) & 0xff) << 8;
++   if (WIFSIGNALED(st)) return sig_from_zos(WTERMSIG(st)) & 0x7f;
++   if (WIFSTOPPED(st))  return ((sig_from_zos(WSTOPSIG(st)) & 0xff) << 8) | 0x7f;
++   return st;
++}
++
++/* ------------------------------------------------------------------ */
++/* memory                                                             */
++/* ------------------------------------------------------------------ */
++
++/* Anonymous memory is a memory object (__moservices), above the bar,
++   where z/OS puts it: MAP_FIXED or not, the aspacemgr takes the address
++   it gets (aspacemgr-linux.c, VGO_zos). It comes in megabytes. */
++#define ZOS_MO_MAX 4096
++static struct { Addr a; SizeT len; } zos_mo[ZOS_MO_MAX];
++
++static SysRes do_mmap ( UWord start, UWord len, UWord prot, UWord flags,
++                        UWord fd, UWord off )
++{
++   void* p = NULL;
++   int zprot = 0, zflags = 0;
++   if (flags & VKI_MAP_ANONYMOUS) {
++      __mopl_t mopl;
++      Int i;
++      VG_(memset)( &mopl, 0, sizeof(mopl) );
++      mopl.__moplrequestsize  = (len + 0xFFFFF) >> 20;
++      mopl.__mopldumppriority = __MO_DUMP_PRIORITY_HEAP;   /* (EINVAL without) */
++      if (prot & VKI_PROT_EXEC)
++         mopl.__moplgetstorflags = __MOPL_EXECUTABLE;
++      if (__moservices( __MO_GETSTOR, sizeof(mopl), &mopl, &p ) != 0 || !p) {
++         VG_(debugLog)(1, "syscall", "z/OS mmap: __moservices %lu MB: "
++                       "errno %d\n", (unsigned long)mopl.__moplrequestsize,
++                       errno);
++         return err(VKI_ENOMEM);
++      }
++      VG_(memset)( p, 0, len );
++      for (i = 0; i < ZOS_MO_MAX && zos_mo[i].a; i++) ;
++      if (i < ZOS_MO_MAX) { zos_mo[i].a = (Addr)p; zos_mo[i].len = len; }
++      return VG_(mk_SysRes_Success)( (UWord)p );
++   }
++   if (prot & VKI_PROT_READ)  zprot |= PROT_READ;
++   if (prot & VKI_PROT_WRITE) zprot |= PROT_WRITE;
++   if (prot & VKI_PROT_EXEC)  zprot |= PROT_EXEC;
++   zflags = (flags & VKI_MAP_SHARED) ? MAP_SHARED : MAP_PRIVATE;
++   p = mmap( NULL, len, zprot, zflags, (int)fd, (off_t)off );
++   return p == (void*)-1L ? res(-1) : VG_(mk_SysRes_Success)( (UWord)p );
++}
++
++static SysRes do_munmap ( UWord start, UWord len )
++{
++   Int i;
++   for (i = 0; i < ZOS_MO_MAX; i++)
++      if (zos_mo[i].a == start) {   /* a memory object: whole, or kept */
++         void* p = (void*)start;
++         __mopl_t mopl;
++         VG_(memset)( &mopl, 0, sizeof(mopl) );
++         if (len >= zos_mo[i].len) {
++            __moservices( __MO_DETACH, sizeof(mopl), &mopl, &p );
++            zos_mo[i].a = 0;
++         }
++         return VG_(mk_SysRes_Success)( 0 );
++      }
++   return res( munmap( (void*)start, len ) );
++}
++
++/* ------------------------------------------------------------------ */
++/* the rest                                                           */
++/* ------------------------------------------------------------------ */
++
++static int rlimit_to_zos ( UWord l )
++{
++   switch (l) {
++      case VKI_RLIMIT_CPU:    return RLIMIT_CPU;
++      case VKI_RLIMIT_FSIZE:  return RLIMIT_FSIZE;
++      case VKI_RLIMIT_DATA:   return RLIMIT_DATA;
++      case VKI_RLIMIT_STACK:  return RLIMIT_STACK;
++      case VKI_RLIMIT_CORE:   return RLIMIT_CORE;
++      case VKI_RLIMIT_NOFILE: return RLIMIT_NOFILE;
++      case VKI_RLIMIT_AS:     return RLIMIT_AS;
++      default:                return -1;
++   }
++}
++
++static SysRes do_getrlimit ( UWord lres, struct vki_rlimit* l )
++{
++   struct rlimit z;
++   int r = rlimit_to_zos(lres);
++   if (r < 0) {   /* (what z/OS has no limit for: none) */
++      l->rlim_cur = l->rlim_max = VKI_RLIM_INFINITY;
++      return VG_(mk_SysRes_Success)( 0 );
++   }
++   if (getrlimit( r, &z ) == -1) return res(-1);
++   l->rlim_cur = z.rlim_cur == RLIM_INFINITY ? VKI_RLIM_INFINITY : z.rlim_cur;
++   l->rlim_max = z.rlim_max == RLIM_INFINITY ? VKI_RLIM_INFINITY : z.rlim_max;
++   return VG_(mk_SysRes_Success)( 0 );
++}
++
++static SysRes do_setrlimit ( UWord lres, const struct vki_rlimit* l )
++{
++   struct rlimit z;
++   int r = rlimit_to_zos(lres);
++   if (r < 0) return VG_(mk_SysRes_Success)( 0 );
++   z.rlim_cur = l->rlim_cur == VKI_RLIM_INFINITY ? RLIM_INFINITY : l->rlim_cur;
++   z.rlim_max = l->rlim_max == VKI_RLIM_INFINITY ? RLIM_INFINITY : l->rlim_max;
++   return res( setrlimit( r, &z ) );
++}
++
++static int fcntl_cmd_to_zos ( UWord c )
++{
++   switch (c) {
++      case VKI_F_DUPFD: return F_DUPFD;
++      case VKI_F_GETFD: return F_GETFD;
++      case VKI_F_SETFD: return F_SETFD;
++      case VKI_F_GETFL: return F_GETFL;
++      case VKI_F_SETFL: return F_SETFL;
++      case VKI_F_GETLK: return F_GETLK;
++      case VKI_F_SETLK: return F_SETLK;
++      case VKI_F_SETLKW: return F_SETLKW;
++#     ifdef F_DUPFD_CLOEXEC
++      case VKI_F_DUPFD_CLOEXEC: return F_DUPFD_CLOEXEC;
++#     endif
++      default: return -1;
++   }
++}
++
++static SysRes do_fcntl ( UWord fd, UWord cmd, UWord arg )
++{
++   int zc = fcntl_cmd_to_zos(cmd);
++   long r;
++   if (zc < 0) return err(VKI_EINVAL);
++   if (zc == F_SETFL) arg = (UWord)open_flags_to_zos(arg);
++   if (zc == F_GETLK || zc == F_SETLK || zc == F_SETLKW)
++      return err(VKI_EINVAL);   /* (the core doesn't lock) */
++   r = fcntl( (int)fd, zc, (int)arg );
++   if (r != -1 && zc == F_GETFL) r = (long)open_flags_from_zos((int)r);
++   return res(r);
++}
++
++static SysRes do_uname ( struct vki_new_utsname* l )
++{
++   struct utsname z;
++   if (uname(&z) == -1) return res(-1);
++   VG_(memset)( l, 0, sizeof(*l) );
++   VG_(strncpy)( l->sysname,  z.sysname,  64 );
++   VG_(strncpy)( l->nodename, z.nodename, 64 );
++   VG_(strncpy)( l->release,  z.release,  64 );
++   VG_(strncpy)( l->version,  z.version,  64 );
++   VG_(strncpy)( l->machine,  z.machine,  64 );
++   return VG_(mk_SysRes_Success)( 0 );
++}
++
++static SysRes do_poll ( struct vki_pollfd* l, UWord n, UWord timeout )
++{
++   struct pollfd z[64];
++   UWord i;
++   int r;
++   if (n > 64) return err(VKI_EINVAL);
++   for (i = 0; i < n; i++) {
++      z[i].fd = l[i].fd;
++      z[i].events = 0;
++      if (l[i].events & VKI_POLLIN)  z[i].events |= POLLIN;
++      if (l[i].events & VKI_POLLOUT) z[i].events |= POLLOUT;
++      if (l[i].events & VKI_POLLPRI) z[i].events |= POLLPRI;
++   }
++   r = poll( z, (nfds_t)n, (int)timeout );
++   if (r == -1) return res(-1);
++   for (i = 0; i < n; i++) {
++      l[i].revents = 0;
++      if (z[i].revents & POLLIN)   l[i].revents |= VKI_POLLIN;
++      if (z[i].revents & POLLOUT)  l[i].revents |= VKI_POLLOUT;
++      if (z[i].revents & POLLPRI)  l[i].revents |= VKI_POLLPRI;
++      if (z[i].revents & POLLERR)  l[i].revents |= VKI_POLLERR;
++      if (z[i].revents & POLLHUP)  l[i].revents |= VKI_POLLHUP;
++      if (z[i].revents & POLLNVAL) l[i].revents |= VKI_POLLNVAL;
++   }
++   return VG_(mk_SysRes_Success)( (UWord)r );
++}
++
++static SysRes do_clock_gettime ( UWord clk, struct vki_timespec* l )
++{
++   struct timespec z;
++   if (clock_gettime( clk == VKI_CLOCK_MONOTONIC ? CLOCK_MONOTONIC
++                                                 : CLOCK_REALTIME, &z ) == -1)
++      return res(-1);
++   l->tv_sec = z.tv_sec;
++   l->tv_nsec = z.tv_nsec;
++   return VG_(mk_SysRes_Success)( 0 );
++}
++
++static SysRes do_getrusage ( UWord who, struct vki_rusage* l )
++{
++   struct rusage z;
++   if (getrusage( (int)who, &z ) == -1) return res(-1);
++   VG_(memset)( l, 0, sizeof(*l) );
++   l->ru_utime.tv_sec  = z.ru_utime.tv_sec;
++   l->ru_utime.tv_usec = z.ru_utime.tv_usec;
++   l->ru_stime.tv_sec  = z.ru_stime.tv_sec;
++   l->ru_stime.tv_usec = z.ru_stime.tv_usec;
++   return VG_(mk_SysRes_Success)( 0 );
++}
++
++/* s390x Linux's socketcall: the call's number and a block of its
++   arguments */
++static SysRes do_socketcall ( UWord call, const UWord* a )
++{
++   switch (call) {
++      case VKI_SYS_SOCKET:
++         return res( socket( (int)a[0], (int)a[1], (int)a[2] ) );
++      case VKI_SYS_CONNECT:
++         return res( connect( (int)a[0], (const struct sockaddr*)a[1],
++                              (socklen_t)a[2] ) );
++      case VKI_SYS_GETSOCKNAME:
++         return res( getsockname( (int)a[0], (struct sockaddr*)a[1],
++                                  (socklen_t*)a[2] ) );
++      case VKI_SYS_GETPEERNAME:
++         return res( getpeername( (int)a[0], (struct sockaddr*)a[1],
++                                  (socklen_t*)a[2] ) );
++      case VKI_SYS_SEND:
++         return res( send( (int)a[0], (const void*)a[1], a[2], (int)a[3] ) );
++      case VKI_SYS_SENDTO:
++         return res( sendto( (int)a[0], (const void*)a[1], a[2], (int)a[3],
++                             (const struct sockaddr*)a[4], (socklen_t)a[5] ) );
++      case VKI_SYS_SETSOCKOPT:
++      case VKI_SYS_GETSOCKOPT:
++         return VG_(mk_SysRes_Success)( 0 );   /* (the core's: TCP_NODELAY) */
++      default:
++         return err(VKI_ENOSYS);
++   }
++}
++
++/* Can the core read [a, a+n)? (z/OS has no list of what is mapped,
++   and the core may look at memory it has not seen: a write of it to a
++   pipe fails with EFAULT where it can't.) */
++Bool VG_(zos_readable) ( Addr a, SizeT n )
++{
++   static int fds[2] = { -1, -1 };
++   char buf[64];
++   Addr p;
++   if (fds[0] < 0) {
++      if (pipe(fds) == -1) return False;
++      fcntl(fds[0], F_SETFL, O_NONBLOCK);
++      fcntl(fds[1], F_SETFL, O_NONBLOCK);
++   }
++   for (p = a & ~(Addr)4095; p < a + n; p += 4096) {
++      Addr q = p < a ? a : p;
++      ssize_t w = write(fds[1], (const void*)q, 1);
++      if (w != 1) return False;
++      while (read(fds[0], buf, sizeof(buf)) > 0) ;
++   }
++   return True;
++}
++
++SysRes VG_(zos_syscall) ( UWord sysno, UWord a1, UWord a2, UWord a3,
++                          UWord a4, UWord a5, UWord a6 )
++{
++   struct stat zs;
++   switch (sysno) {
++      case __NR_read:       return res( read( (int)a1, (void*)a2, a3 ) );
++      case __NR_write:      return res( write( (int)a1, (const void*)a2, a3 ) );
++      case __NR_pread64:    return res( pread( (int)a1, (void*)a2, a3, (off_t)a4 ) );
++      case __NR_open:
++         return res( open( (const char*)a1, open_flags_to_zos(a2), (mode_t)(a3 & 07777) ) );
++      case __NR_openat:
++         if ((Word)a1 != VKI_AT_FDCWD && ((const char*)a2)[0] != '/')
++            return err(VKI_ENOSYS);
++         return res( open( (const char*)a2, open_flags_to_zos(a3), (mode_t)(a4 & 07777) ) );
++      case __NR_close:      return res( close( (int)a1 ) );
++      case __NR_lseek:      return res( (long)lseek( (int)a1, (off_t)a2, (int)a3 ) );
++      case __NR_stat:       return do_stat( stat( (const char*)a1, &zs ), &zs, a2 );
++      case __NR_lstat:      return do_stat( lstat( (const char*)a1, &zs ), &zs, a2 );
++      case __NR_fstat:      return do_stat( fstat( (int)a1, &zs ), &zs, a2 );
++      case __NR_newfstatat:
++         if (a4 == 0x1000 /* AT_EMPTY_PATH */ && ((const char*)a2)[0] == 0)
++            return do_stat( fstat( (int)a1, &zs ), &zs, a3 );
++         if ((Word)a1 != VKI_AT_FDCWD && ((const char*)a2)[0] != '/')
++            return err(VKI_ENOSYS);
++         return do_stat( (a4 & 0x100 /* AT_SYMLINK_NOFOLLOW */)
++                         ? lstat( (const char*)a2, &zs )
++                         : stat( (const char*)a2, &zs ), &zs, a3 );
++      case __NR_access:     return res( access( (const char*)a1, (int)a2 ) );
++      case __NR_faccessat:
++         if ((Word)a1 != VKI_AT_FDCWD && ((const char*)a2)[0] != '/')
++            return err(VKI_ENOSYS);
++         return res( access( (const char*)a2, (int)a3 ) );
++      case __NR_readlink:   return res( readlink( (const char*)a1, (char*)a2, a3 ) );
++      case __NR_readlinkat:
++         if ((Word)a1 != VKI_AT_FDCWD && ((const char*)a2)[0] != '/')
++            return err(VKI_ENOSYS);
++         return res( readlink( (const char*)a2, (char*)a3, a4 ) );
++      case __NR_unlink:     return res( unlink( (const char*)a1 ) );
++      case __NR_unlinkat:
++         if ((Word)a1 != VKI_AT_FDCWD && ((const char*)a2)[0] != '/')
++            return err(VKI_ENOSYS);
++         return res( unlink( (const char*)a2 ) );
++      case __NR_rename:     return res( rename( (const char*)a1, (const char*)a2 ) );
++      case __NR_getcwd:
++         return getcwd( (char*)a1, a2 )
++                ? VG_(mk_SysRes_Success)( VG_(strlen)((char*)a1) + 1 )
++                : res(-1);
++      case __NR_fcntl:      return do_fcntl( a1, a2, a3 );
++      case __NR_dup:        return res( dup( (int)a1 ) );
++      case __NR_dup2:       return res( dup2( (int)a1, (int)a2 ) );
++      case __NR_pipe:       return res( pipe( (int*)a1 ) );
++      case __NR_pipe2: {
++         int r = pipe( (int*)a1 );
++         if (r == 0 && (a2 & L_O_CLOEXEC)) {
++            fcntl( ((int*)a1)[0], F_SETFD, FD_CLOEXEC );
++            fcntl( ((int*)a1)[1], F_SETFD, FD_CLOEXEC );
++         }
++         return res(r);
++      }
++      case __NR_poll:       return do_poll( (struct vki_pollfd*)a1, a2, a3 );
++
++      case __NR_getpid:     return res( getpid() );
++      case __NR_getppid:    return res( getppid() );
++      case __NR_getpgrp:    return res( getpgrp() );
++      case __NR_getpgid:    return res( getpgid( (pid_t)a1 ) );
++      case __NR_gettid:     return res( getpid() );   /* (threads: m_scheduler) */
++      case __NR_getuid:     return res( getuid() );
++      case __NR_geteuid:    return res( geteuid() );
++      case __NR_getgid:     return res( getgid() );
++      case __NR_getegid:    return res( getegid() );
++      case __NR_getgroups:  return res( getgroups( (int)a1, (gid_t*)a2 ) );
++      case __NR_kill: {
++         int z = sig_to_zos((int)a2);
++         return z < 0 ? err(VKI_EINVAL) : res( kill( (pid_t)a1, z ) );
++      }
++      case __NR_tkill: {
++         int z = sig_to_zos((int)a2);
++         return z < 0 ? err(VKI_EINVAL) : res( kill( getpid(), z ) );
++      }
++      case __NR_rt_sigaction:
++         return do_sigaction( a1, (const struct vki_sigaction*)a2,
++                              (struct vki_sigaction*)a3 );
++      case __NR_rt_sigprocmask:
++         return do_sigmask( a1, (const vki_sigset_t*)a2, (vki_sigset_t*)a3 );
++      case __NR_rt_sigpending: {
++         sigset_t z;
++         if (sigpending(&z) == -1) return res(-1);
++         sigset_from_zos( &z, (vki_sigset_t*)a1 );
++         return VG_(mk_SysRes_Success)( 0 );
++      }
++      case __NR_rt_sigtimedwait:
++         return do_sigtimedwait( (const vki_sigset_t*)a1, (vki_siginfo_t*)a2,
++                                 (const struct vki_timespec*)a3 );
++      case __NR_sigaltstack:
++         return do_sigaltstack( (const vki_stack_t*)a1, (vki_stack_t*)a2 );
++
++      case __NR_mmap:       return do_mmap( a1, a2, a3, a4, a5, a6 );
++      case __NR_munmap:     return do_munmap( a1, a2 );
++      case __NR_mprotect:   return VG_(mk_SysRes_Success)( 0 );   /* (memory objects: no) */
++
++      case __NR_gettimeofday: {
++         struct timeval z;
++         if (gettimeofday( &z, NULL ) == -1) return res(-1);
++         ((struct vki_timeval*)a1)->tv_sec  = z.tv_sec;
++         ((struct vki_timeval*)a1)->tv_usec = z.tv_usec;
++         return VG_(mk_SysRes_Success)( 0 );
++      }
++      case __NR_clock_gettime: return do_clock_gettime( a1, (struct vki_timespec*)a2 );
++      case __NR_getrlimit:  return do_getrlimit( a1, (struct vki_rlimit*)a2 );
++      case __NR_setrlimit:  return do_setrlimit( a1, (const struct vki_rlimit*)a2 );
++      case __NR_getrusage:  return do_getrusage( a1, (struct vki_rusage*)a2 );
++      case __NR_uname:      return do_uname( (struct vki_new_utsname*)a1 );
++      case __NR_sched_yield: return res( sched_yield() );
++
++      case __NR_exit: case __NR_exit_group: _exit( (int)a1 );
++      case __NR_fork:       return res( fork() );
++      case __NR_execve:
++         return res( execve( (const char*)a1, (char* const*)a2, (char* const*)a3 ) );
++      case __NR_wait4: {
++         int st = 0, r = waitpid( (pid_t)a1, &st, (int)a3 );
++         if (r > 0 && a2) *(Int*)a2 = wait_status_from_zos(st);
++         return res(r);
++      }
++      case __NR_socketcall: return do_socketcall( a1, (const UWord*)a2 );
++
++      default:   /* prlimit64, statx, getdents64, futex, prctl... */
++         VG_(debugLog)(2, "syscall", "z/OS: no call %lu (ENOSYS)\n", sysno);
++         return err(VKI_ENOSYS);
++   }
++}
++
++#endif // defined(VGO_zos)
++
++/*--------------------------------------------------------------------*/
++/*--- end                                                          ---*/
++/*--------------------------------------------------------------------*/
 diff --git a/coregrind/m_syscall.c b/coregrind/m_syscall.c
-index eb7d6ee..f5fe94e 100644
+index eb7d6ee..85b51cd 100644
 --- a/coregrind/m_syscall.c
 +++ b/coregrind/m_syscall.c
 @@ -30,6 +30,8 @@
@@ -2298,171 +3779,25 @@ index eb7d6ee..f5fe94e 100644
        && !defined(VGP_mips32_linux) && !defined(VGP_mips64_linux)
  
  /*
-@@ -967,6 +969,157 @@ asm(".private_extern _do_syscall_mach_WRK\n"
+@@ -967,6 +969,11 @@ asm(".private_extern _do_syscall_mach_WRK\n"
      "        retq                     \n"
      );
  
 +#elif defined(VGP_s390x_zos)
 +
-+/* On z/OS the core is an LE program, and its system calls are LE's
-+   C library (z/OS's callable services underneath); vki-scnums-zos.h
-+   names them. Anonymous memory, which LE's mmap does not give, is z/OS
-+   memory objects (__moservices, IARV64 underneath): 1 MB aligned, above
-+   the bar, freed whole. */
-+
-+#include <stdlib.h>    /* __moservices */
-+#include <errno.h>
-+#include <string.h>
-+#include <sys/mman.h>
-+#include <unistd.h>
-+#include <fcntl.h>
-+#include <poll.h>
-+#include <signal.h>
-+#include <time.h>
-+#include <sys/stat.h>
-+#include <sys/time.h>
-+#include <sys/wait.h>
-+#include <sys/resource.h>
-+#include <sys/utsname.h>
-+#include <sys/socket.h>
-+#include <stdio.h>      /* rename */
-+#include <pthread.h>
-+#include <sched.h>
-+
-+static SysRes zos_res ( long r )
-+{
-+   return r == -1 ? VG_(mk_SysRes_Error)( (UWord)(*__errno()) ) : VG_(mk_SysRes_Success)( (UWord)r );
-+}
-+
-+#define ZOS_MO_MAX 4096
-+static struct { Addr a; SizeT len; } zos_mo[ZOS_MO_MAX];
-+
-+static SysRes zos_mmap ( UWord start, UWord len, UWord prot, UWord flags, UWord fd, UWord off )
-+{
-+   if (flags & VKI_MAP_ANONYMOUS) {
-+      __mopl_t mopl;
-+      void *p = NULL;
-+      Int i;
-+      /* z/OS chooses where, MAP_FIXED or not: the aspacemgr takes the
-+         address it gets (aspacemgr-linux.c, VGO_zos), and a caller
-+         that needs its own address finds it elsewhere */
-+      memset(&mopl, 0, sizeof(mopl));
-+      mopl.__moplrequestsize = (len + 0xFFFFF) >> 20;   /* in megabytes */
-+      mopl.__mopldumppriority = __MO_DUMP_PRIORITY_HEAP;   /* (EINVAL without one) */
-+      if (prot & VKI_PROT_EXEC)
-+         mopl.__moplgetstorflags = __MOPL_EXECUTABLE;   /* the translations */
-+      if (__moservices(__MO_GETSTOR, sizeof(mopl), &mopl, &p) != 0 || !p) {
-+         VG_(debugLog)(1, "syscall", "zos_mmap: __moservices %lu MB: errno %d\n",
-+                       (unsigned long)mopl.__moplrequestsize, *__errno());
-+         return VG_(mk_SysRes_Error)( VKI_ENOMEM );
-+      }
-+      memset(p, 0, len);   /* (as anonymous memory is) */
-+      for (i = 0; i < ZOS_MO_MAX && zos_mo[i].a; i++) ;
-+      if (i < ZOS_MO_MAX) { zos_mo[i].a = (Addr)p; zos_mo[i].len = len; }
-+      return VG_(mk_SysRes_Success)( (UWord)p );
-+   }
-+   void *p = mmap((void *)start, len, (int)prot, (int)flags, (int)fd, (off_t)off);
-+   return p == (void *)-1L ? VG_(mk_SysRes_Error)( (UWord)(*__errno()) ) : VG_(mk_SysRes_Success)( (UWord)p );
-+}
-+
-+static SysRes zos_munmap ( UWord start, UWord len )
-+{
-+   for (Int i = 0; i < ZOS_MO_MAX; i++)
-+      if (zos_mo[i].a == start) {   /* a memory object: whole, or kept */
-+         void *p = (void *)start;
-+         __mopl_t mopl;
-+         memset(&mopl, 0, sizeof(mopl));
-+         if (len >= zos_mo[i].len) {
-+            __moservices(__MO_DETACH, sizeof(mopl), &mopl, &p);
-+            zos_mo[i].a = 0;
-+         }
-+         return VG_(mk_SysRes_Success)( 0 );
-+      }
-+   return zos_res( munmap((void *)start, len) );
-+}
-+
-+static SysRes zos_syscall ( UWord sysno, UWord a1, UWord a2, UWord a3,
-+                            UWord a4, UWord a5, UWord a6 )
-+{
-+   switch (sysno) {
-+      case __NR_read:          return zos_res( read((int)a1, (void *)a2, a3) );
-+      case __NR_write:         return zos_res( write((int)a1, (const void *)a2, a3) );
-+      case __NR_pread:         return zos_res( pread((int)a1, (void *)a2, a3, (off_t)a4) );
-+      case __NR_open:          return zos_res( open((const char *)a1, (int)a2, (mode_t)a3) );
-+      case __NR_close:         return zos_res( close((int)a1) );
-+      case __NR_lseek:         return zos_res( (long)lseek((int)a1, (off_t)a2, (int)a3) );
-+      case __NR_stat:          return zos_res( stat((const char *)a1, (struct stat *)a2) );
-+      case __NR_fstat:         return zos_res( fstat((int)a1, (struct stat *)a2) );
-+      case __NR_lstat:         return zos_res( lstat((const char *)a1, (struct stat *)a2) );
-+      case __NR_access:        return zos_res( access((const char *)a1, (int)a2) );
-+      case __NR_getpid:        return zos_res( getpid() );
-+      case __NR_getppid:       return zos_res( getppid() );
-+      case __NR_getpgrp:       return zos_res( getpgrp() );
-+      case __NR_getpgid:       return zos_res( getpgid((pid_t)a1) );
-+      case __NR_gettid:        return zos_res( getpid() );   /* (threads: m_scheduler) */
-+      case __NR_kill:          return zos_res( kill((pid_t)a1, (int)a2) );
-+      case __NR_tkill:         return zos_res( kill(getpid(), (int)a2) );
-+      case __NR_mmap:          return zos_mmap( a1, a2, a3, a4, a5, a6 );
-+      case __NR_munmap:        return zos_munmap( a1, a2 );
-+      case __NR_mprotect:      return VG_(mk_SysRes_Success)( 0 );   /* (memory objects: not by mprotect) */
-+      case __NR_getcwd:        return getcwd((char *)a1, a2) ? VG_(mk_SysRes_Success)( VG_(strlen)((char *)a1) + 1 )
-+                                                             : VG_(mk_SysRes_Error)( (UWord)(*__errno()) );
-+      case __NR_readlink:      return zos_res( readlink((const char *)a1, (char *)a2, a3) );
-+      case __NR_getuid:        return zos_res( getuid() );
-+      case __NR_geteuid:       return zos_res( geteuid() );
-+      case __NR_getgid:        return zos_res( getgid() );
-+      case __NR_getegid:       return zos_res( getegid() );
-+      case __NR_getgroups:     return zos_res( getgroups((int)a1, (gid_t *)a2) );
-+      case __NR_fcntl:         return zos_res( fcntl((int)a1, (int)a2, a3) );
-+      case __NR_dup:           return zos_res( dup((int)a1) );
-+      case __NR_dup2:          return zos_res( dup2((int)a1, (int)a2) );
-+      case __NR_pipe:          return zos_res( pipe((int *)a1) );
-+      case __NR_poll:          return zos_res( poll((struct pollfd *)a1, (nfds_t)a2, (int)a3) );
-+      case __NR_sigaction:     return zos_res( sigaction((int)a1, (const struct sigaction *)a2, (struct sigaction *)a3) );
-+      case __NR_sigprocmask:   return zos_res( sigprocmask((int)a1, (const sigset_t *)a2, (sigset_t *)a3) );
-+      case __NR_pthread_sigmask: {   /* (an error number back, not -1 and errno) */
-+         int e = pthread_sigmask((int)a1, (const sigset_t *)a2, (sigset_t *)a3);
-+         return e ? VG_(mk_SysRes_Error)( (UWord)e ) : VG_(mk_SysRes_Success)( 0 );
-+      }
-+      case __NR_sigpending:    return zos_res( sigpending((sigset_t *)a1) );
-+      case __NR_sigtimedwait:  return zos_res( sigtimedwait((const sigset_t *)a1, (siginfo_t *)a2, (const struct timespec *)a3) );
-+      case __NR_gettimeofday:  return zos_res( gettimeofday((struct timeval *)a1, (void *)a2) );
-+      case __NR_clock_gettime: return zos_res( clock_gettime((clockid_t)a1, (struct timespec *)a2) );
-+      case __NR_exit: case __NR_exit_group: _exit((int)a1);
-+      case __NR_fork:          return zos_res( fork() );
-+      case __NR_execve:        return zos_res( execve((const char *)a1, (char *const *)a2, (char *const *)a3) );
-+      case __NR_wait4:         return zos_res( waitpid((pid_t)a1, (int *)a2, (int)a3) );
-+      case __NR_rename:        return zos_res( rename((const char *)a1, (const char *)a2) );
-+      case __NR_unlink:        return zos_res( unlink((const char *)a1) );
-+      case __NR_mknod:         return zos_res( mknod((const char *)a1, (mode_t)a2, (dev_t)a3) );
-+      case __NR_getrlimit:     return zos_res( getrlimit((int)a1, (struct rlimit *)a2) );
-+      case __NR_setrlimit:     return zos_res( setrlimit((int)a1, (const struct rlimit *)a2) );
-+      case __NR_getrusage:     return zos_res( getrusage((int)a1, (struct rusage *)a2) );
-+      case __NR_uname:         return zos_res( uname((struct utsname *)a1) );
-+      case __NR_sched_yield:   return zos_res( sched_yield() );
-+      case __NR_pthread_kill:  return VG_(mk_SysRes_Error)( VKI_ENOSYS );   /* (threads: m_scheduler) */
-+      case __NR_socket:        return zos_res( socket((int)a1, (int)a2, (int)a3) );
-+      case __NR_connect:       return zos_res( connect((int)a1, (const struct sockaddr *)a2, (socklen_t)a3) );
-+      case __NR_send:          return zos_res( send((int)a1, (const void *)a2, a3, (int)a4) );
-+      case __NR_sendto:        return zos_res( sendto((int)a1, (const void *)a2, a3, (int)a4, (const struct sockaddr *)a5, (socklen_t)a6) );
-+      case __NR_getsockname:   return zos_res( getsockname((int)a1, (struct sockaddr *)a2, (socklen_t *)a3) );
-+      case __NR_getpeername:   return zos_res( getpeername((int)a1, (struct sockaddr *)a2, (socklen_t *)a3) );
-+      case __NR_getsockopt:    return zos_res( getsockopt((int)a1, (int)a2, (int)a3, (void *)a4, (socklen_t *)a5) );
-+      case __NR_setsockopt:    return zos_res( setsockopt((int)a1, (int)a2, (int)a3, (const void *)a4, (socklen_t)a5) );
-+      default:                 return VG_(mk_SysRes_Error)( VKI_ENOSYS );   /* getdents, ptrace, prctl, sigreturn */
-+   }
-+}
++/* On z/OS the core's calls are done with LE's C library, translating
++   Linux's values: m_syscall-zos.c, VG_(zos_syscall). */
 +
  #elif defined(VGP_s390x_linux)
  
  static UWord do_syscall_WRK (
-@@ -1316,6 +1469,10 @@ SysRes VG_(do_syscall) ( UWord sysno, RegWord a1, RegWord a2, RegWord a3,
+@@ -1316,6 +1323,10 @@ SysRes VG_(do_syscall) ( UWord sysno, RegWord a1, RegWord a2, RegWord a3,
     }
     return VG_(mk_SysRes_amd64_darwin)( scclass, err ? True : False, wHI, wLO );
    
 +#elif defined(VGP_s390x_zos)
 +   (void)a7; (void)a8;
-+   return zos_syscall(sysno, a1, a2, a3, a4, a5, a6);
++   return VG_(zos_syscall)(sysno, a1, a2, a3, a4, a5, a6);
 +
  #elif defined(VGP_s390x_linux)
     UWord val;
@@ -2800,6 +4135,749 @@ index 3342ff3..cbc3595 100644
     outside_range
        = ip < ML_(blksys_setup) || ip >= ML_(blksys_finished);
     in_setup_to_restart
+diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
+new file mode 100644
+index 0000000..49a1a0f
+--- /dev/null
++++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
+@@ -0,0 +1,565 @@
++/*--------------------------------------------------------------------*/
++/*--- The client's system services and instructions on z/OS.       ---*/
++/*---                                          syswrap-s390x-zos.c ---*/
++/*--------------------------------------------------------------------*/
++
++/*
++   This file is part of Valgrind, a dynamic binary instrumentation
++   framework.
++
++   This program is free software; you can redistribute it and/or
++   modify it under the terms of the GNU General Public License as
++   published by the Free Software Foundation; either version 3 of the
++   License, or (at your option) any later version.
++
++   The GNU General Public License is contained in the file COPYING.
++*/
++
++/* A z/OS program reaches the system three ways, and each runs
++   natively here, as zvex runs them (zopencommunity/valgrindport,
++   zvex/zvex.c):
++
++   - the z/OS UNIX callable services: LE calls a service's stub (in the
++     CSRT's vector, below the bar) with BALR and OS linkage. The stub
++     is not translated: the scheduler calls it natively when the guest
++     gets there (VG_(zos_service)), and the guest goes on at its R14.
++
++   - SVC, which VEX ends a block with (a system call exit).
++
++   - instructions VEX does not translate: PC (how LE enters system
++     services), SAC, the linkage stack's (BAKR, PR, EREG), addressing
++     mode changes (SAM, BSM, BASSM), and the system instructions LE
++     uses. These end a block undecoded; the scheduler hands them here
++     (VG_(zos_system_insn)).
++
++   An instruction runs natively in a slot of code written into
++   executable storage: it saves the core's registers, loads the
++   guest's (its sixteen GPRs, its vector registers and FPC, its
++   condition code with SPM), runs the guest's instruction, and stores
++   them back (the condition code with IPM).
++
++   The guest's exit()/_exit() end its run (the core's shut-down then).
++   Its buffered output is LE's, shared with the core: flushed there. */
++
++#if defined(VGO_zos)
++
++#include "pub_core_basics.h"
++#include "pub_core_vki.h"
++#include "pub_core_threadstate.h"
++#include "pub_core_aspacemgr.h"
++#include "pub_core_debuglog.h"
++#include "pub_core_libcbase.h"
++#include "pub_core_libcassert.h"
++#include "pub_core_libcprint.h"
++#include "pub_core_libcproc.h"
++#include "pub_core_mallocfree.h"
++#include "pub_core_machine.h"
++#include "pub_core_scheduler.h"
++#include "pub_core_syswrap.h"
++#include "pub_core_tooliface.h"
++#include "pub_core_transtab.h"
++#include "../m_extension/priv_extension.h"
++
++#include <stdio.h>    /* fflush */
++#include <stdlib.h>   /* exit */
++#include <unistd.h>   /* _exit */
++
++/* VG_(zos_native_call)(entry, regs): dispatch-s390x-zos.s */
++extern void VG_(zos_native_call) ( ULong entry, ULong* regs );
++/* VEX's condition code (guest_s390_helpers.c) */
++extern UInt s390_calculate_cc ( ULong cc_op, ULong cc_dep1, ULong cc_dep2,
++                                ULong cc_ndep );
++
++#define G(tid)  (&VG_(threads)[(tid)].arch.vex)
++#define OFF(f)  ((PtrdiffT)offsetof(VexGuestS390XState, f))
++
++static void regs_written ( ThreadId tid, PtrdiffT off, SizeT n )
++{
++   VG_TRACK( post_reg_write, Vg_CoreSysCall, tid, off, n );
++}
++
++/* The guest's condition code, set (VEX's S390_CC_OP_SET) */
++static void set_cc ( ThreadId tid, UInt cc )
++{
++   VexGuestS390XState* g = G(tid);
++   g->guest_CC_OP   = 35;
++   g->guest_CC_DEP1 = cc;
++   g->guest_CC_DEP2 = 0;
++   g->guest_CC_NDEP = 0;
++   regs_written( tid, OFF(guest_CC_OP), 32 );
++}
++
++/* ---------------------------------------------------------------------
++   The callable services' stubs
++   ------------------------------------------------------------------ */
++
++#define N_STUBS 2048
++static UInt stubs[N_STUBS];   /* sorted */
++static UInt n_stubs;
++static Addr ent_exit, ent__exit;
++
++static void find_stubs ( void )
++{
++   /* PSA+16 -> CVT, CVT+544 -> CSRT, CSRT+24 -> the vector */
++   const UInt* cvt = (const UInt*)(Addr)*(const UInt*)16UL;
++   const UChar* csrt = (const UChar*)(Addr)*(const UInt*)((const UChar*)cvt + 544);
++   const UInt* vec = (const UInt*)(Addr)*(const UInt*)(csrt + 24);
++   UInt i, j;
++   for (i = 0; i < 1500 && n_stubs < N_STUBS; i++)
++      if (vec[i] && vec[i] < 0x80000000u)
++         stubs[n_stubs++] = vec[i] & 0x7fffffffu;
++   for (i = 1; i < n_stubs; i++)   /* (insertion sort: once) */
++      for (j = i; j > 0 && stubs[j - 1] > stubs[j]; j--) {
++         UInt t = stubs[j]; stubs[j] = stubs[j - 1]; stubs[j - 1] = t;
++      }
++}
++
++static Bool is_stub ( Addr a )
++{
++   UInt lo = 0, hi = n_stubs;
++   if (a >> 31) return False;
++   while (lo < hi) {
++      UInt m = (lo + hi) / 2;
++      if (stubs[m] == (UInt)a) return True;
++      if (stubs[m] < (UInt)a) lo = m + 1; else hi = m;
++   }
++   return False;
++}
++
++void VG_(zos_syswrap_init) ( void )
++{
++   void (*ex)(int) = exit;
++   void (*ex_)(int) = _exit;
++   find_stubs();
++   /* (a function pointer is its descriptor's address: environment,
++      entry) */
++   ent_exit  = ((const ULong*)(void*)ex)[1];
++   ent__exit = ((const ULong*)(void*)ex_)[1];
++   VG_(debugLog)(1, "syswrap-zos", "%u callable service stubs; exit at "
++                 "0x%lx, _exit at 0x%lx\n", n_stubs, ent_exit, ent__exit);
++}
++
++/* The guest is at ip, which is not translated: a service's stub, or
++   exit()/_exit(). True if it was one, and done */
++Bool VG_(zos_service) ( ThreadId tid, Addr ip )
++{
++   VexGuestS390XState* g = G(tid);
++   ThreadState* tst = VG_(get_ThreadState)(tid);
++   ULong regs[16 + 12];
++
++   if (ip == ent_exit || ip == ent__exit) {
++      Int code = (Int)g->guest_r1;
++      ThreadId t;
++      VG_(debugLog)(1, "syswrap-zos", "%s(%d) in thread %u\n",
++                    ip == ent_exit ? "exit" : "_exit", code, tid);
++      fflush(NULL);   /* (the guest's output: LE's, shared) */
++      for (t = 1; t < VG_N_THREADS; t++) {
++         if (VG_(threads)[t].status == VgTs_Empty) continue;
++         VG_(threads)[t].exitreason = VgSrc_ExitProcess;
++         VG_(threads)[t].os_state.exitcode = code;
++      }
++      return True;
++   }
++   if (!is_stub(ip))
++      return False;
++
++   VG_(memcpy)( regs, &g->guest_r0, 16 * sizeof(ULong) );
++   VG_(debugLog)(2, "syswrap-zos", "service 0x%lx R1 0x%llx\n", ip, regs[1]);
++   /* (it may wait: the big lock is let go meanwhile, as for a system
++      call) */
++   VG_(release_BigLock)( tid, VgTs_WaitSys, "VG_(zos_service)" );
++   VG_(zos_native_call)( (ULong)ip, regs );
++   VG_(acquire_BigLock)( tid, "VG_(zos_service)" );
++   vg_assert(tst->status == VgTs_Runnable);
++
++   g->guest_r0  = regs[0];
++   g->guest_r1  = regs[1];
++   g->guest_r15 = regs[15];
++   regs_written( tid, OFF(guest_r0), 16 );
++   regs_written( tid, OFF(guest_r15), 8 );
++   g->guest_IA = g->guest_r14;
++   return True;
++}
++
++/* ---------------------------------------------------------------------
++   Instructions run natively: the slot
++   ------------------------------------------------------------------ */
++
++/* Each thread's slot: code, then its data, in executable storage
++   (LGRL, STGRL and LARL reach the data relative to the code):
++     regs   the guest's R0-R15
++     save   the core's R4-R15
++     cc     the condition code after (IPM's)
++     ccword the guest's condition code, for SPM
++     gvr    -> the guest's vector registers
++     vsave  the core's vector registers and FPC
++     desc   the slot as a function descriptor */
++typedef struct {
++   UChar* code;
++   UChar* insn;   /* where the guest's instruction goes (6 bytes) */
++   UChar* pre;    /* SAM31 when the guest is in 31-bit mode, else NOPR */
++   UChar* post;   /* SAM64 then */
++   ULong* regs;
++   ULong* save;
++   ULong* cc;
++   ULong* ccword;
++   ULong* gvr;
++   UChar* vsave;
++   ULong  desc[2];
++   Bool   amode31;   /* the guest's addressing mode: 31-bit (and 24) */
++   /* the guest's own linkage stack (BAKR, PR, EREG) */
++#  define LS_MAX 256
++   Int    n_ls;
++   struct { ULong gpr[16]; UInt ar[16]; Addr ret; Int cc; Bool amode31; } ls[LS_MAX];
++} Slot;
++
++static Slot** slots;   /* VG_N_THREADS of them (--max-threads) */
++
++static UChar* ril ( UChar* p, UChar op1, UChar op2, Int r, const void* target )
++{
++   Long off = ((const UChar*)target - p) / 2;
++   p[0] = op1;
++   p[1] = (UChar)(r << 4 | op2);
++   p[2] = (UChar)(off >> 24);
++   p[3] = (UChar)(off >> 16);
++   p[4] = (UChar)(off >> 8);
++   p[5] = (UChar)off;
++   return p + 6;
++}
++
++static UChar* put ( UChar* p, const UChar* b, Int n )
++{
++   VG_(memcpy)( p, b, n );
++   return p + n;
++}
++
++/* VLM/VSTM V0,V15,d(R1) and V16,V31,d+256(R1); LFPC/STFPC dfpc(R1) */
++static UChar* vregs ( UChar* p, Bool store, UInt d, UInt dfpc )
++{
++   UChar op = store ? 0x3E : 0x36;
++   UChar a[6] = { 0xE7, 0x0F, (UChar)(0x10 | (d >> 8)), (UChar)d, 0x00, op };
++   UChar b[6] = { 0xE7, 0x0F, (UChar)(0x10 | ((d + 256) >> 8)), (UChar)(d + 256), 0x0C, op };
++   UChar f[4] = { 0xB2, (UChar)(store ? 0x9C : 0x9D), (UChar)(0x10 | (dfpc >> 8)), (UChar)dfpc };
++   p = put(p, a, 6);
++   p = put(p, b, 6);
++   return put(p, f, 4);
++}
++
++static Slot* slot_for ( ThreadId tid )
++{
++   enum { LGRL = 0x8, STGRL = 0xB };
++   static const UChar spm1[2] = { 0x04, 0x10 };
++   static const UChar ipm0[4] = { 0xB2, 0x22, 0x00, 0x00 };
++   static const UChar ret[4]  = { 0x47, 0xF0, 0x70, 0x02 };   /* B 2(,R7) */
++   const UInt gfpc = OFF(guest_fpc) - OFF(guest_v0);
++   Slot* s;
++   SysRes sres;
++   UChar *at, *p;
++   Int r;
++
++   if (!slots)
++      slots = VG_(calloc)( "syswrap-zos.slots", VG_N_THREADS, sizeof(Slot*) );
++   s = slots[tid];
++   if (s) {
++      *s->gvr = (ULong)&G(tid)->guest_v0;
++      return s;
++   }
++   s = VG_(calloc)( "syswrap-zos.slot", 1, sizeof(Slot) );
++   sres = VG_(am_mmap_anon_float_valgrind)( 4096 );
++   if (sr_isError(sres))
++      VG_(core_panic)("z/OS: no executable storage for a native slot");
++   at = (UChar*)sr_Res(sres);
++   s->code   = at;
++   s->regs   = (ULong*)(at + 1024);
++   s->save   = s->regs + 16;
++   s->cc     = s->save + 12;
++   s->ccword = s->cc + 1;
++   s->gvr    = s->ccword + 1;
++   s->vsave  = at + 1536;                     /* 512 bytes, then the FPC */
++   *s->gvr   = (ULong)&G(tid)->guest_v0;
++
++   p = at;
++   for (r = 4; r <= 15; r++) p = ril(p, 0xC4, STGRL, r, &s->save[r - 4]);
++   p = ril(p, 0xC0, 0x0, 1, s->vsave);        /* LARL R1 */
++   p = vregs(p, True, 0, 512);
++   p = ril(p, 0xC4, LGRL, 1, s->gvr);
++   p = vregs(p, False, 0, gfpc);
++   p = ril(p, 0xC4, LGRL, 1, s->ccword);
++   p = put(p, spm1, 2);
++   for (r = 0; r <= 15; r++) p = ril(p, 0xC4, LGRL, r, &s->regs[r]);
++   s->pre = p;  p += 2;
++   s->insn = p; p += 6;
++   s->post = p; p += 2;
++   for (r = 0; r <= 15; r++) p = ril(p, 0xC4, STGRL, r, &s->regs[r]);
++   p = put(p, ipm0, 4);
++   p = ril(p, 0xC4, STGRL, 0, s->cc);
++   p = ril(p, 0xC4, LGRL, 1, s->gvr);
++   p = vregs(p, True, 0, gfpc);
++   p = ril(p, 0xC0, 0x0, 1, s->vsave);
++   p = vregs(p, False, 0, 512);
++   for (r = 4; r <= 15; r++) p = ril(p, 0xC4, LGRL, r, &s->save[r - 4]);
++   p = put(p, ret, 4);
++   vg_assert(p <= at + 1024);
++   s->desc[0] = 0;
++   s->desc[1] = (ULong)at;
++   slots[tid] = s;
++   return s;
++}
++
++/* Run the guest's instruction (len bytes at insn) natively; its
++   condition code becomes the guest's, and is returned */
++static UInt native_insn ( ThreadId tid, const UChar* insn, Int len )
++{
++   static const UChar nopr[6]  = { 0x07, 0x00, 0x07, 0x00, 0x07, 0x00 };
++   static const UChar sam31[2] = { 0x01, 0x0D }, sam64[2] = { 0x01, 0x0E };
++   VexGuestS390XState* g = G(tid);
++   ThreadState* tst = VG_(get_ThreadState)(tid);
++   Slot* s = slot_for(tid);
++   void (*fn)(void);
++   void* d;
++   ULong mask;
++   UInt gcc, cc;
++
++   VG_(memcpy)( s->insn, nopr, 6 );
++   VG_(memcpy)( s->insn, insn, len );
++   /* in the guest's addressing mode: a 31-bit caller's SVC or PC must
++      be one (the system reads only its registers' right halves then) */
++   VG_(memcpy)( s->pre,  s->amode31 ? sam31 : nopr, 2 );
++   VG_(memcpy)( s->post, s->amode31 ? sam64 : nopr, 2 );
++   VG_(memcpy)( s->regs, &g->guest_r0, 16 * sizeof(ULong) );
++   __asm__ __volatile__( " IPM %0\n" : "=r"(mask) );   /* (keep our program mask) */
++   gcc = s390_calculate_cc( g->guest_CC_OP, g->guest_CC_DEP1,
++                            g->guest_CC_DEP2, g->guest_CC_NDEP );
++   *s->ccword = (mask & 0x0F000000UL) | ((ULong)gcc << 28);
++   VG_(debugLog)(2, "syswrap-zos", "native %02x%02x%02x%02x%02x%02x at %p\n",
++                 s->insn[0], s->insn[1], s->insn[2], s->insn[3], s->insn[4],
++                 s->insn[5], insn);
++
++   d = s->desc;   /* (a function pointer is a descriptor's address) */
++   fn = (void (*)(void))d;
++   VG_(release_BigLock)( tid, VgTs_WaitSys, "native_insn" );
++   fn();
++   VG_(acquire_BigLock)( tid, "native_insn" );
++   vg_assert(tst->status == VgTs_Runnable);
++
++   VG_(memcpy)( &g->guest_r0, s->regs, 16 * sizeof(ULong) );
++   regs_written( tid, OFF(guest_r0), 16 * 8 );
++   regs_written( tid, OFF(guest_v0), 32 * 16 );
++   regs_written( tid, OFF(guest_fpc), 4 );
++   cc = (UInt)(*s->cc >> 28) & 3;
++   set_cc( tid, cc );
++   return cc;
++}
++
++/* The length of the instruction at p (its first two bits) */
++static Int insn_len ( const UChar* p )
++{
++   return p[0] < 0x40 ? 2 : p[0] < 0xC0 ? 4 : 6;
++}
++
++/* Instructions that must not run natively, because natively they
++   would leave translation: the linkage stack's branches (BAKR stacks
++   a return address, PR and PT branch to one), traps, loading a PSW */
++static const HChar* never_native ( const UChar* p )
++{
++   if (p[0] == 0x01 && p[1] == 0x01) return "PR";
++   if (p[0] == 0x01 && p[1] == 0xFF) return "TRAP2";
++   if (p[0] == 0x82) return "LPSW";
++   if (p[0] == 0xB2)
++      switch (p[1]) {
++         case 0x28: return "PT";
++         case 0x40: return "BAKR";
++         case 0xB2: return "LPSWE";
++         case 0xFF: return "TRAP4";
++      }
++   return NULL;
++}
++
++/* SAC and SACF: the guest runs in primary mode, and stays there.
++   Access-register mode is taken as primary too (LE enters it around
++   accesses whose access registers name the primary space). Secondary
++   and home mode would need the system's other address spaces. */
++static Bool sac ( ThreadId tid, const UChar* p )
++{
++   ULong* gr = &G(tid)->guest_r0;
++   UInt b2, d2, mode;
++   ULong a;
++   if (!(p[0] == 0xB2 && (p[1] == 0x19 || p[1] == 0x79))) return False;
++   b2 = p[2] >> 4;
++   d2 = (p[2] & 0xF) << 8 | p[3];
++   a = d2 + (b2 ? gr[b2] : 0);
++   mode = (UInt)(a >> 8) & 0xF;
++   if (mode != 0 && mode != 2) {
++      VG_(umsg)("z/OS: SAC to mode %u (secondary or home space) at %p\n",
++                mode, p);
++      VG_(core_panic)("z/OS: SAC to a mode the guest cannot run in");
++   }
++   G(tid)->guest_IA += 4;
++   return True;
++}
++
++/* A branch address's mode bits taken off */
++static Addr strip_mode ( ULong a )
++{
++   if (a & 1) return a & ~1UL;                                         /* 64-bit */
++   if ((a >> 32) == 0 && (a & 0x80000000UL)) return a & 0x7FFFFFFFUL;  /* 31-bit */
++   return a;
++}
++
++/* The linkage stack, for translated code: natively PR would return
++   into the guest's code outside translation, so the guest's entries
++   are kept here. (A PC, run natively, stacks and unstacks its own.) */
++static Bool linkage_stack ( ThreadId tid )
++{
++   VexGuestS390XState* g = G(tid);
++   const UChar* p = (const UChar*)g->guest_IA;
++   ULong* gr = &g->guest_r0;
++   UInt* ar = &g->guest_a0;
++   Slot* s = slot_for(tid);
++   Int r;
++   if (p[0] == 0xB2 && p[1] == 0x40) {   /* BAKR R1,R2 */
++      UInt r1 = p[3] >> 4, r2 = p[3] & 0xF;
++      if (s->n_ls == LS_MAX)
++         VG_(core_panic)("z/OS: the guest's linkage stack is full");
++      VG_(memcpy)( s->ls[s->n_ls].gpr, gr, sizeof(s->ls[0].gpr) );
++      VG_(memcpy)( s->ls[s->n_ls].ar, ar, sizeof(s->ls[0].ar) );
++      s->ls[s->n_ls].ret = r1 ? strip_mode(gr[r1]) : g->guest_IA + 4;
++      s->ls[s->n_ls].amode31
++         = r1 ? ((gr[r1] & 1) ? False
++                 : ((gr[r1] >> 32) == 0 && (gr[r1] & 0x80000000UL)) ? True
++                 : s->amode31)
++              : s->amode31;
++      s->ls[s->n_ls].cc = (Int)s390_calculate_cc( g->guest_CC_OP, g->guest_CC_DEP1,
++                                                  g->guest_CC_DEP2, g->guest_CC_NDEP );
++      s->n_ls++;
++      g->guest_IA = r2 ? strip_mode(gr[r2]) : g->guest_IA + 4;
++      return True;
++   }
++   if (p[0] == 0x01 && p[1] == 0x01) {   /* PR */
++      if (!s->n_ls)
++         VG_(core_panic)("z/OS: PR with no linkage stack entry of the guest's");
++      s->n_ls--;
++      for (r = 2; r <= 14; r++) { gr[r] = s->ls[s->n_ls].gpr[r]; ar[r] = s->ls[s->n_ls].ar[r]; }
++      regs_written( tid, OFF(guest_r2), 13 * 8 );
++      set_cc( tid, (UInt)s->ls[s->n_ls].cc );
++      s->amode31 = s->ls[s->n_ls].amode31;
++      g->guest_IA = s->ls[s->n_ls].ret;
++      return True;
++   }
++   if ((p[0] == 0xB2 && p[1] == 0x49) || (p[0] == 0xB9 && p[1] == 0x0E)) {   /* EREG, EREGG */
++      UInt r1 = p[3] >> 4, r2 = p[3] & 0xF, rr;
++      if (!s->n_ls) return False;   /* (not the guest's: natively) */
++      for (rr = r1;; rr = (rr + 1) & 15) {
++         ULong v = s->ls[s->n_ls - 1].gpr[rr];
++         gr[rr] = p[0] == 0xB9 ? v : (gr[rr] & 0xFFFFFFFF00000000UL) | (v & 0xFFFFFFFFUL);
++         ar[rr] = s->ls[s->n_ls - 1].ar[rr];
++         if (rr == r2) break;
++      }
++      regs_written( tid, OFF(guest_r0), 16 * 8 );
++      g->guest_IA += 4;
++      return True;
++   }
++   return False;
++}
++
++/* Addressing-mode changes: everything runs in 64-bit mode (the 31-bit
++   code z/OS and LE still have works on addresses below the bar, whose
++   high halves are 0). SAM24, SAM31 and SAM64 do nothing; BSM and BASSM
++   are plain branches. */
++static Bool mode_switch ( ThreadId tid )
++{
++   VexGuestS390XState* g = G(tid);
++   const UChar* p = (const UChar*)g->guest_IA;
++   Slot* s = slot_for(tid);
++   if (p[0] == 0x01 && (p[1] == 0x0C || p[1] == 0x0D || p[1] == 0x0E)) {
++      s->amode31 = p[1] != 0x0E;
++      g->guest_IA += 2;
++      return True;
++   }
++   if (p[0] == 0x0B || p[0] == 0x0C) {   /* BSM R1,R2 / BASSM R1,R2 */
++      UInt r1 = p[1] >> 4, r2 = p[1] & 0xF;
++      ULong* gr = &g->guest_r0;
++      ULong target = gr[r2];
++      ULong mode = s->amode31 ? 0x80000000UL : 1;
++      if (p[0] == 0x0C) gr[r1] = (g->guest_IA + 2) | mode;   /* BASSM: link */
++      else if (r1) gr[r1] = s->amode31 ? (gr[r1] & ~1UL) | mode : gr[r1] | 1;
++      if (r1) regs_written( tid, OFF(guest_r0) + 8 * r1, 8 );
++      if (r2) {
++         s->amode31 = !(target & 1);
++         g->guest_IA = strip_mode(target);
++      } else
++         g->guest_IA += 2;
++      return True;
++   }
++   return False;
++}
++
++/* An instruction VEX did not decode, at the guest's IA. True if it was
++   run (natively or here), with the guest's IA past it */
++Bool VG_(zos_system_insn) ( ThreadId tid )
++{
++   VexGuestS390XState* g = G(tid);
++   const UChar* p = (const UChar*)g->guest_IA;
++   Int n;
++   if (mode_switch(tid) || linkage_stack(tid) || sac(tid, p))
++      return True;
++   if (never_native(p)) {
++      VG_(umsg)("z/OS: %s at %p cannot run natively (it would leave "
++                "translation)\n", never_native(p), p);
++      return False;
++   }
++   n = insn_len(p);
++   native_insn( tid, p, n );
++   g->guest_IA += n;
++   return True;
++}
++
++/* SVC: VEX ends the block after it */
++void VG_(zos_svc) ( ThreadId tid )
++{
++   const UChar* svc = (const UChar*)G(tid)->guest_IA - 2;
++   vg_assert(svc[0] == 0x0A);
++   native_insn( tid, svc, 2 );
++}
++
++/* ---------------------------------------------------------------------
++   VEX's extensions: the CPACF family, PRNO, DFLTCC, NNPA and STFLE run
++   natively; STFLE's list is cut to what VEX translates (valgrind's
++   own list: m_extension/extension-s390x.c). All are 4 bytes, before
++   guest_IA.
++   ------------------------------------------------------------------ */
++
++#define FBITS(w, a, b) ((~0UL >> ((a) - 64 * (w))) & (~0UL << (63 - ((b) - 64 * (w)))))
++static const ULong stfle_ok[4] = {
++   FBITS(0, 0, 19) | FBITS(0, 21, 22) | FBITS(0, 24, 25) | FBITS(0, 27, 28) | FBITS(0, 30, 30) |
++      FBITS(0, 32, 41) | FBITS(0, 45, 47) | FBITS(0, 49, 49) | FBITS(0, 51, 55) | FBITS(0, 57, 63),
++   FBITS(1, 64, 72) | FBITS(1, 74, 78) | FBITS(1, 82, 82) | FBITS(1, 84, 84) | FBITS(1, 86, 86),
++   FBITS(2, 128, 131) | FBITS(2, 134, 135) | FBITS(2, 138, 142) | FBITS(2, 144, 149) | FBITS(2, 151, 151) |
++      FBITS(2, 155, 156) | FBITS(2, 165, 165) | FBITS(2, 168, 168),
++   FBITS(3, 193, 194) | FBITS(3, 196, 198),
++};
++
++enum ExtensionError ML_(do_client_extension) ( ThreadState* tst )
++{
++   ThreadId tid = tst->tid;
++   VexGuestS390XState* g = G(tid);
++   const UChar* insn = (const UChar*)g->guest_IA - 4;
++   UInt id = (UInt)(g->guest_SYSNO & 0xFFFF);
++   ULong r0_before = g->guest_r0;
++   UInt cc = native_insn( tid, insn, 4 );
++   if (id == 4) {   /* S390_EXT_STFLE */
++      UInt b2 = insn[2] >> 4, d2 = (insn[2] & 0xF) << 8 | insn[3];
++      ULong* list = (ULong*)(d2 + (b2 ? (&g->guest_r0)[b2] : 0));
++      ULong n = (r0_before & 0xFF) + 1, i;
++      if (n > (g->guest_r0 & 0xFF) + 1) n = (g->guest_r0 & 0xFF) + 1;
++      for (i = 0; i < n; i++) list[i] &= i < 4 ? stfle_ok[i] : 0;
++   }
++   set_cc( tid, cc );
++   return ExtErr_OK;
++}
++
++#endif // defined(VGO_zos)
++
++/*--------------------------------------------------------------------*/
++/*--- end                                                          ---*/
++/*--------------------------------------------------------------------*/
+diff --git a/coregrind/m_syswrap/syswrap-zos.c b/coregrind/m_syswrap/syswrap-zos.c
+new file mode 100644
+index 0000000..f3e2b51
+--- /dev/null
++++ b/coregrind/m_syswrap/syswrap-zos.c
+@@ -0,0 +1,135 @@
++/*--------------------------------------------------------------------*/
++/*--- z/OS-specific syscalls, etc.                     syswrap-zos.c ---*/
++/*--------------------------------------------------------------------*/
++
++/*
++   This file is part of Valgrind, a dynamic binary instrumentation
++   framework.
++
++   This program is free software; you can redistribute it and/or
++   modify it under the terms of the GNU General Public License as
++   published by the Free Software Foundation; either version 3 of the
++   License, or (at your option) any later version.
++
++   The GNU General Public License is contained in the file COPYING.
++*/
++
++/* The client's threads and system calls on z/OS.
++
++   The client runs in the core's own LE environment, so its threads run
++   on LE's stacks (the core needs no stack of its own for them: the
++   main thread's is the core's, from LE). Its system calls are the
++   z/OS UNIX callable services, which it calls through LE's stubs, and
++   the PC and SVC instructions: zvex (zopencommunity/valgrindport)
++   runs those natively, and so will this file. */
++
++#if defined(VGO_zos)
++
++#include "pub_core_basics.h"
++#include "pub_core_vki.h"
++#include "pub_core_vkiscnums.h"
++#include "pub_core_threadstate.h"
++#include "pub_core_debuglog.h"
++#include "pub_core_libcbase.h"
++#include "pub_core_libcassert.h"
++#include "pub_core_libcprint.h"
++#include "pub_core_libcproc.h"
++#include "pub_core_options.h"
++#include "pub_core_scheduler.h"
++#include "pub_core_stacks.h"
++#include "pub_core_syswrap.h"
++#include "pub_core_tooliface.h"
++
++#include "priv_types_n_macros.h"
++#include "priv_syswrap-main.h"
++
++/* ---------------------------------------------------------------------
++   Threads
++   ------------------------------------------------------------------ */
++
++/* Run a thread until it exits; returns holding the big lock */
++static VgSchedReturnCode thread_wrapper ( ThreadId tid )
++{
++   VgSchedReturnCode ret;
++   ThreadState* tst = VG_(get_ThreadState)(tid);
++
++   VG_(debugLog)(1, "syswrap-zos", "thread_wrapper(tid=%u): entry\n", tid);
++   vg_assert(tst->status == VgTs_Init);
++
++   VG_(acquire_BigLock)(tid, "thread_wrapper(starting new thread)");
++   tst->err_disablement_level = 0;
++   VG_TRACK(pre_thread_first_insn, tid);
++   tst->os_state.lwpid = VG_(gettid)();
++   tst->os_state.threadgroup = VG_(getpid)();
++
++   ret = VG_(scheduler)(tid);
++   vg_assert(VG_(is_exiting)(tid));
++   vg_assert(tst->status == VgTs_Runnable);
++   vg_assert(VG_(is_running_thread)(tid));
++
++   VG_(debugLog)(1, "syswrap-zos", "thread_wrapper(tid=%u): exit, %s\n",
++                 tid, VG_(name_of_VgSchedReturnCode)(ret));
++   return ret;
++}
++
++/* Run a thread to its end, then what its end needs: for the last one,
++   the core's shut-down (m_main) */
++static void run_a_thread_NORETURN ( ThreadId tid )
++{
++   ThreadState* tst = VG_(get_ThreadState)(tid);
++   VgSchedReturnCode src = thread_wrapper(tid);
++   Int c = VG_(count_living_threads)();
++
++   vg_assert(c >= 1);
++   if (tst->os_state.stk_id != NULL_STK_ID)
++      VG_(deregister_stack)(tst->os_state.stk_id);
++   VG_TRACK( pre_thread_ll_exit, tid );
++   tst->err_disablement_level = 0;
++
++   if (c == 1) {
++      VG_(debugLog)(1, "syswrap-zos", "run_a_thread_NORETURN(tid=%u): "
++                    "last one standing\n", tid);
++      ( * VG_(address_of_m_main_shutdown_actions_NORETURN) ) (tid, src);
++   }
++   VG_(debugLog)(1, "syswrap-zos", "run_a_thread_NORETURN(tid=%u): "
++                 "not last one standing\n", tid);
++   VG_(exit_thread)(tid);
++   vg_assert(tst->status == VgTs_Zombie);
++   tst->status = VgTs_Empty;
++   VG_(core_panic)("z/OS: a thread's own end is not there yet");
++}
++
++/* The main thread runs on the stack LE gave the core (as the core does:
++   no interim stack, m_main.c) */
++void VG_(main_thread_wrapper_NORETURN)(ThreadId tid)
++{
++   ThreadState* tst = VG_(get_ThreadState)(tid);
++   VG_(debugLog)(1, "syswrap-zos", "entering VG_(main_thread_wrapper_NORETURN)\n");
++   tst->os_state.valgrind_stack_base    = 0;
++   tst->os_state.valgrind_stack_init_SP = 0;
++   run_a_thread_NORETURN(tid);
++   /*NOTREACHED*/
++   vg_assert(0);
++}
++
++void VG_(cleanup_thread) ( ThreadArchState* arch )
++{
++   /* (nothing: no thread pointer or segments to let go of) */
++}
++
++/* ---------------------------------------------------------------------
++   System calls
++   ------------------------------------------------------------------ */
++
++/* The client's system calls are callable services and native
++   instructions, not Linux's numbered calls: no entry here yet */
++SyscallTableEntry* ML_(get_linux_syscall_entry) ( UInt sysno )
++{
++   return NULL;
++}
++
++#endif // defined(VGO_zos)
++
++/*--------------------------------------------------------------------*/
++/*--- end                                                          ---*/
++/*--------------------------------------------------------------------*/
+diff --git a/coregrind/m_translate.c b/coregrind/m_translate.c
+index 4f1c287..c2a43d1 100644
+--- a/coregrind/m_translate.c
++++ b/coregrind/m_translate.c
+@@ -785,6 +785,14 @@ static Bool translations_allowable_from_seg ( NSegment const* seg, Addr addr )
+    Bool allowR = True;
+ #  else
+    Bool allowR = False;
++#  endif
++#  if defined(VGO_zos)
++   /* z/OS: the client's code (its program, LE's, the LPA's) is where
++      z/OS loaded it, which the segments do not list (no maps): no
++      segment (VG_(am_find_nsegment) gives none for free space) is
++      memory the core has not seen, not unmapped memory */
++   if (seg == NULL)
++      return True;
+ #  endif
+    return seg != NULL
+           && (seg->kind == SkAnonC || seg->kind == SkFileC || seg->kind == SkShmC)
+@@ -1682,7 +1690,11 @@ Bool VG_(translate) ( ThreadId tid,
+       the guest and host ABIs. */
+ 
+    LibVEX_default_VexAbiInfo( &vex_abiinfo );
++#  if defined(VGO_zos)
++   vex_abiinfo.guest_stack_redzone_size = 0;   /* (a bias, not a redzone) */
++#  else
+    vex_abiinfo.guest_stack_redzone_size = VG_STACK_REDZONE_SZB;
++#  endif
+ 
+ #  if defined(VGP_amd64_linux)
+    vex_abiinfo.guest_amd64_assume_fs_is_const = True;
 diff --git a/coregrind/m_ume/elf.c b/coregrind/m_ume/elf.c
 index 3213874..638d421 100644
 --- a/coregrind/m_ume/elf.c
@@ -3011,18 +5089,9 @@ index 368f2bc..eb6ba7f 100644
  #endif   // __PUB_CORE_DISPATCH_H
  
 diff --git a/coregrind/pub_core_initimg.h b/coregrind/pub_core_initimg.h
-index dcb45cf..84872ed 100644
+index dcb45cf..7552eff 100644
 --- a/coregrind/pub_core_initimg.h
 +++ b/coregrind/pub_core_initimg.h
-@@ -66,7 +66,7 @@ void VG_(ii_finalise_image)( IIFinaliseImageInfo );
- 
- /* ------------------------- Linux ------------------------- */
- 
--#if defined(VGO_linux) || defined(VGO_freebsd)
-+#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_freebsd)
- 
- struct _IICreateImageInfo {
-    /* ------ Mandatory fields ------ */
 @@ -147,6 +147,35 @@ struct _IIFinaliseImageInfo {
     Addr  initial_client_TP; /* thread pointer */
  };
@@ -3147,6 +5216,48 @@ index cd4969b..f4fade1 100644
     void  (*mallinfo2)              (ThreadId tid, struct vg_mallinfo2* mi);
  #endif
     Bool	clo_trace_malloc;
+diff --git a/coregrind/pub_core_syscall.h b/coregrind/pub_core_syscall.h
+index f8a5c3a..fb4a098 100644
+--- a/coregrind/pub_core_syscall.h
++++ b/coregrind/pub_core_syscall.h
+@@ -126,6 +126,15 @@ extern SysRes VG_(mk_SysRes_SuccessEx)   ( UWord val, UWord valEx );
+ 
+ extern const HChar* VG_(strerror) ( UWord errnum );
+ 
++#if defined(VGO_zos)
++/* The core's system calls on z/OS (m_syscall-zos.c): Linux's, done
++   with LE's C library */
++extern SysRes VG_(zos_syscall) ( UWord sysno, UWord a1, UWord a2, UWord a3,
++                                 UWord a4, UWord a5, UWord a6 );
++/* Can the core read [a, a+n)? (memory it has not seen) */
++extern Bool VG_(zos_readable) ( Addr a, SizeT n );
++#endif
++
+ #endif   // __PUB_CORE_SYSCALL_H
+ 
+ /*--------------------------------------------------------------------*/
+diff --git a/coregrind/pub_core_syswrap.h b/coregrind/pub_core_syswrap.h
+index 0b6fa5d..5bfeee1 100644
+--- a/coregrind/pub_core_syswrap.h
++++ b/coregrind/pub_core_syswrap.h
+@@ -111,6 +111,17 @@ extern void fd_before_pp_Error (const Error*);
+ extern void fd_pp_Error (const Error*);
+ extern UInt fd_update_extra (const Error*);
+ 
++#if defined(VGO_zos)
++/* The client's system services and instructions (syswrap-s390x-zos.c):
++   init finds the callable services' stubs; service runs a stub (or
++   exit) the guest is at; system_insn runs an instruction VEX did not
++   decode; svc an SVC */
++extern void VG_(zos_syswrap_init) ( void );
++extern Bool VG_(zos_service)      ( ThreadId tid, Addr ip );
++extern Bool VG_(zos_system_insn)  ( ThreadId tid );
++extern void VG_(zos_svc)          ( ThreadId tid );
++#endif
++
+ #endif   // __PUB_CORE_SYSWRAP_H
+ 
+ /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_trampoline.h b/coregrind/pub_core_trampoline.h
 index 67875ff..5bb31f3 100644
 --- a/coregrind/pub_core_trampoline.h
@@ -3175,10 +5286,10 @@ index 45626eb..db62a08 100644
  #endif
 diff --git a/coregrind/zos-todo.c b/coregrind/zos-todo.c
 new file mode 100644
-index 0000000..2b487d6
+index 0000000..d200c9e
 --- /dev/null
 +++ b/coregrind/zos-todo.c
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,169 @@
 +/*--------------------------------------------------------------------*/
 +/*--- z/OS: what the core has no z/OS implementation of yet.        ---*/
 +/*---                                                    zos-todo.c ---*/
@@ -3271,15 +5382,7 @@ index 0000000..2b487d6
 +
 +/* --- initimg --- */
 +
-+IIFinaliseImageInfo VG_(ii_create_image)(IICreateImageInfo, const VexArchInfo* vex_archinfo)
-+{
-+   ZOS_TODO("VG_(ii_create_image)");
-+}
 +
-+void VG_(ii_finalise_image)(IIFinaliseImageInfo)
-+{
-+   ZOS_TODO("VG_(ii_finalise_image)");
-+}
 +
 +
 +/* --- sigframe --- */
@@ -3325,29 +5428,12 @@ index 0000000..2b487d6
 +
 +/* --- syswrap --- */
 +
-+SyscallTableEntry* ML_(get_linux_syscall_entry)(UInt sysno)
-+{
-+   ZOS_TODO("ML_(get_linux_syscall_entry)");
-+   return (SyscallTableEntry*)0;
-+}
 +
-+void VG_(cleanup_thread)(ThreadArchState*)
-+{
-+   ZOS_TODO("VG_(cleanup_thread)");
-+}
 +
-+void VG_(main_thread_wrapper_NORETURN)(ThreadId tid)
-+{
-+   ZOS_TODO("VG_(main_thread_wrapper_NORETURN)");
-+}
 +
 +
 +/* --- other --- */
 +
-+enum ExtensionError ML_(do_client_extension)(ThreadState* thread_state)
-+{
-+   ZOS_TODO("ML_(do_client_extension)");
-+}
 +
 +
 +void VG_(make_coredump)(ThreadId tid, const vki_siginfo_t *si, ULong max_size)
@@ -3510,27 +5596,20 @@ index e2cbac4..b86aece 100644
  #else
  #  error "Unknown platform"
 diff --git a/include/pub_tool_vki.h b/include/pub_tool_vki.h
-index 9ca5195..74ed8ab 100644
+index 9ca5195..8ac2ffe 100644
 --- a/include/pub_tool_vki.h
 +++ b/include/pub_tool_vki.h
-@@ -43,7 +43,7 @@
+@@ -43,7 +43,9 @@
  #ifndef __PUB_TOOL_VKI_H
  #define __PUB_TOOL_VKI_H
  
 -#if defined(VGO_linux)
-+#if (defined(VGO_linux) || defined(VGO_zos))
++#if defined(VGO_linux) || defined(VGO_zos)
++   /* (z/OS: the core is built as Linux's, and m_syscall-zos.c
++      translates its calls to LE's) */
  #  include "vki/vki-linux.h"
  #  include "vki/vki-linux-drm.h"
  #  include "vki/vki-linux-io_uring.h"
-@@ -54,6 +54,8 @@
- #  include "vki/vki-solaris.h"
- #elif defined(VGO_freebsd)
- #  include "vki/vki-freebsd.h"
-+#elif defined(VGO_zos)
-+#  include "vki/vki-zos.h"
- #else
- #  error Unknown Plat/OS
- #endif
 diff --git a/include/pub_tool_vkiscnums_asm.h b/include/pub_tool_vkiscnums_asm.h
 index b5f61d4..1425257 100644
 --- a/include/pub_tool_vkiscnums_asm.h
@@ -3547,25 +5626,19 @@ index b5f61d4..1425257 100644
  #endif
 diff --git a/include/vki/vki-scnums-zos.h b/include/vki/vki-scnums-zos.h
 new file mode 100644
-index 0000000..f163c1b
+index 0000000..31b28da
 --- /dev/null
 +++ b/include/vki/vki-scnums-zos.h
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,21 @@
 +/*--------------------------------------------------------------------*/
 +/*--- z/OS system call numbers.                vki-scnums-zos.h ---*/
 +/*--------------------------------------------------------------------*/
 +
 +/* z/OS has no system call numbers: its kernel interface is the z/OS
-+   UNIX callable services, which valgrind's core, an LE program on
-+   z/OS, reaches through LE's C library (m_syscall.c). These numbers
-+   only name the calls the core makes, for VG_(do_syscall). The
-+   client's calls are the services themselves (m_syswrap).
-+
-+   The core's common code names Linux calls (it is built as Linux's,
-+   VGO_zos taken for VGO_linux), so the s390x Linux numbers come first;
-+   the calls z/OS has that Linux names otherwise get numbers past
-+   Linux's, from 1000. m_syscall.c's zos_syscall does each name it
-+   can, and ENOSYS the rest. */
++   UNIX callable services. Valgrind's core on z/OS is built as Linux's
++   and asks for Linux's calls, with s390x Linux's numbers; m_syscall-zos.c
++   does each with LE's C library. The client's calls are the services
++   themselves (m_syswrap). */
 +
 +#ifndef __VKI_SCNUMS_ZOS_H
 +#define __VKI_SCNUMS_ZOS_H
@@ -3573,1735 +5646,42 @@ index 0000000..f163c1b
 +#include "vki/vki-scnums-shared-linux.h"
 +#include "vki/vki-scnums-s390x-linux.h"
 +
-+#ifndef __NR_read
-+#define __NR_read (1000+1)
-+#endif
-+#ifndef __NR_write
-+#define __NR_write (1000+2)
-+#endif
-+#ifndef __NR_open
-+#define __NR_open (1000+3)
-+#endif
-+#ifndef __NR_close
-+#define __NR_close (1000+4)
-+#endif
-+#ifndef __NR_lseek
-+#define __NR_lseek (1000+5)
-+#endif
-+#ifndef __NR_stat
-+#define __NR_stat (1000+6)
-+#endif
-+#ifndef __NR_fstat
-+#define __NR_fstat (1000+7)
-+#endif
-+#ifndef __NR_lstat
-+#define __NR_lstat (1000+8)
-+#endif
-+#ifndef __NR_access
-+#define __NR_access (1000+9)
-+#endif
-+#ifndef __NR_getpid
-+#define __NR_getpid (1000+10)
-+#endif
-+#ifndef __NR_getppid
-+#define __NR_getppid (1000+11)
-+#endif
-+#ifndef __NR_getpgrp
-+#define __NR_getpgrp (1000+12)
-+#endif
-+#ifndef __NR_getpgid
-+#define __NR_getpgid (1000+13)
-+#endif
-+#ifndef __NR_kill
-+#define __NR_kill (1000+14)
-+#endif
-+#ifndef __NR_tkill
-+#define __NR_tkill (1000+15)
-+#endif
-+#ifndef __NR_mmap
-+#define __NR_mmap (1000+16)
-+#endif
-+#ifndef __NR_munmap
-+#define __NR_munmap (1000+17)
-+#endif
-+#ifndef __NR_mprotect
-+#define __NR_mprotect (1000+18)
-+#endif
-+#ifndef __NR_getcwd
-+#define __NR_getcwd (1000+19)
-+#endif
-+#ifndef __NR_readlink
-+#define __NR_readlink (1000+20)
-+#endif
-+#ifndef __NR_getuid
-+#define __NR_getuid (1000+21)
-+#endif
-+#ifndef __NR_geteuid
-+#define __NR_geteuid (1000+22)
-+#endif
-+#ifndef __NR_getgid
-+#define __NR_getgid (1000+23)
-+#endif
-+#ifndef __NR_getegid
-+#define __NR_getegid (1000+24)
-+#endif
-+#ifndef __NR_getgroups
-+#define __NR_getgroups (1000+25)
-+#endif
-+#ifndef __NR_fcntl
-+#define __NR_fcntl (1000+26)
-+#endif
-+#ifndef __NR_dup
-+#define __NR_dup (1000+27)
-+#endif
-+#ifndef __NR_dup2
-+#define __NR_dup2 (1000+28)
-+#endif
-+#ifndef __NR_pipe
-+#define __NR_pipe (1000+29)
-+#endif
-+#ifndef __NR_poll
-+#define __NR_poll (1000+30)
-+#endif
-+#ifndef __NR_sigaction
-+#define __NR_sigaction (1000+31)
-+#endif
-+#ifndef __NR_sigprocmask
-+#define __NR_sigprocmask (1000+32)
-+#endif
-+#ifndef __NR_sigpending
-+#define __NR_sigpending (1000+33)
-+#endif
-+#ifndef __NR_sigtimedwait
-+#define __NR_sigtimedwait (1000+34)
-+#endif
-+#ifndef __NR_sigreturn
-+#define __NR_sigreturn (1000+35)
-+#endif
-+#ifndef __NR_gettimeofday
-+#define __NR_gettimeofday (1000+36)
-+#endif
-+#ifndef __NR_clock_gettime
-+#define __NR_clock_gettime (1000+37)
-+#endif
-+#ifndef __NR_exit
-+#define __NR_exit (1000+38)
-+#endif
-+#ifndef __NR_exit_group
-+#define __NR_exit_group (1000+39)
-+#endif
-+#ifndef __NR_fork
-+#define __NR_fork (1000+40)
-+#endif
-+#ifndef __NR_execve
-+#define __NR_execve (1000+41)
-+#endif
-+#ifndef __NR_wait4
-+#define __NR_wait4 (1000+42)
-+#endif
-+#ifndef __NR_rename
-+#define __NR_rename (1000+43)
-+#endif
-+#ifndef __NR_unlink
-+#define __NR_unlink (1000+44)
-+#endif
-+#ifndef __NR_mknod
-+#define __NR_mknod (1000+45)
-+#endif
-+#ifndef __NR_getrlimit
-+#define __NR_getrlimit (1000+46)
-+#endif
-+#ifndef __NR_setrlimit
-+#define __NR_setrlimit (1000+47)
-+#endif
-+#ifndef __NR_getrusage
-+#define __NR_getrusage (1000+48)
-+#endif
-+#ifndef __NR_uname
-+#define __NR_uname (1000+49)
-+#endif
-+#ifndef __NR_sched_yield
-+#define __NR_sched_yield (1000+50)
-+#endif
-+#ifndef __NR_getdents
-+#define __NR_getdents (1000+51)
-+#endif
-+#ifndef __NR_pthread_kill
-+#define __NR_pthread_kill (1000+52)
-+#endif
-+#ifndef __NR_pthread_sigmask
-+#define __NR_pthread_sigmask (1000+53)
-+#endif
-+#ifndef __NR_gettid
-+#define __NR_gettid (1000+54)
-+#endif
-+#ifndef __NR_socket
-+#define __NR_socket (1000+55)
-+#endif
-+#ifndef __NR_connect
-+#define __NR_connect (1000+56)
-+#endif
-+#ifndef __NR_send
-+#define __NR_send (1000+57)
-+#endif
-+#ifndef __NR_sendto
-+#define __NR_sendto (1000+58)
-+#endif
-+#ifndef __NR_getsockname
-+#define __NR_getsockname (1000+59)
-+#endif
-+#ifndef __NR_getpeername
-+#define __NR_getpeername (1000+60)
-+#endif
-+#ifndef __NR_getsockopt
-+#define __NR_getsockopt (1000+61)
-+#endif
-+#ifndef __NR_setsockopt
-+#define __NR_setsockopt (1000+62)
-+#endif
-+#ifndef __NR_pread
-+#define __NR_pread (1000+63)
-+#endif
-+#ifndef __NR_ptrace
-+#define __NR_ptrace (1000+64)
-+#endif
-+#ifndef __NR_prctl
-+#define __NR_prctl (1000+65)
-+#endif
-+
-+#ifndef __NR_ZOS_LAST
-+#define __NR_ZOS_LAST (1000+65)
-+#endif
-+
 +#endif
 +
 +/*--------------------------------------------------------------------*/
-+/*--- end                                                          ---*/
-+/*--------------------------------------------------------------------*/
-diff --git a/include/vki/vki-zos.h b/include/vki/vki-zos.h
-new file mode 100644
-index 0000000..42dafbe
---- /dev/null
-+++ b/include/vki/vki-zos.h
-@@ -0,0 +1,1513 @@
-+/*--------------------------------------------------------------------*/
-+/*--- z/OS-specific kernel interface.                  vki-zos.h ---*/
-+/*--------------------------------------------------------------------*/
-+
-+/*
-+   This file is part of Valgrind, a dynamic binary instrumentation
-+   framework. (z/OS port.)
-+
-+   On z/OS, valgrind's core is a program in Language Environment, as
-+   its client is, and the kernel interface is z/OS UNIX's: the callable
-+   services (BPX1xxx/BPX4xxx), whose types and values LE's system
-+   headers define. So the vki_ names are LE's, here, where LE has
-+   them; the ones it lacks are defined below, or not at all (a
-+   Linux-only facility, whose uses are left out on z/OS).
-+
-+   The list of names is the set valgrind's common code and memcheck
-+   use (generated, then edited).
-+*/
-+
-+#ifndef __VKI_ZOS_H
-+#define __VKI_ZOS_H
-+
-+#include <stddef.h>
-+#include <errno.h>
-+#include <fcntl.h>
-+#include <signal.h>
-+#include <poll.h>
-+#include <dirent.h>
-+#include <time.h>
-+#include <termios.h>
-+#include <ucontext.h>
-+#include <sys/types.h>
-+#include <sys/stat.h>
-+#include <sys/mman.h>
-+#include <sys/time.h>
-+#include <sys/resource.h>
-+#include <sys/socket.h>
-+#include <sys/uio.h>
-+#include <sys/wait.h>
-+#include <sys/ioctl.h>
-+#include <sys/utsname.h>
-+#include <sys/ipc.h>
-+#include <sys/shm.h>
-+#include <sys/sem.h>
-+#include <sys/msg.h>
-+#include <netinet/in.h>
-+#include <netinet/tcp.h>
-+#include <unistd.h>
-+
-+/* ------------------------------------------------------------------ */
-+/* Values: LE's, where it has them                                     */
-+/* ------------------------------------------------------------------ */
-+
-+#ifdef AF_BLUETOOTH
-+#  define VKI_AF_BLUETOOTH AF_BLUETOOTH
-+#endif
-+#ifdef AF_INET
-+#  define VKI_AF_INET AF_INET
-+#endif
-+#ifdef AF_INET6
-+#  define VKI_AF_INET6 AF_INET6
-+#endif
-+#ifdef AF_NETLINK
-+#  define VKI_AF_NETLINK AF_NETLINK
-+#endif
-+#ifdef AF_UNIX
-+#  define VKI_AF_UNIX AF_UNIX
-+#endif
-+#ifdef AF_UNSPEC
-+#  define VKI_AF_UNSPEC AF_UNSPEC
-+#endif
-+#ifdef AT_EMPTY_PATH
-+#  define VKI_AT_EMPTY_PATH AT_EMPTY_PATH
-+#endif
-+#ifdef AT_FDCWD
-+#  define VKI_AT_FDCWD AT_FDCWD
-+#endif
-+#ifdef AT_SYMLINK_NOFOLLOW
-+#  define VKI_AT_SYMLINK_NOFOLLOW AT_SYMLINK_NOFOLLOW
-+#endif
-+#ifdef BIG_ENDIAN
-+#  define VKI_BIG_ENDIAN BIG_ENDIAN
-+#endif
-+#ifdef BUS_ADRALN
-+#  define VKI_BUS_ADRALN BUS_ADRALN
-+#endif
-+#ifdef BUS_ADRERR
-+#  define VKI_BUS_ADRERR BUS_ADRERR
-+#endif
-+#ifdef BUS_OBJERR
-+#  define VKI_BUS_OBJERR BUS_OBJERR
-+#endif
-+#ifdef BUS_OOMERR
-+#  define VKI_BUS_OOMERR BUS_OOMERR
-+#endif
-+#ifdef CLD_CONTINUED
-+#  define VKI_CLD_CONTINUED CLD_CONTINUED
-+#endif
-+#ifdef CLD_DUMPED
-+#  define VKI_CLD_DUMPED CLD_DUMPED
-+#endif
-+#ifdef CLD_EXITED
-+#  define VKI_CLD_EXITED CLD_EXITED
-+#endif
-+#ifdef CLD_KILLED
-+#  define VKI_CLD_KILLED CLD_KILLED
-+#endif
-+#ifdef CLD_STOPPED
-+#  define VKI_CLD_STOPPED CLD_STOPPED
-+#endif
-+#ifdef CLD_TRAPPED
-+#  define VKI_CLD_TRAPPED CLD_TRAPPED
-+#endif
-+#ifdef CLOCK_MONOTONIC
-+#  define VKI_CLOCK_MONOTONIC CLOCK_MONOTONIC
-+#endif
-+#ifdef CMSG_ALIGN
-+#  define VKI_CMSG_ALIGN CMSG_ALIGN
-+#endif
-+#ifdef CMSG_DATA
-+#  define VKI_CMSG_DATA CMSG_DATA
-+#endif
-+#ifdef CMSG_FIRSTHDR
-+#  define VKI_CMSG_FIRSTHDR CMSG_FIRSTHDR
-+#endif
-+#ifdef CMSG_NXTHDR
-+#  define VKI_CMSG_NXTHDR CMSG_NXTHDR
-+#endif
-+#ifdef CTL_KERN
-+#  define VKI_CTL_KERN CTL_KERN
-+#endif
-+#ifdef E
-+#  define VKI_E E
-+#endif
-+#ifdef E2BIG
-+#  define VKI_E2BIG E2BIG
-+#endif
-+#ifdef EACCES
-+#  define VKI_EACCES EACCES
-+#endif
-+#ifdef EAGAIN
-+#  define VKI_EAGAIN EAGAIN
-+#endif
-+#ifdef EAX
-+#  define VKI_EAX EAX
-+#endif
-+#ifdef EBADF
-+#  define VKI_EBADF EBADF
-+#endif
-+#ifdef EBP
-+#  define VKI_EBP EBP
-+#endif
-+#ifdef EBUSY
-+#  define VKI_EBUSY EBUSY
-+#endif
-+#ifdef EBX
-+#  define VKI_EBX EBX
-+#endif
-+#ifdef ECHILD
-+#  define VKI_ECHILD ECHILD
-+#endif
-+#ifdef EDOM
-+#  define VKI_EDOM EDOM
-+#endif
-+#ifdef EDX
-+#  define VKI_EDX EDX
-+#endif
-+#ifdef EEXIST
-+#  define VKI_EEXIST EEXIST
-+#endif
-+#ifdef EFAULT
-+#  define VKI_EFAULT EFAULT
-+#endif
-+#ifdef EFBIG
-+#  define VKI_EFBIG EFBIG
-+#endif
-+#ifdef EFL
-+#  define VKI_EFL EFL
-+#endif
-+#ifdef EF_MIPS_FP64
-+#  define VKI_EF_MIPS_FP64 EF_MIPS_FP64
-+#endif
-+#ifdef EF_NANOMIPS_ABI_P32
-+#  define VKI_EF_NANOMIPS_ABI_P32 EF_NANOMIPS_ABI_P32
-+#endif
-+#ifdef EINTR
-+#  define VKI_EINTR EINTR
-+#endif
-+#ifdef EINVAL
-+#  define VKI_EINVAL EINVAL
-+#endif
-+#ifdef EIO
-+#  define VKI_EIO EIO
-+#endif
-+#ifdef EIP
-+#  define VKI_EIP EIP
-+#endif
-+#ifdef EISDIR
-+#  define VKI_EISDIR EISDIR
-+#endif
-+#ifdef ELIBBAD
-+#  define VKI_ELIBBAD ELIBBAD
-+#endif
-+#ifdef EMFILE
-+#  define VKI_EMFILE EMFILE
-+#endif
-+#ifdef EMLINK
-+#  define VKI_EMLINK EMLINK
-+#endif
-+#ifdef ENFILE
-+#  define VKI_ENFILE ENFILE
-+#endif
-+#ifdef ENODEV
-+#  define VKI_ENODEV ENODEV
-+#endif
-+#ifdef ENOENT
-+#  define VKI_ENOENT ENOENT
-+#endif
-+#ifdef ENOEXEC
-+#  define VKI_ENOEXEC ENOEXEC
-+#endif
-+#ifdef ENOMEM
-+#  define VKI_ENOMEM ENOMEM
-+#endif
-+#ifdef ENOSPC
-+#  define VKI_ENOSPC ENOSPC
-+#endif
-+#ifdef ENOSYS
-+#  define VKI_ENOSYS ENOSYS
-+#endif
-+#ifdef ENOTBLK
-+#  define VKI_ENOTBLK ENOTBLK
-+#endif
-+#ifdef ENOTDIR
-+#  define VKI_ENOTDIR ENOTDIR
-+#endif
-+#ifdef ENOTTY
-+#  define VKI_ENOTTY ENOTTY
-+#endif
-+#ifdef ENXIO
-+#  define VKI_ENXIO ENXIO
-+#endif
-+#ifdef EOVERFLOW
-+#  define VKI_EOVERFLOW EOVERFLOW
-+#endif
-+#ifdef EPERM
-+#  define VKI_EPERM EPERM
-+#endif
-+#ifdef EPIPE
-+#  define VKI_EPIPE EPIPE
-+#endif
-+#ifdef ERANGE
-+#  define VKI_ERANGE ERANGE
-+#endif
-+#ifdef ERESTART
-+#  define VKI_ERESTART ERESTART
-+#endif
-+#ifdef ERESTARTSYS
-+#  define VKI_ERESTARTSYS ERESTARTSYS
-+#endif
-+#ifdef EROFS
-+#  define VKI_EROFS EROFS
-+#endif
-+#ifdef ERR
-+#  define VKI_ERR ERR
-+#endif
-+#ifdef ESPIPE
-+#  define VKI_ESPIPE ESPIPE
-+#endif
-+#ifdef ESRCH
-+#  define VKI_ESRCH ESRCH
-+#endif
-+#ifdef ETXTBSY
-+#  define VKI_ETXTBSY ETXTBSY
-+#endif
-+#ifdef EXDEV
-+#  define VKI_EXDEV EXDEV
-+#endif
-+#ifdef FD_CLOEXEC
-+#  define VKI_FD_CLOEXEC FD_CLOEXEC
-+#endif
-+#ifdef FLASK_SID_TO_CONTEXT
-+#  define VKI_FLASK_SID_TO_CONTEXT FLASK_SID_TO_CONTEXT
-+#endif
-+#ifdef FPE_FLTDEN
-+#  define VKI_FPE_FLTDEN FPE_FLTDEN
-+#endif
-+#ifdef FPE_FLTDIV
-+#  define VKI_FPE_FLTDIV FPE_FLTDIV
-+#endif
-+#ifdef FPE_FLTINV
-+#  define VKI_FPE_FLTINV FPE_FLTINV
-+#endif
-+#ifdef FPE_FLTOVF
-+#  define VKI_FPE_FLTOVF FPE_FLTOVF
-+#endif
-+#ifdef FPE_FLTRES
-+#  define VKI_FPE_FLTRES FPE_FLTRES
-+#endif
-+#ifdef FPE_FLTSUB
-+#  define VKI_FPE_FLTSUB FPE_FLTSUB
-+#endif
-+#ifdef FPE_FLTUND
-+#  define VKI_FPE_FLTUND FPE_FLTUND
-+#endif
-+#ifdef FPE_INTDIV
-+#  define VKI_FPE_INTDIV FPE_INTDIV
-+#endif
-+#ifdef FPE_INTOVF
-+#  define VKI_FPE_INTOVF FPE_INTOVF
-+#endif
-+#ifdef FP_FR0
-+#  define VKI_FP_FR0 FP_FR0
-+#endif
-+#ifdef FP_FR1
-+#  define VKI_FP_FR1 FP_FR1
-+#endif
-+#ifdef FP_FRE
-+#  define VKI_FP_FRE FP_FRE
-+#endif
-+#ifdef F_DUPFD
-+#  define VKI_F_DUPFD F_DUPFD
-+#endif
-+#ifdef F_GETFD
-+#  define VKI_F_GETFD F_GETFD
-+#endif
-+#ifdef F_GETFL
-+#  define VKI_F_GETFL F_GETFL
-+#endif
-+#ifdef F_GETPATH
-+#  define VKI_F_GETPATH F_GETPATH
-+#endif
-+#ifdef F_KINFO
-+#  define VKI_F_KINFO F_KINFO
-+#endif
-+#ifdef F_SETFD
-+#  define VKI_F_SETFD F_SETFD
-+#endif
-+#ifdef F_SETFL
-+#  define VKI_F_SETFL F_SETFL
-+#endif
-+#ifdef GDT_LWPGS
-+#  define VKI_GDT_LWPGS GDT_LWPGS
-+#endif
-+#ifdef GETALL
-+#  define VKI_GETALL GETALL
-+#endif
-+#ifdef H
-+#  define VKI_H H
-+#endif
-+#ifdef HVM_SAVE_CODE
-+#  define VKI_HVM_SAVE_CODE HVM_SAVE_CODE
-+#endif
-+#ifdef HVM_SAVE_LENGTH
-+#  define VKI_HVM_SAVE_LENGTH HVM_SAVE_LENGTH
-+#endif
-+#ifdef ILL_BADSTK
-+#  define VKI_ILL_BADSTK ILL_BADSTK
-+#endif
-+#ifdef ILL_COPROC
-+#  define VKI_ILL_COPROC ILL_COPROC
-+#endif
-+#ifdef ILL_ILLADR
-+#  define VKI_ILL_ILLADR ILL_ILLADR
-+#endif
-+#ifdef ILL_ILLOPC
-+#  define VKI_ILL_ILLOPC ILL_ILLOPC
-+#endif
-+#ifdef ILL_ILLOPN
-+#  define VKI_ILL_ILLOPN ILL_ILLOPN
-+#endif
-+#ifdef ILL_ILLTRP
-+#  define VKI_ILL_ILLTRP ILL_ILLTRP
-+#endif
-+#ifdef ILL_PRVOPC
-+#  define VKI_ILL_PRVOPC ILL_PRVOPC
-+#endif
-+#ifdef ILL_PRVREG
-+#  define VKI_ILL_PRVREG ILL_PRVREG
-+#endif
-+#ifdef IOC_DIR
-+#  define VKI_IOC_DIR IOC_DIR
-+#endif
-+#ifdef IOC_NONE
-+#  define VKI_IOC_NONE IOC_NONE
-+#endif
-+#ifdef IOC_READ
-+#  define VKI_IOC_READ IOC_READ
-+#endif
-+#ifdef IOC_SIZE
-+#  define VKI_IOC_SIZE IOC_SIZE
-+#endif
-+#ifdef IOC_WRITE
-+#  define VKI_IOC_WRITE IOC_WRITE
-+#endif
-+#ifdef IPC64
-+#  define VKI_IPC64 IPC64
-+#endif
-+#ifdef IPC_64
-+#  define VKI_IPC_64 IPC_64
-+#endif
-+#ifdef IPC_INFO
-+#  define VKI_IPC_INFO IPC_INFO
-+#endif
-+#ifdef IPC_SET
-+#  define VKI_IPC_SET IPC_SET
-+#endif
-+#ifdef IPC_SET64
-+#  define VKI_IPC_SET64 IPC_SET64
-+#endif
-+#ifdef IPC_STAT
-+#  define VKI_IPC_STAT IPC_STAT
-+#endif
-+#ifdef IPC_STAT64
-+#  define VKI_IPC_STAT64 IPC_STAT64
-+#endif
-+#ifdef IPPROTO_TCP
-+#  define VKI_IPPROTO_TCP IPPROTO_TCP
-+#endif
-+#ifdef KERN_PROC
-+#  define VKI_KERN_PROC KERN_PROC
-+#endif
-+#ifdef KERN_PROC_FILEDESC
-+#  define VKI_KERN_PROC_FILEDESC KERN_PROC_FILEDESC
-+#endif
-+#ifdef KINFO_FILE_SIZE
-+#  define VKI_KINFO_FILE_SIZE KINFO_FILE_SIZE
-+#endif
-+#ifdef LITTLE_ENDIAN
-+#  define VKI_LITTLE_ENDIAN LITTLE_ENDIAN
-+#endif
-+#ifdef MADV_GUARD_INSTALL
-+#  define VKI_MADV_GUARD_INSTALL MADV_GUARD_INSTALL
-+#endif
-+#ifdef MADV_GUARD_REMOVE
-+#  define VKI_MADV_GUARD_REMOVE MADV_GUARD_REMOVE
-+#endif
-+#ifdef MAP_32BIT
-+#  define VKI_MAP_32BIT MAP_32BIT
-+#endif
-+#ifdef MAP_ALIGN
-+#  define VKI_MAP_ALIGN MAP_ALIGN
-+#endif
-+#ifdef MAP_ALIGNMENT_MASK
-+#  define VKI_MAP_ALIGNMENT_MASK MAP_ALIGNMENT_MASK
-+#endif
-+#ifdef MAP_ALIGNMENT_SHIFT
-+#  define VKI_MAP_ALIGNMENT_SHIFT MAP_ALIGNMENT_SHIFT
-+#endif
-+#ifdef MAP_ANONYMOUS
-+#  define VKI_MAP_ANONYMOUS MAP_ANONYMOUS
-+#endif
-+#ifdef MAP_FIXED
-+#  define VKI_MAP_FIXED MAP_FIXED
-+#endif
-+#ifdef MAP_FIXED_NOREPLACE
-+#  define VKI_MAP_FIXED_NOREPLACE MAP_FIXED_NOREPLACE
-+#endif
-+#ifdef MAP_GUARD
-+#  define VKI_MAP_GUARD MAP_GUARD
-+#endif
-+#ifdef MAP_PRIVATE
-+#  define VKI_MAP_PRIVATE MAP_PRIVATE
-+#endif
-+#ifdef MAP_STACK
-+#  define VKI_MAP_STACK MAP_STACK
-+#endif
-+#ifdef MAXGETDENTS_SIZE
-+#  define VKI_MAXGETDENTS_SIZE MAXGETDENTS_SIZE
-+#endif
-+#ifdef MAXPATHLEN
-+#  define VKI_MAXPATHLEN MAXPATHLEN
-+#endif
-+#ifdef MAXSIG
-+#  define VKI_MAXSIG MAXSIG
-+#endif
-+#ifdef MAX_PAGE_SIZE
-+#  define VKI_MAX_PAGE_SIZE MAX_PAGE_SIZE
-+#endif
-+#ifdef MINSIGSTKSZ
-+#  define VKI_MINSIGSTKSZ MINSIGSTKSZ
-+#endif
-+#ifdef MIPS32_EF_CP0_EPC
-+#  define VKI_MIPS32_EF_CP0_EPC MIPS32_EF_CP0_EPC
-+#endif
-+#ifdef MIPS32_EF_CP0_STATUS
-+#  define VKI_MIPS32_EF_CP0_STATUS MIPS32_EF_CP0_STATUS
-+#endif
-+#ifdef MIPS32_EF_HI
-+#  define VKI_MIPS32_EF_HI MIPS32_EF_HI
-+#endif
-+#ifdef MIPS32_EF_LO
-+#  define VKI_MIPS32_EF_LO MIPS32_EF_LO
-+#endif
-+#ifdef MIPS32_EF_R
-+#  define VKI_MIPS32_EF_R MIPS32_EF_R
-+#endif
-+#ifdef MIPS64_EF_CP0_EPC
-+#  define VKI_MIPS64_EF_CP0_EPC MIPS64_EF_CP0_EPC
-+#endif
-+#ifdef MIPS64_EF_CP0_STATUS
-+#  define VKI_MIPS64_EF_CP0_STATUS MIPS64_EF_CP0_STATUS
-+#endif
-+#ifdef MIPS64_EF_HI
-+#  define VKI_MIPS64_EF_HI MIPS64_EF_HI
-+#endif
-+#ifdef MIPS64_EF_LO
-+#  define VKI_MIPS64_EF_LO MIPS64_EF_LO
-+#endif
-+#ifdef MIPS64_EF_R
-+#  define VKI_MIPS64_EF_R MIPS64_EF_R
-+#endif
-+#ifdef MIPS_ABI_FP_64
-+#  define VKI_MIPS_ABI_FP_64 MIPS_ABI_FP_64
-+#endif
-+#ifdef MIPS_ABI_FP_64A
-+#  define VKI_MIPS_ABI_FP_64A MIPS_ABI_FP_64A
-+#endif
-+#ifdef MIPS_ABI_FP_ANY
-+#  define VKI_MIPS_ABI_FP_ANY MIPS_ABI_FP_ANY
-+#endif
-+#ifdef MIPS_ABI_FP_DOUBLE
-+#  define VKI_MIPS_ABI_FP_DOUBLE MIPS_ABI_FP_DOUBLE
-+#endif
-+#ifdef MIPS_ABI_FP_OLD_64
-+#  define VKI_MIPS_ABI_FP_OLD_64 MIPS_ABI_FP_OLD_64
-+#endif
-+#ifdef MIPS_ABI_FP_SINGLE
-+#  define VKI_MIPS_ABI_FP_SINGLE MIPS_ABI_FP_SINGLE
-+#endif
-+#ifdef MIPS_ABI_FP_SOFT
-+#  define VKI_MIPS_ABI_FP_SOFT MIPS_ABI_FP_SOFT
-+#endif
-+#ifdef MIPS_ABI_FP_UNKNOWN
-+#  define VKI_MIPS_ABI_FP_UNKNOWN MIPS_ABI_FP_UNKNOWN
-+#endif
-+#ifdef MIPS_ABI_FP_XX
-+#  define VKI_MIPS_ABI_FP_XX MIPS_ABI_FP_XX
-+#endif
-+#ifdef MREMAP_FIXED
-+#  define VKI_MREMAP_FIXED MREMAP_FIXED
-+#endif
-+#ifdef MREMAP_MAYMOVE
-+#  define VKI_MREMAP_MAYMOVE MREMAP_MAYMOVE
-+#endif
-+#ifdef MSG_NOSIGNAL
-+#  define VKI_MSG_NOSIGNAL MSG_NOSIGNAL
-+#endif
-+#ifdef NSIG
-+#  define VKI_NSIG NSIG
-+#endif
-+#ifdef NSIG_BPW
-+#  define VKI_NSIG_BPW NSIG_BPW
-+#endif
-+#ifdef NSIG_WORDS
-+#  define VKI_NSIG_WORDS NSIG_WORDS
-+#endif
-+#ifdef NT_FREEBSD_ABI_TAG
-+#  define VKI_NT_FREEBSD_ABI_TAG NT_FREEBSD_ABI_TAG
-+#endif
-+#ifdef O_CREAT
-+#  define VKI_O_CREAT O_CREAT
-+#endif
-+#ifdef O_DIRECT
-+#  define VKI_O_DIRECT O_DIRECT
-+#endif
-+#ifdef O_EXCL
-+#  define VKI_O_EXCL O_EXCL
-+#endif
-+#ifdef O_LARGEFILE
-+#  define VKI_O_LARGEFILE O_LARGEFILE
-+#endif
-+#ifdef O_NONBLOCK
-+#  define VKI_O_NONBLOCK O_NONBLOCK
-+#endif
-+#ifdef O_RDONLY
-+#  define VKI_O_RDONLY O_RDONLY
-+#endif
-+#ifdef O_RDWR
-+#  define VKI_O_RDWR O_RDWR
-+#endif
-+#ifdef O_TRUNC
-+#  define VKI_O_TRUNC O_TRUNC
-+#endif
-+#ifdef O_WRONLY
-+#  define VKI_O_WRONLY O_WRONLY
-+#endif
-+#ifdef PAGE_SHIFT
-+#  define VKI_PAGE_SHIFT PAGE_SHIFT
-+#endif
-+#ifdef PAGE_SIZE
-+#  define VKI_PAGE_SIZE PAGE_SIZE
-+#endif
-+#ifdef PATH_MAX
-+#  define VKI_PATH_MAX PATH_MAX
-+#endif
-+#ifdef POLLERR
-+#  define VKI_POLLERR POLLERR
-+#endif
-+#ifdef POLLHUP
-+#  define VKI_POLLHUP POLLHUP
-+#endif
-+#ifdef POLLIN
-+#  define VKI_POLLIN POLLIN
-+#endif
-+#ifdef POLLNAL
-+#  define VKI_POLLNAL POLLNAL
-+#endif
-+#ifdef POLLNVAL
-+#  define VKI_POLLNVAL POLLNVAL
-+#endif
-+#ifdef POLLOUT
-+#  define VKI_POLLOUT POLLOUT
-+#endif
-+#ifdef PROT_EXEC
-+#  define VKI_PROT_EXEC PROT_EXEC
-+#endif
-+#ifdef PROT_GROWSDOWN
-+#  define VKI_PROT_GROWSDOWN PROT_GROWSDOWN
-+#endif
-+#ifdef PROT_GROWSUP
-+#  define VKI_PROT_GROWSUP PROT_GROWSUP
-+#endif
-+#ifdef PROT_NONE
-+#  define VKI_PROT_NONE PROT_NONE
-+#endif
-+#ifdef PROT_READ
-+#  define VKI_PROT_READ PROT_READ
-+#endif
-+#ifdef PROT_WRITE
-+#  define VKI_PROT_WRITE PROT_WRITE
-+#endif
-+#ifdef PRPSINFO_VERSION
-+#  define VKI_PRPSINFO_VERSION PRPSINFO_VERSION
-+#endif
-+#ifdef PRSTATUS_VERSION
-+#  define VKI_PRSTATUS_VERSION PRSTATUS_VERSION
-+#endif
-+#ifdef PR_GET_FP_MODE
-+#  define VKI_PR_GET_FP_MODE PR_GET_FP_MODE
-+#endif
-+#ifdef PSR_C
-+#  define VKI_PSR_C PSR_C
-+#endif
-+#ifdef PT_CCR
-+#  define VKI_PT_CCR PT_CCR
-+#endif
-+#ifdef PT_LNK
-+#  define VKI_PT_LNK PT_LNK
-+#endif
-+#ifdef PT_MIPS_ABIFLAGS
-+#  define VKI_PT_MIPS_ABIFLAGS PT_MIPS_ABIFLAGS
-+#endif
-+#ifdef PT_NIP
-+#  define VKI_PT_NIP PT_NIP
-+#endif
-+#ifdef PT_PTRACED
-+#  define VKI_PT_PTRACED PT_PTRACED
-+#endif
-+#ifdef PT_R1
-+#  define VKI_PT_R1 PT_R1
-+#endif
-+#ifdef PT_R3
-+#  define VKI_PT_R3 PT_R3
-+#endif
-+#ifdef PT_SUNWDTRACE_SIZE
-+#  define VKI_PT_SUNWDTRACE_SIZE PT_SUNWDTRACE_SIZE
-+#endif
-+#ifdef P_ALL
-+#  define VKI_P_ALL P_ALL
-+#endif
-+#ifdef P_PGID
-+#  define VKI_P_PGID P_PGID
-+#endif
-+#ifdef P_PID
-+#  define VKI_P_PID P_PID
-+#endif
-+#ifdef REG_RAX
-+#  define VKI_REG_RAX REG_RAX
-+#endif
-+#ifdef REG_RBP
-+#  define VKI_REG_RBP REG_RBP
-+#endif
-+#ifdef REG_RBX
-+#  define VKI_REG_RBX REG_RBX
-+#endif
-+#ifdef REG_RDX
-+#  define VKI_REG_RDX REG_RDX
-+#endif
-+#ifdef REG_RFL
-+#  define VKI_REG_RFL REG_RFL
-+#endif
-+#ifdef REG_RIP
-+#  define VKI_REG_RIP REG_RIP
-+#endif
-+#ifdef REG_RSP
-+#  define VKI_REG_RSP REG_RSP
-+#endif
-+#ifdef RLIM64_INFINITY
-+#  define VKI_RLIM64_INFINITY RLIM64_INFINITY
-+#endif
-+#ifdef RLIMIT_CORE
-+#  define VKI_RLIMIT_CORE RLIMIT_CORE
-+#endif
-+#ifdef RLIMIT_DATA
-+#  define VKI_RLIMIT_DATA RLIMIT_DATA
-+#endif
-+#ifdef RLIMIT_NOFILE
-+#  define VKI_RLIMIT_NOFILE RLIMIT_NOFILE
-+#endif
-+#ifdef RLIMIT_STACK
-+#  define VKI_RLIMIT_STACK RLIMIT_STACK
-+#endif
-+#ifdef RLIM_INFINITY
-+#  define VKI_RLIM_INFINITY RLIM_INFINITY
-+#endif
-+#ifdef RUSAGE_SELF
-+#  define VKI_RUSAGE_SELF RUSAGE_SELF
-+#endif
-+#ifdef R_OK
-+#  define VKI_R_OK R_OK
-+#endif
-+#ifdef SA_NOCLDSTOP
-+#  define VKI_SA_NOCLDSTOP SA_NOCLDSTOP
-+#endif
-+#ifdef SA_NOCLDWAIT
-+#  define VKI_SA_NOCLDWAIT SA_NOCLDWAIT
-+#endif
-+#ifdef SA_NODEFER
-+#  define VKI_SA_NODEFER SA_NODEFER
-+#endif
-+#ifdef SA_NOMASK
-+#  define VKI_SA_NOMASK SA_NOMASK
-+#endif
-+#ifdef SA_ONESHOT
-+#  define VKI_SA_ONESHOT SA_ONESHOT
-+#endif
-+#ifdef SA_ONSTACK
-+#  define VKI_SA_ONSTACK SA_ONSTACK
-+#endif
-+#ifdef SA_RESETHAND
-+#  define VKI_SA_RESETHAND SA_RESETHAND
-+#endif
-+#ifdef SA_RESTART
-+#  define VKI_SA_RESTART SA_RESTART
-+#endif
-+#ifdef SA_RESTORER
-+#  define VKI_SA_RESTORER SA_RESTORER
-+#endif
-+#ifdef SA_SIGINFO
-+#  define VKI_SA_SIGINFO SA_SIGINFO
-+#endif
-+#ifdef SCM_RIGHTS
-+#  define VKI_SCM_RIGHTS SCM_RIGHTS
-+#endif
-+#ifdef SEEK_SET
-+#  define VKI_SEEK_SET SEEK_SET
-+#endif
-+#ifdef SEGV_ACCERR
-+#  define VKI_SEGV_ACCERR SEGV_ACCERR
-+#endif
-+#ifdef SEGV_MADE_UP_GPF
-+#  define VKI_SEGV_MADE_UP_GPF SEGV_MADE_UP_GPF
-+#endif
-+#ifdef SEGV_MAPERR
-+#  define VKI_SEGV_MAPERR SEGV_MAPERR
-+#endif
-+#ifdef SEGV_PAGE_FAULT
-+#  define VKI_SEGV_PAGE_FAULT SEGV_PAGE_FAULT
-+#endif
-+#ifdef SEMCTL
-+#  define VKI_SEMCTL SEMCTL
-+#endif
-+#ifdef SEM_INFO
-+#  define VKI_SEM_INFO SEM_INFO
-+#endif
-+#ifdef SEM_STAT
-+#  define VKI_SEM_STAT SEM_STAT
-+#endif
-+#ifdef SETALL
-+#  define VKI_SETALL SETALL
-+#endif
-+#ifdef SETCONTEXT
-+#  define VKI_SETCONTEXT SETCONTEXT
-+#endif
-+#ifdef SET_SIGMASK
-+#  define VKI_SET_SIGMASK SET_SIGMASK
-+#endif
-+#ifdef SHMCTL
-+#  define VKI_SHMCTL SHMCTL
-+#endif
-+#ifdef SHMLBA
-+#  define VKI_SHMLBA SHMLBA
-+#endif
-+#ifdef SHM_INFO
-+#  define VKI_SHM_INFO SHM_INFO
-+#endif
-+#ifdef SHM_RDONLY
-+#  define VKI_SHM_RDONLY SHM_RDONLY
-+#endif
-+#ifdef SHM_STAT
-+#  define VKI_SHM_STAT SHM_STAT
-+#endif
-+#ifdef SIGABRT
-+#  define VKI_SIGABRT SIGABRT
-+#endif
-+#ifdef SIGALRM
-+#  define VKI_SIGALRM SIGALRM
-+#endif
-+#ifdef SIGBUS
-+#  define VKI_SIGBUS SIGBUS
-+#endif
-+#ifdef SIGCANCEL
-+#  define VKI_SIGCANCEL SIGCANCEL
-+#endif
-+#ifdef SIGCHLD
-+#  define VKI_SIGCHLD SIGCHLD
-+#endif
-+#ifdef SIGCLD
-+#  define VKI_SIGCLD SIGCLD
-+#endif
-+#ifdef SIGCONT
-+#  define VKI_SIGCONT SIGCONT
-+#endif
-+#ifdef SIGDANGER
-+#  define VKI_SIGDANGER SIGDANGER
-+#endif
-+#ifdef SIGEMT
-+#  define VKI_SIGEMT SIGEMT
-+#endif
-+#ifdef SIGFPE
-+#  define VKI_SIGFPE SIGFPE
-+#endif
-+#ifdef SIGFREEZE
-+#  define VKI_SIGFREEZE SIGFREEZE
-+#endif
-+#ifdef SIGGRANT
-+#  define VKI_SIGGRANT SIGGRANT
-+#endif
-+#ifdef SIGHUP
-+#  define VKI_SIGHUP SIGHUP
-+#endif
-+#ifdef SIGILL
-+#  define VKI_SIGILL SIGILL
-+#endif
-+#ifdef SIGINFO
-+#  define VKI_SIGINFO SIGINFO
-+#endif
-+#ifdef SIGINFO_
-+#  define VKI_SIGINFO_ SIGINFO_
-+#endif
-+#ifdef SIGINT
-+#  define VKI_SIGINT SIGINT
-+#endif
-+#ifdef SIGIO
-+#  define VKI_SIGIO SIGIO
-+#endif
-+#ifdef SIGJVM1
-+#  define VKI_SIGJVM1 SIGJVM1
-+#endif
-+#ifdef SIGJVM2
-+#  define VKI_SIGJVM2 SIGJVM2
-+#endif
-+#ifdef SIGKILL
-+#  define VKI_SIGKILL SIGKILL
-+#endif
-+#ifdef SIGLIBRT
-+#  define VKI_SIGLIBRT SIGLIBRT
-+#endif
-+#ifdef SIGLOST
-+#  define VKI_SIGLOST SIGLOST
-+#endif
-+#ifdef SIGLWP
-+#  define VKI_SIGLWP SIGLWP
-+#endif
-+#ifdef SIGMSG
-+#  define VKI_SIGMSG SIGMSG
-+#endif
-+#ifdef SIGPHONE
-+#  define VKI_SIGPHONE SIGPHONE
-+#endif
-+#ifdef SIGPIPE
-+#  define VKI_SIGPIPE SIGPIPE
-+#endif
-+#ifdef SIGPOLL
-+#  define VKI_SIGPOLL SIGPOLL
-+#endif
-+#ifdef SIGPRIO
-+#  define VKI_SIGPRIO SIGPRIO
-+#endif
-+#ifdef SIGPROF
-+#  define VKI_SIGPROF SIGPROF
-+#endif
-+#ifdef SIGPWR
-+#  define VKI_SIGPWR SIGPWR
-+#endif
-+#ifdef SIGQUIT
-+#  define VKI_SIGQUIT SIGQUIT
-+#endif
-+#ifdef SIGRETRACT
-+#  define VKI_SIGRETRACT SIGRETRACT
-+#endif
-+#ifdef SIGRTMAX
-+#  define VKI_SIGRTMAX SIGRTMAX
-+#endif
-+#ifdef SIGRTMIN
-+#  define VKI_SIGRTMIN SIGRTMIN
-+#endif
-+#ifdef SIGSAK
-+#  define VKI_SIGSAK SIGSAK
-+#endif
-+#ifdef SIGSEGV
-+#  define VKI_SIGSEGV SIGSEGV
-+#endif
-+#ifdef SIGSOUND
-+#  define VKI_SIGSOUND SIGSOUND
-+#endif
-+#ifdef SIGSTKFLT
-+#  define VKI_SIGSTKFLT SIGSTKFLT
-+#endif
-+#ifdef SIGSTOP
-+#  define VKI_SIGSTOP SIGSTOP
-+#endif
-+#ifdef SIGSYS
-+#  define VKI_SIGSYS SIGSYS
-+#endif
-+#ifdef SIGTERM
-+#  define VKI_SIGTERM SIGTERM
-+#endif
-+#ifdef SIGTHAW
-+#  define VKI_SIGTHAW SIGTHAW
-+#endif
-+#ifdef SIGTHR
-+#  define VKI_SIGTHR SIGTHR
-+#endif
-+#ifdef SIGTRAP
-+#  define VKI_SIGTRAP SIGTRAP
-+#endif
-+#ifdef SIGTSTP
-+#  define VKI_SIGTSTP SIGTSTP
-+#endif
-+#ifdef SIGTTIN
-+#  define VKI_SIGTTIN SIGTTIN
-+#endif
-+#ifdef SIGTTOU
-+#  define VKI_SIGTTOU SIGTTOU
-+#endif
-+#ifdef SIGUNUSED
-+#  define VKI_SIGUNUSED SIGUNUSED
-+#endif
-+#ifdef SIGURG
-+#  define VKI_SIGURG SIGURG
-+#endif
-+#ifdef SIGUSR1
-+#  define VKI_SIGUSR1 SIGUSR1
-+#endif
-+#ifdef SIGUSR2
-+#  define VKI_SIGUSR2 SIGUSR2
-+#endif
-+#ifdef SIGVG
-+#  define VKI_SIGVG SIGVG
-+#endif
-+#ifdef SIGVTALRM
-+#  define VKI_SIGVTALRM SIGVTALRM
-+#endif
-+#ifdef SIGWAITING
-+#  define VKI_SIGWAITING SIGWAITING
-+#endif
-+#ifdef SIGWINCH
-+#  define VKI_SIGWINCH SIGWINCH
-+#endif
-+#ifdef SIGWIND
-+#  define VKI_SIGWIND SIGWIND
-+#endif
-+#ifdef SIGXCPU
-+#  define VKI_SIGXCPU SIGXCPU
-+#endif
-+#ifdef SIGXFSZ
-+#  define VKI_SIGXFSZ SIGXFSZ
-+#endif
-+#ifdef SIGXRES
-+#  define VKI_SIGXRES SIGXRES
-+#endif
-+#ifdef SIG_BLOCK
-+#  define VKI_SIG_BLOCK SIG_BLOCK
-+#endif
-+#ifdef SIG_DFL
-+#  define VKI_SIG_DFL SIG_DFL
-+#endif
-+#ifdef SIG_IGN
-+#  define VKI_SIG_IGN SIG_IGN
-+#endif
-+#ifdef SIG_SETMASK
-+#  define VKI_SIG_SETMASK SIG_SETMASK
-+#endif
-+#ifdef SIG_UNBLOCK
-+#  define VKI_SIG_UNBLOCK SIG_UNBLOCK
-+#endif
-+#ifdef SI_LWP
-+#  define VKI_SI_LWP SI_LWP
-+#endif
-+#ifdef SI_TKILL
-+#  define VKI_SI_TKILL SI_TKILL
-+#endif
-+#ifdef SI_USER
-+#  define VKI_SI_USER SI_USER
-+#endif
-+#ifdef SOCK_STREAM
-+#  define VKI_SOCK_STREAM SOCK_STREAM
-+#endif
-+#ifdef SOL_SOCKET
-+#  define VKI_SOL_SOCKET SOL_SOCKET
-+#endif
-+#ifdef SOV_DEFAULT
-+#  define VKI_SOV_DEFAULT SOV_DEFAULT
-+#endif
-+#ifdef SO_NOSIGPIPE
-+#  define VKI_SO_NOSIGPIPE SO_NOSIGPIPE
-+#endif
-+#ifdef SO_TYPE
-+#  define VKI_SO_TYPE SO_TYPE
-+#endif
-+#ifdef SS_DISABLE
-+#  define VKI_SS_DISABLE SS_DISABLE
-+#endif
-+#ifdef SS_ONSTACK
-+#  define VKI_SS_ONSTACK SS_ONSTACK
-+#endif
-+#ifdef STATX_ALL
-+#  define VKI_STATX_ALL STATX_ALL
-+#endif
-+#ifdef SYS_CONNECT
-+#  define VKI_SYS_CONNECT SYS_CONNECT
-+#endif
-+#ifdef SYS_GETPEERNAME
-+#  define VKI_SYS_GETPEERNAME SYS_GETPEERNAME
-+#endif
-+#ifdef SYS_GETSOCKNAME
-+#  define VKI_SYS_GETSOCKNAME SYS_GETSOCKNAME
-+#endif
-+#ifdef SYS_GETSOCKOPT
-+#  define VKI_SYS_GETSOCKOPT SYS_GETSOCKOPT
-+#endif
-+#ifdef SYS_SEND
-+#  define VKI_SYS_SEND SYS_SEND
-+#endif
-+#ifdef SYS_SETSOCKOPT
-+#  define VKI_SYS_SETSOCKOPT SYS_SETSOCKOPT
-+#endif
-+#ifdef SYS_SOCKET
-+#  define VKI_SYS_SOCKET SYS_SOCKET
-+#endif
-+#ifdef S_IFIFO
-+#  define VKI_S_IFIFO S_IFIFO
-+#endif
-+#ifdef S_IRGRP
-+#  define VKI_S_IRGRP S_IRGRP
-+#endif
-+#ifdef S_IROTH
-+#  define VKI_S_IROTH S_IROTH
-+#endif
-+#ifdef S_IRUSR
-+#  define VKI_S_IRUSR S_IRUSR
-+#endif
-+#ifdef S_ISBLK
-+#  define VKI_S_ISBLK S_ISBLK
-+#endif
-+#ifdef S_ISCHR
-+#  define VKI_S_ISCHR S_ISCHR
-+#endif
-+#ifdef S_ISDIR
-+#  define VKI_S_ISDIR S_ISDIR
-+#endif
-+#ifdef S_ISGID
-+#  define VKI_S_ISGID S_ISGID
-+#endif
-+#ifdef S_ISLNK
-+#  define VKI_S_ISLNK S_ISLNK
-+#endif
-+#ifdef S_ISREG
-+#  define VKI_S_ISREG S_ISREG
-+#endif
-+#ifdef S_ISUID
-+#  define VKI_S_ISUID S_ISUID
-+#endif
-+#ifdef S_IWOTH
-+#  define VKI_S_IWOTH S_IWOTH
-+#endif
-+#ifdef S_IWUSR
-+#  define VKI_S_IWUSR S_IWUSR
-+#endif
-+#ifdef S_IXGRP
-+#  define VKI_S_IXGRP S_IXGRP
-+#endif
-+#ifdef S_IXOTH
-+#  define VKI_S_IXOTH S_IXOTH
-+#endif
-+#ifdef S_IXUSR
-+#  define VKI_S_IXUSR S_IXUSR
-+#endif
-+#ifdef TCP_NODELAY
-+#  define VKI_TCP_NODELAY TCP_NODELAY
-+#endif
-+#ifdef TRAPNO
-+#  define VKI_TRAPNO TRAPNO
-+#endif
-+#ifdef TRAP_BRKPT
-+#  define VKI_TRAP_BRKPT TRAP_BRKPT
-+#endif
-+#ifdef T_BPTFLT
-+#  define VKI_T_BPTFLT T_BPTFLT
-+#endif
-+#ifdef UC_FLAVOR
-+#  define VKI_UC_FLAVOR UC_FLAVOR
-+#endif
-+#ifdef UC_TRAD
-+#  define VKI_UC_TRAD UC_TRAD
-+#endif
-+#ifdef UESP
-+#  define VKI_UESP UESP
-+#endif
-+#ifdef USRSTACK
-+#  define VKI_USRSTACK USRSTACK
-+#endif
-+#ifdef USRSTACK64
-+#  define VKI_USRSTACK64 USRSTACK64
-+#endif
-+#ifdef WCONTFLG
-+#  define VKI_WCONTFLG WCONTFLG
-+#endif
-+#ifdef WCOREFLG
-+#  define VKI_WCOREFLG WCOREFLG
-+#endif
-+#ifdef WEXITED
-+#  define VKI_WEXITED WEXITED
-+#endif
-+#ifdef WSTOPFLG
-+#  define VKI_WSTOPFLG WSTOPFLG
-+#endif
-+#ifdef WTRAPPED
-+#  define VKI_WTRAPPED WTRAPPED
-+#endif
-+#ifdef W_OK
-+#  define VKI_W_OK W_OK
-+#endif
-+#ifdef XENMAPSPACE_
-+#  define VKI_XENMAPSPACE_ XENMAPSPACE_
-+#endif
-+#ifdef XENMEM_
-+#  define VKI_XENMEM_ XENMEM_
-+#endif
-+#ifdef XENVER_
-+#  define VKI_XENVER_ XENVER_
-+#endif
-+#ifdef XEN_
-+#  define VKI_XEN_ XEN_
-+#endif
-+#ifdef XEN_DOMCTL_
-+#  define VKI_XEN_DOMCTL_ XEN_DOMCTL_
-+#endif
-+#ifdef XEN_DOMCTL_DEV_DT
-+#  define VKI_XEN_DOMCTL_DEV_DT XEN_DOMCTL_DEV_DT
-+#endif
-+#ifdef XEN_DOMCTL_DEV_PCI
-+#  define VKI_XEN_DOMCTL_DEV_PCI XEN_DOMCTL_DEV_PCI
-+#endif
-+#ifdef XEN_DOMCTL_MONITOR_EVENT_GUEST_REQUEST
-+#  define VKI_XEN_DOMCTL_MONITOR_EVENT_GUEST_REQUEST XEN_DOMCTL_MONITOR_EVENT_GUEST_REQUEST
-+#endif
-+#ifdef XEN_DOMCTL_MONITOR_EVENT_MOV_TO_MSR
-+#  define VKI_XEN_DOMCTL_MONITOR_EVENT_MOV_TO_MSR XEN_DOMCTL_MONITOR_EVENT_MOV_TO_MSR
-+#endif
-+#ifdef XEN_DOMCTL_MONITOR_EVENT_WRITE_CTRLREG
-+#  define VKI_XEN_DOMCTL_MONITOR_EVENT_WRITE_CTRLREG XEN_DOMCTL_MONITOR_EVENT_WRITE_CTRLREG
-+#endif
-+#ifdef XEN_DOMCTL_MONITOR_OP_DISABLE
-+#  define VKI_XEN_DOMCTL_MONITOR_OP_DISABLE XEN_DOMCTL_MONITOR_OP_DISABLE
-+#endif
-+#ifdef XEN_DOMCTL_MONITOR_OP_ENABLE
-+#  define VKI_XEN_DOMCTL_MONITOR_OP_ENABLE XEN_DOMCTL_MONITOR_OP_ENABLE
-+#endif
-+#ifdef XEN_DOMCTL_MONITOR_OP_GET_CAPABILITIES
-+#  define VKI_XEN_DOMCTL_MONITOR_OP_GET_CAPABILITIES XEN_DOMCTL_MONITOR_OP_GET_CAPABILITIES
-+#endif
-+#ifdef XEN_DOMCTL_SCHEDOP_
-+#  define VKI_XEN_DOMCTL_SCHEDOP_ XEN_DOMCTL_SCHEDOP_
-+#endif
-+#ifdef XEN_DOMCTL_SHADOW_OP_CLEAN
-+#  define VKI_XEN_DOMCTL_SHADOW_OP_CLEAN XEN_DOMCTL_SHADOW_OP_CLEAN
-+#endif
-+#ifdef XEN_DOMCTL_SHADOW_OP_ENABLE
-+#  define VKI_XEN_DOMCTL_SHADOW_OP_ENABLE XEN_DOMCTL_SHADOW_OP_ENABLE
-+#endif
-+#ifdef XEN_DOMCTL_SHADOW_OP_ENABLE_LOGDIRTY
-+#  define VKI_XEN_DOMCTL_SHADOW_OP_ENABLE_LOGDIRTY XEN_DOMCTL_SHADOW_OP_ENABLE_LOGDIRTY
-+#endif
-+#ifdef XEN_DOMCTL_SHADOW_OP_GET_ALLOCATION
-+#  define VKI_XEN_DOMCTL_SHADOW_OP_GET_ALLOCATION XEN_DOMCTL_SHADOW_OP_GET_ALLOCATION
-+#endif
-+#ifdef XEN_DOMCTL_SHADOW_OP_OFF
-+#  define VKI_XEN_DOMCTL_SHADOW_OP_OFF XEN_DOMCTL_SHADOW_OP_OFF
-+#endif
-+#ifdef XEN_DOMCTL_SHADOW_OP_PEEK
-+#  define VKI_XEN_DOMCTL_SHADOW_OP_PEEK XEN_DOMCTL_SHADOW_OP_PEEK
-+#endif
-+#ifdef XEN_DOMCTL_SHADOW_OP_SET_ALLOCATION
-+#  define VKI_XEN_DOMCTL_SHADOW_OP_SET_ALLOCATION XEN_DOMCTL_SHADOW_OP_SET_ALLOCATION
-+#endif
-+#ifdef XEN_EVTCHNOP_
-+#  define VKI_XEN_EVTCHNOP_ XEN_EVTCHNOP_
-+#endif
-+#ifdef XEN_GNTTABOP_
-+#  define VKI_XEN_GNTTABOP_ XEN_GNTTABOP_
-+#endif
-+#ifdef XEN_HVMOP_
-+#  define VKI_XEN_HVMOP_ XEN_HVMOP_
-+#endif
-+#ifdef XEN_MAP_PIRQ_TYPE_GSI
-+#  define VKI_XEN_MAP_PIRQ_TYPE_GSI XEN_MAP_PIRQ_TYPE_GSI
-+#endif
-+#ifdef XEN_MAP_PIRQ_TYPE_MSI
-+#  define VKI_XEN_MAP_PIRQ_TYPE_MSI XEN_MAP_PIRQ_TYPE_MSI
-+#endif
-+#ifdef XEN_MAP_PIRQ_TYPE_MSI_SEG
-+#  define VKI_XEN_MAP_PIRQ_TYPE_MSI_SEG XEN_MAP_PIRQ_TYPE_MSI_SEG
-+#endif
-+#ifdef XEN_MAP_PIRQ_TYPE_MULTI_MSI
-+#  define VKI_XEN_MAP_PIRQ_TYPE_MULTI_MSI XEN_MAP_PIRQ_TYPE_MULTI_MSI
-+#endif
-+#ifdef XEN_MMUEXT_CLEAR_PAGE
-+#  define VKI_XEN_MMUEXT_CLEAR_PAGE XEN_MMUEXT_CLEAR_PAGE
-+#endif
-+#ifdef XEN_MMUEXT_COPY_PAGE
-+#  define VKI_XEN_MMUEXT_COPY_PAGE XEN_MMUEXT_COPY_PAGE
-+#endif
-+#ifdef XEN_MMUEXT_FLUSH_CACHE
-+#  define VKI_XEN_MMUEXT_FLUSH_CACHE XEN_MMUEXT_FLUSH_CACHE
-+#endif
-+#ifdef XEN_MMUEXT_FLUSH_CACHE_GLOBAL
-+#  define VKI_XEN_MMUEXT_FLUSH_CACHE_GLOBAL XEN_MMUEXT_FLUSH_CACHE_GLOBAL
-+#endif
-+#ifdef XEN_MMUEXT_INVLPG_ALL
-+#  define VKI_XEN_MMUEXT_INVLPG_ALL XEN_MMUEXT_INVLPG_ALL
-+#endif
-+#ifdef XEN_MMUEXT_INVLPG_LOCAL
-+#  define VKI_XEN_MMUEXT_INVLPG_LOCAL XEN_MMUEXT_INVLPG_LOCAL
-+#endif
-+#ifdef XEN_MMUEXT_INVLPG_MULTI
-+#  define VKI_XEN_MMUEXT_INVLPG_MULTI XEN_MMUEXT_INVLPG_MULTI
-+#endif
-+#ifdef XEN_MMUEXT_MARK_SUPER
-+#  define VKI_XEN_MMUEXT_MARK_SUPER XEN_MMUEXT_MARK_SUPER
-+#endif
-+#ifdef XEN_MMUEXT_NEW_BASEPTR
-+#  define VKI_XEN_MMUEXT_NEW_BASEPTR XEN_MMUEXT_NEW_BASEPTR
-+#endif
-+#ifdef XEN_MMUEXT_NEW_USER_BASEPTR
-+#  define VKI_XEN_MMUEXT_NEW_USER_BASEPTR XEN_MMUEXT_NEW_USER_BASEPTR
-+#endif
-+#ifdef XEN_MMUEXT_PIN_L1_TABLE
-+#  define VKI_XEN_MMUEXT_PIN_L1_TABLE XEN_MMUEXT_PIN_L1_TABLE
-+#endif
-+#ifdef XEN_MMUEXT_PIN_L2_TABLE
-+#  define VKI_XEN_MMUEXT_PIN_L2_TABLE XEN_MMUEXT_PIN_L2_TABLE
-+#endif
-+#ifdef XEN_MMUEXT_PIN_L3_TABLE
-+#  define VKI_XEN_MMUEXT_PIN_L3_TABLE XEN_MMUEXT_PIN_L3_TABLE
-+#endif
-+#ifdef XEN_MMUEXT_PIN_L4_TABLE
-+#  define VKI_XEN_MMUEXT_PIN_L4_TABLE XEN_MMUEXT_PIN_L4_TABLE
-+#endif
-+#ifdef XEN_MMUEXT_SET_LDT
-+#  define VKI_XEN_MMUEXT_SET_LDT XEN_MMUEXT_SET_LDT
-+#endif
-+#ifdef XEN_MMUEXT_TLB_FLUSH_ALL
-+#  define VKI_XEN_MMUEXT_TLB_FLUSH_ALL XEN_MMUEXT_TLB_FLUSH_ALL
-+#endif
-+#ifdef XEN_MMUEXT_TLB_FLUSH_LOCAL
-+#  define VKI_XEN_MMUEXT_TLB_FLUSH_LOCAL XEN_MMUEXT_TLB_FLUSH_LOCAL
-+#endif
-+#ifdef XEN_MMUEXT_TLB_FLUSH_MULTI
-+#  define VKI_XEN_MMUEXT_TLB_FLUSH_MULTI XEN_MMUEXT_TLB_FLUSH_MULTI
-+#endif
-+#ifdef XEN_MMUEXT_UNMARK_SUPER
-+#  define VKI_XEN_MMUEXT_UNMARK_SUPER XEN_MMUEXT_UNMARK_SUPER
-+#endif
-+#ifdef XEN_MMUEXT_UNPIN_TABLE
-+#  define VKI_XEN_MMUEXT_UNPIN_TABLE XEN_MMUEXT_UNPIN_TABLE
-+#endif
-+#ifdef XEN_PHYSDEVOP_
-+#  define VKI_XEN_PHYSDEVOP_ XEN_PHYSDEVOP_
-+#endif
-+#ifdef XEN_SCHEDOP_
-+#  define VKI_XEN_SCHEDOP_ XEN_SCHEDOP_
-+#endif
-+#ifdef XEN_SCHEDULER_ARINC653
-+#  define VKI_XEN_SCHEDULER_ARINC653 XEN_SCHEDULER_ARINC653
-+#endif
-+#ifdef XEN_SCHEDULER_CREDIT
-+#  define VKI_XEN_SCHEDULER_CREDIT XEN_SCHEDULER_CREDIT
-+#endif
-+#ifdef XEN_SCHEDULER_CREDIT2
-+#  define VKI_XEN_SCHEDULER_CREDIT2 XEN_SCHEDULER_CREDIT2
-+#endif
-+#ifdef XEN_SCHEDULER_RTDS
-+#  define VKI_XEN_SCHEDULER_RTDS XEN_SCHEDULER_RTDS
-+#endif
-+#ifdef XEN_SCHEDULER_SEDF
-+#  define VKI_XEN_SCHEDULER_SEDF XEN_SCHEDULER_SEDF
-+#endif
-+#ifdef XEN_SYSCTL_
-+#  define VKI_XEN_SYSCTL_ XEN_SYSCTL_
-+#endif
-+#ifdef XEN_SYSCTL_CPUPOOL_OP_ADDCPU
-+#  define VKI_XEN_SYSCTL_CPUPOOL_OP_ADDCPU XEN_SYSCTL_CPUPOOL_OP_ADDCPU
-+#endif
-+#ifdef XEN_SYSCTL_CPUPOOL_OP_CREATE
-+#  define VKI_XEN_SYSCTL_CPUPOOL_OP_CREATE XEN_SYSCTL_CPUPOOL_OP_CREATE
-+#endif
-+#ifdef XEN_SYSCTL_CPUPOOL_OP_DESTROY
-+#  define VKI_XEN_SYSCTL_CPUPOOL_OP_DESTROY XEN_SYSCTL_CPUPOOL_OP_DESTROY
-+#endif
-+#ifdef XEN_SYSCTL_CPUPOOL_OP_FREEINFO
-+#  define VKI_XEN_SYSCTL_CPUPOOL_OP_FREEINFO XEN_SYSCTL_CPUPOOL_OP_FREEINFO
-+#endif
-+#ifdef XEN_SYSCTL_CPUPOOL_OP_INFO
-+#  define VKI_XEN_SYSCTL_CPUPOOL_OP_INFO XEN_SYSCTL_CPUPOOL_OP_INFO
-+#endif
-+#ifdef XEN_SYSCTL_CPUPOOL_OP_MOVEDOMAIN
-+#  define VKI_XEN_SYSCTL_CPUPOOL_OP_MOVEDOMAIN XEN_SYSCTL_CPUPOOL_OP_MOVEDOMAIN
-+#endif
-+#ifdef XEN_SYSCTL_CPUPOOL_OP_RMCPU
-+#  define VKI_XEN_SYSCTL_CPUPOOL_OP_RMCPU XEN_SYSCTL_CPUPOOL_OP_RMCPU
-+#endif
-+#ifdef XEN_TMEMC_
-+#  define VKI_XEN_TMEMC_ XEN_TMEMC_
-+#endif
-+#ifdef XEN_TMEM_
-+#  define VKI_XEN_TMEM_ XEN_TMEM_
-+#endif
-+#ifdef XEN_VCPUAFFINITY_HARD
-+#  define VKI_XEN_VCPUAFFINITY_HARD XEN_VCPUAFFINITY_HARD
-+#endif
-+#ifdef XEN_VCPUAFFINITY_SOFT
-+#  define VKI_XEN_VCPUAFFINITY_SOFT XEN_VCPUAFFINITY_SOFT
-+#endif
-+#ifdef X_OK
-+#  define VKI_X_OK X_OK
-+#endif
-+#ifdef _RUSAGESYS_GETRUSAGE
-+#  define VKI__RUSAGESYS_GETRUSAGE _RUSAGESYS_GETRUSAGE
-+#endif
-+
-+/* ------------------------------------------------------------------ */
-+/* Types: LE's                                                         */
-+/* ------------------------------------------------------------------ */
-+
-+#define vki_arch_elf_state arch_elf_state
-+#define vki_caddr_t caddr_t
-+#define vki_clockid_t clockid_t
-+#define vki_cmsghdr cmsghdr
-+#define vki_dirent dirent
-+#define vki_dirent64 dirent64
-+#define vki_do_initial_consistency_checks do_initial_consistency_checks
-+#define vki_elf_fpregset_t elf_fpregset_t
-+#define vki_elf_fpxregset_t elf_fpxregset_t
-+#define vki_elf_greg_t elf_greg_t
-+#define vki_elf_gregset_t elf_gregset_t
-+#define vki_elf_prpsinfo elf_prpsinfo
-+#define vki_elf_prstatus elf_prstatus
-+#define vki_fd_set fd_set
-+#define vki_freebsd11_stat freebsd11_stat
-+#define vki_gid_t gid_t
-+#define vki_how how
-+#define vki_id_t id_t
-+#define vki_idtype_t idtype_t
-+#define vki_in_addr in_addr
-+#define vki_int32_t int32_t
-+#define vki_iovec iovec
-+#define vki_itimerval itimerval
-+#define vki_kf_fd kf_fd
-+#define vki_kf_flags kf_flags
-+#define vki_kf_path kf_path
-+#define vki_kf_structsize kf_structsize
-+#define vki_kinfo_file kinfo_file
-+#define vki_mips_elf_abiflags_v0 mips_elf_abiflags_v0
-+#define vki_mode_t mode_t
-+#define vki_msghdr msghdr
-+#define vki_new_utsname new_utsname
-+#define vki_off_t off_t
-+#define vki_pid_t pid_t
-+#define vki_pmsg_strbuf pmsg_strbuf
-+#define vki_pollfd pollfd
-+#define vki_rlimit rlimit
-+#define vki_rlimit64 rlimit64
-+#define vki_rusage rusage
-+#define vki_sa_family_t sa_family_t
-+#define vki_sembuf sembuf
-+#define vki_semid64_ds semid64_ds
-+#define vki_semid_ds semid_ds
-+#define vki_seminfo seminfo
-+#define vki_semun semun
-+#define vki_shm_info shm_info
-+#define vki_shmid64_ds shmid64_ds
-+#define vki_shmid_ds shmid_ds
-+#define vki_shminfo shminfo
-+#define vki_shminfo64 shminfo64
-+#define vki_sigaction_ sigaction_
-+#define vki_sigaction_from sigaction_from
-+#define vki_sigaction_to sigaction_to
-+#define vki_sigframe_t sigframe_t
-+#define vki_siginfo_t siginfo_t
-+#define vki_signal_to_deliver signal_to_deliver
-+#define vki_signal_to_report signal_to_report
-+#define vki_sigset sigset
-+#define vki_sigset_t sigset_t
-+#define vki_size_t size_t
-+#define vki_sockaddr sockaddr
-+#define vki_sockaddr_in sockaddr_in
-+#define vki_sockaddr_in6 sockaddr_in6
-+#define vki_sockaddr_nl sockaddr_nl
-+#define vki_sockaddr_rc sockaddr_rc
-+#define vki_sockaddr_un sockaddr_un
-+#define vki_stack_t stack_t
-+#define vki_stat stat
-+#define vki_stat64 stat64
-+#define vki_statfs statfs
-+#define vki_statx statx
-+#define vki_time_t time_t
-+#define vki_timespec timespec
-+#define vki_timeval timeval
-+#define vki_timezone timezone
-+#define vki_tms tms
-+#define vki_u32 u32
-+#define vki_ucontext ucontext
-+#define vki_ucontext_t ucontext_t
-+#define vki_uid_t uid_t
-+#define vki_uint16_t uint16_t
-+#define vki_uint32_t uint32_t
-+#define vki_uint64_t uint64_t
-+#define vki_uint8_t uint8_t
-+#define vki_user_regs_struct user_regs_struct
-+#define vki_utsname utsname
-+#define vki_xen_ xen_
-+#define vki_xen_add_to_physmap xen_add_to_physmap
-+#define vki_xen_capabilities_info_t xen_capabilities_info_t
-+#define vki_xen_changeset_info_t xen_changeset_info_t
-+#define vki_xen_commandline_t xen_commandline_t
-+#define vki_xen_compile_info xen_compile_info
-+#define vki_xen_domain_handle_t xen_domain_handle_t
-+#define vki_xen_domctl xen_domctl
-+#define vki_xen_domctl_ext_vcpucontext_00000008 xen_domctl_ext_vcpucontext_00000008
-+#define vki_xen_domctl_ext_vcpucontext_00000009 xen_domctl_ext_vcpucontext_00000009
-+#define vki_xen_domctl_vcpu_msr_t xen_domctl_vcpu_msr_t
-+#define vki_xen_domid_t xen_domid_t
-+#define vki_xen_evtchn_alloc_unbound xen_evtchn_alloc_unbound
-+#define vki_xen_evtchn_op xen_evtchn_op
-+#define vki_xen_extraversion_t xen_extraversion_t
-+#define vki_xen_feature_info xen_feature_info
-+#define vki_xen_flask_op xen_flask_op
-+#define vki_xen_foreign_memory_map xen_foreign_memory_map
-+#define vki_xen_gnttab_setup_table xen_gnttab_setup_table
-+#define vki_xen_guest_tsc_info_t xen_guest_tsc_info_t
-+#define vki_xen_hvm_ xen_hvm_
-+#define vki_xen_hvm_altp2m_op_t xen_hvm_altp2m_op_t
-+#define vki_xen_hvm_get_mem_access_t xen_hvm_get_mem_access_t
-+#define vki_xen_hvm_param xen_hvm_param
-+#define vki_xen_hvm_set_mem_access_t xen_hvm_set_mem_access_t
-+#define vki_xen_hvm_track_dirty_vram_t xen_hvm_track_dirty_vram_t
-+#define vki_xen_machphys_mfn_list xen_machphys_mfn_list
-+#define vki_xen_mem_event_op xen_mem_event_op
-+#define vki_xen_memory_map xen_memory_map
-+#define vki_xen_mmuext_op xen_mmuext_op
-+#define vki_xen_pfn_t xen_pfn_t
-+#define vki_xen_physdev_map_pirq xen_physdev_map_pirq
-+#define vki_xen_physdev_unmap_pirq xen_physdev_unmap_pirq
-+#define vki_xen_platform_parameters xen_platform_parameters
-+#define vki_xen_remove_from_physmap xen_remove_from_physmap
-+#define vki_xen_sysctl xen_sysctl
-+#define vki_xen_tmem_op xen_tmem_op
-+
-+/* ------------------------------------------------------------------ */
-+/* What LE has no name for                                             */
-+/* ------------------------------------------------------------------ */
-+
-+/* pages: 4 KB */
-+#define VKI_PAGE_SHIFT        12
-+#define VKI_PAGE_SIZE         (1UL << VKI_PAGE_SHIFT)
-+#define VKI_MAX_PAGE_SHIFT    VKI_PAGE_SHIFT
-+#define VKI_MAX_PAGE_SIZE     VKI_PAGE_SIZE
-+
-+/* signals: z/OS's sigset_t holds 64 (two words of 32) */
-+#define _VKI_NSIG             64
-+#define _VKI_NSIG_BPW         32
-+#define _VKI_NSIG_WORDS       (_VKI_NSIG / _VKI_NSIG_BPW)
-+
-+/* mmap: z/OS has no anonymous mappings; the core's anonymous memory is
-+   memory objects (m_syscall.c), so the flag is the core's own */
-+#ifndef VKI_MAP_ANONYMOUS
-+#  define VKI_MAP_ANONYMOUS     0x40000000
-+#endif
-+#define VKI_MAP_ANON          VKI_MAP_ANONYMOUS
-+
-+/* the sigaction the core passes to the kernel and gets back: LE's own
-+   (the core calls LE's sigaction; m_libcsignal.c) */
-+typedef struct sigaction vki_sigaction_toK_t;
-+typedef struct sigaction vki_sigaction_fromK_t;
-+
-+#endif // __VKI_ZOS_H
-+
-+/*--------------------------------------------------------------------*/
-+/*--- end                                                          ---*/
++/*--- end                                              vki-scnums-zos.h ---*/
 +/*--------------------------------------------------------------------*/
 diff --git a/memcheck/mc_main.c b/memcheck/mc_main.c
-index 8e5a22d..575c5d4 100644
+index 8e5a22d..c3faac1 100644
 --- a/memcheck/mc_main.c
 +++ b/memcheck/mc_main.c
-@@ -1353,7 +1353,7 @@ void mc_LOADV_128_or_256_slow ( /*OUT*/ULong* res,
+@@ -292,6 +292,16 @@ typedef
+ 
+ static SecMap sm_distinguished[3];
+ 
++// What memory memcheck has not been told about is. On z/OS that is
++// addressable and defined: the core has no list of what is mapped, and
++// the client uses storage z/OS and LE set up without telling it (the
++// PSA and other control blocks, LE's, the program's own static data).
++#if defined(VGO_zos)
++#  define SM_DIST_UNSEEN SM_DIST_DEFINED
++#else
++#  define SM_DIST_UNSEEN SM_DIST_NOACCESS
++#endif
++
+ static INLINE Bool is_distinguished_sm ( SecMap* sm ) {
+    return sm >= &sm_distinguished[0] && sm <= &sm_distinguished[2];
+ }
+@@ -601,7 +611,7 @@ static AuxMapEnt* find_or_alloc_in_auxmap ( Addr a )
+ 
+    nyu = (AuxMapEnt*) VG_(OSetGen_AllocNode)( auxmap_L2, sizeof(AuxMapEnt) );
+    nyu->base = a;
+-   nyu->sm   = &sm_distinguished[SM_DIST_NOACCESS];
++   nyu->sm   = &sm_distinguished[SM_DIST_UNSEEN];
+    VG_(OSetGen_Insert)( auxmap_L2, nyu );
+    insert_into_auxmap_L1_at( AUXMAP_L1_INSERT_IX, nyu );
+    n_auxmap_L2_nodes++;
+@@ -1353,7 +1363,7 @@ void mc_LOADV_128_or_256_slow ( /*OUT*/ULong* res,
        ok |= pessim[j] != V_BITS64_DEFINED;
     tl_assert(ok);
  
@@ -5310,3 +5690,12 @@ index 8e5a22d..575c5d4 100644
     tl_assert(szB == 16); // s390 doesn't have > 128 bit SIMD
     /* OK if all loaded bytes are from the same page. */
     Bool alignedOK = ((a & 0xfff) <= 0x1000 - szB);
+@@ -5935,7 +5945,7 @@ static void init_shadow_memory ( void )
+    /* These entries gradually get overwritten as the used address
+       space expands. */
+    for (i = 0; i < N_PRIMARY_MAP; i++)
+-      primary_map[i] = &sm_distinguished[SM_DIST_NOACCESS];
++      primary_map[i] = &sm_distinguished[SM_DIST_UNSEEN];
+ 
+    /* Auxiliary primary maps */
+    init_auxmap_L1_L2();

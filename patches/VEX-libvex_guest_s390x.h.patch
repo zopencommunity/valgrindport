@@ -1,0 +1,18 @@
+diff --git a/VEX/pub/libvex_guest_s390x.h b/VEX/pub/libvex_guest_s390x.h
+index 7abb88d..ed1dc8f 100644
+--- a/VEX/pub/libvex_guest_s390x.h
++++ b/VEX/pub/libvex_guest_s390x.h
+@@ -185,7 +185,13 @@ void LibVEX_GuestS390X_initialise(VexGuestS390XState *);
+ /*------------------------------------------------------------*/
+ 
+ #define guest_LR guest_r14  /* Link register */
++#if defined(VGO_zos)
++/* z/OS: XPLINK's stack pointer is R4, biased by 2048 (the lowest live
++   byte is R4 + 2048: valgrind's VG_STACK_REDZONE_SZB is -2048 there) */
++#define guest_SP guest_r4   /* Stack pointer */
++#else
+ #define guest_SP guest_r15  /* Stack pointer */
++#endif
+ #define guest_FP guest_r11  /* Frame pointer */
+ 
+ /*---------------------------------------------------------------*/

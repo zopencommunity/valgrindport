@@ -1,0 +1,19 @@
+diff --git a/VEX/priv/guest_s390_toIR.c b/VEX/priv/guest_s390_toIR.c
+index 8ad8358..8aab2bc 100644
+--- a/VEX/priv/guest_s390_toIR.c
++++ b/VEX/priv/guest_s390_toIR.c
+@@ -18274,7 +18274,14 @@ s390_decode_2byte_and_irgen(const UChar *bytes)
+ 
+    switch ((ovl & 0xff00) >> 8) {
+    case 0x04: /* SPM */ goto unimplemented;
++#if defined(VGO_zos)
++   /* z/OS calls its services with BALR (OS linkage). In the 64-bit
++      addressing mode BALR's link is the plain return address, as
++      BASR's (Principles of Operation, "BRANCH AND LINK") */
++   case 0x05: s390_irgen_BASR(RR_r1(ovl), RR_r2(ovl)); goto ok;
++#else
+    case 0x05: /* BALR */ goto unimplemented;
++#endif
+    case 0x06: s390_irgen_BCTR(RR_r1(ovl), RR_r2(ovl));
+               goto ok;
+    case 0x07: s390_irgen_BCR(RR_r1(ovl), RR_r2(ovl));

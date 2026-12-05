@@ -1,0 +1,36 @@
+diff --git a/VEX/priv/host_s390_defs.c b/VEX/priv/host_s390_defs.c
+index df5f398..fec41b8 100644
+--- a/VEX/priv/host_s390_defs.c
++++ b/VEX/priv/host_s390_defs.c
+@@ -8812,6 +8812,11 @@ s390_insn_clz_emit(UChar *buf, const s390_insn *insn)
+ 
+ 
+ /* Returns a value == BUF to denote failure, != BUF to denote success. */
++#if defined(VGO_zos)
++/* The client's thunk for calls to C helpers (see below). */
++ULong s390_host_zos_helper_thunk = 0;
++#endif
++
+ static UChar *
+ s390_insn_helper_call_emit(UChar *buf, const s390_insn *insn)
+ {
+@@ -8855,7 +8860,19 @@ s390_insn_helper_call_emit(UChar *buf, const s390_insn *insn)
+       r1 is the only choice.
+       Also, need to arrange for the return address be put into the
+       link-register */
++#if defined(VGO_zos)
++   /* z/OS: a C function's address is its XPLINK function descriptor
++      (environment, entry point), and C code takes its arguments in
++      r1-r3 and the stack (r4, biased) and returns in r3. The client's
++      thunk (s390_host_zos_helper_thunk) makes the call: it takes the
++      descriptor in r0 and the arguments as here, in r2-r6, and keeps
++      r6-r13 and r15 as this code expects of a callee. */
++   vassert(s390_host_zos_helper_thunk != 0);
++   buf = s390_emit_load_64imm(buf, 0, target);
++   buf = s390_emit_load_64imm(buf, 1, s390_host_zos_helper_thunk);
++#else
+    buf = s390_emit_load_64imm(buf, 1, target);
++#endif
+    buf = s390_emit_BASR(buf, S390_REGNO_LINK_REGISTER, 1);
+ 
+    // preElse:

@@ -34,3 +34,27 @@ support upstream; these start a native port (`VGO_zos`, platform
   stops there with "Unknown OS".
 
 The old patches (for a 2025 master) are kept in `old-patches/`.
+
+## Step 2 spike: `zvex/`
+
+- `VEX-host_s390_defs.c.patch`: on z/OS, VEX calls C helpers through a
+  thunk (`s390_host_zos_helper_thunk`). It loads the XPLINK descriptor
+  into R0, and the thunk converts the Linux convention to XPLINK.
+- `VEX-guest_s390_toIR.c.patch`: on z/OS, BALR decodes as BASR. In
+  64-bit mode the two are the same, and z/OS enters its services with
+  BALR.
+- `zvex/` is a standalone driver (`zvex.c`), a dispatcher and thunk in
+  HLASM (`zvexdisp.s`) and test functions (`guest.c`). Build it with
+  `zvex/build.sh` after zopen-build.
+
+The test functions cover recursion, descriptor calls, floating point,
+memory, LE's string functions, `snprintf`, `write()` and `printf` to
+stdout. Each is run natively and translated, and all match. EXECUTE is
+handled by discarding translations (`INVALICACHE`). BPX callable-service
+stubs (found through PSA+16 â CVT+544 â CSRT+24) run natively with the
+guest's registers: those are this port's system calls.
+
+Next:
+- run a client in the tool's LE enclave, not through its own LE start-up;
+- per-service wrappers for memcheck;
+- coregrind's z/OS layer.

@@ -118,29 +118,31 @@ ZVEVCF   DS    0H
 *---------------------------------------------------------------------
 * ZVTHUNK - a C helper call from VEX's code: R0 -> the helper's
 * descriptor, arguments in R2-R6, return to R14 with the result in R2.
+* The context is found from R13 (the guest state, which XPLINK keeps),
+* not R15: VEX moves R15 down for a helper that returns a V128 there.
 *---------------------------------------------------------------------
 ZVTHUNK  DS    0H
-         STG   R6,CTX_TR6(,R15)    XPLINK may change R6, R7 and R12
-         STG   R7,CTX_TR7(,R15)
-         STG   R12,CTX_TR12(,R15)
-         STG   R14,CTX_TR14(,R15)
+         STG   R6,CTX_TR6-CTXLEN(,R13)  XPLINK may change R6, R7, R12
+         STG   R7,CTX_TR7-CTXLEN(,R13)
+         STG   R12,CTX_TR12-CTXLEN(,R13)
+         STG   R14,CTX_TR14-CTXLEN(,R13)
          LGR   R1,R2               Arguments 1-3
          LGR   R2,R3
          LGR   R3,R4
-         LG    R4,CTX_LER4(,R15)   The LE stack
+         LG    R4,CTX_LER4-CTXLEN(,R13)  The LE stack
          STG   R5,2200(,R4)        Arguments 4 and 5
          STG   R6,2208(,R4)
-         LG    R12,CTX_LR12(,R15)
+         LG    R12,CTX_LR12-CTXLEN(,R13)
          LGR   R5,R0
          LG    R6,8(,R5)           Entry point
          LG    R5,0(,R5)           Environment
          BASR  R7,R6
          BCR   0,0                 XPLINK returns to R7+2
          LGR   R2,R3               The result
-         LG    R6,CTX_TR6(,R15)
-         LG    R7,CTX_TR7(,R15)
-         LG    R12,CTX_TR12(,R15)
-         LG    R14,CTX_TR14(,R15)
+         LG    R6,CTX_TR6-CTXLEN(,R13)
+         LG    R7,CTX_TR7-CTXLEN(,R13)
+         LG    R12,CTX_TR12-CTXLEN(,R13)
+         LG    R14,CTX_TR14-CTXLEN(,R13)
          BR    R14
 *
 *---------------------------------------------------------------------

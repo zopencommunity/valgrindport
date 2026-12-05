@@ -1,0 +1,31 @@
+diff --git a/include/pub_tool_basics.h b/include/pub_tool_basics.h
+index ddf3cce..cf3a19b 100644
+--- a/include/pub_tool_basics.h
++++ b/include/pub_tool_basics.h
+@@ -100,7 +100,7 @@ typedef  Word                 PtrdiffT;   // 32             64
+ // used in those cases.
+ // Nb: on Linux, off_t is a signed word-sized int.  On Darwin it's
+ // always a signed 64-bit int.  So we defined our own Off64T as well.
+-#if defined(VGO_linux) || defined(VGO_solaris)
++#if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_zos)
+ typedef Word                   OffT;      // 32             64
+ #elif defined(VGO_freebsd)
+ typedef Long                   OffT;      // 64             64
+@@ -202,7 +202,7 @@ typedef
+    }
+    SysRes;
+ 
+-#elif defined(VGO_linux) \
++#elif (defined(VGO_linux) || defined(VGO_zos)) \
+       && !defined(VGP_mips32_linux) && !defined(VGP_mips64_linux)
+ typedef
+    struct {
+@@ -294,7 +294,7 @@ static inline Bool sr_EQ ( UInt sysno, SysRes sr1, SysRes sr2 ) {
+           && sr1._isError == sr2._isError;
+ }
+ 
+-#elif defined(VGO_linux) \
++#elif (defined(VGO_linux) || defined(VGO_zos)) \
+       && !defined(VGP_mips32_linux) && !defined(VGP_mips64_linux)
+ 
+ static inline Bool sr_isError ( SysRes sr ) {

@@ -53,7 +53,8 @@ The old patches (for a 2025 master) are kept in `old-patches/`.
   LE's file I/O and number parsing need TRT, CVBG and PKA.
 - `zvex/` is a standalone driver (`zvex.c`), a dispatcher and thunk in
   HLASM (`zvexdisp.s`) and test functions (`guest.c`). Build it with
-  `zvex/build.sh` after zopen-build.
+  `zvex/build.sh` after zopen-build. With the `include-` patches applied,
+  it also builds memcheck (step 3 below).
 
 The test functions cover recursion, descriptor calls, floating point,
 memory, LE's string functions, `snprintf`, `write()` and `printf` to
@@ -70,6 +71,71 @@ back into the client, a file written and read back, `getenv` and its
 exit status. All of it runs translated: about 1,400 translations and 13
 native services.
 
+## Step 3: memcheck (`zvex -m`)
+
+- `include-pub_tool_basics.h.patch`, `include-pub_tool_machine.h.patch`:
+  `VGO_zos` and `VGP_s390x_zos` in the headers a tool compiles against.
+  z/OS's system-call results are Linux-like (a value or an error), and
+  its instruction sizes are s390x's.
+
+`zvex -m` runs memcheck. Its instrumentation, `memcheck/mc_translate.c`,
+is compiled unmodified. Its runtime is `zvex/mc.c`, which replaces
+`mc_main.c` and the core pieces the instrumentation calls:
+- Shadow memory: a V byte and an A bit for each byte, in 64 KB pieces.
+  Memory memcheck has not seen is addressable and defined.
+- malloc, calloc, realloc and free are replaced:
+  - a redzone after each block;
+  - new blocks are uninitialised;
+  - freed blocks stay in quarantine.
+  
+  There is no redzone before a block, because LE can free a block it got
+  from the replaced malloc through an entry point that isn't replaced.
+- Errors, in valgrind's format, with XPLINK stack traces:
+  - a function with a frame keeps R7 at SP+2072, and its caller's SP is
+    SP plus the DSA size in its entry point marker;
+  - names come from each function's PPA1;
+  - only frames inside the guest's stack are walked, and a fault ends
+    the trace.
+- The read and write services are wrapped:
+  - read marks what it read as defined;
+  - write checks its buffer.
+  
+  zvex finds their stubs at start-up by running LE's `read()` and
+  `write()` translated on `/dev/null`. The parameter list is R1 from
+  before the call.
+- Not done yet: origin tracking (`--track-origins`), a leak search
+  (blocks not freed are listed with where they were allocated), the
+  stack (locals are never uninitialised), and suppressions.
+
+To support this, zvex itself gained:
+- The guest state is followed by its two shadows and VEX's spill slots,
+  as in coregrind's ThreadArchState. VEX spills at 3 Ã the guest state's
+  size, so without them it was writing past zvex's structure.
+- The helper thunk finds its context through R13, the guest state.
+  VEX moves R15 down while a helper returns a V128, which memcheck's
+  128-bit loads do.
+- PC and SVC run natively. LE grows its 31-bit heap with a Program Call,
+  which VEX doesn't decode. zvex writes a slot of code that loads the
+  guest's 16 registers with LGRL, runs the guest's own instruction, and
+  stores the registers back with STGRL.
+
+`bugs.c` has one bug of each kind. Under `zvex -m --dll ./bugs.so`,
+memcheck reports:
+- the invalid write past a block;
+- the conditional jump on an uninitialised value;
+- the invalid read after free;
+- write() of uninitialised bytes;
+- the invalid free (a double free);
+- the 100 bytes not freed.
+
+Each comes with its stack, and with where the block was allocated and
+freed. `client.so` and the ten function tests give no errors under
+memcheck.
+
 Next:
-- per-service wrappers for memcheck;
-- coregrind's z/OS layer.
+- a leak search;
+- stack definedness (XPLINK's R4 moving down);
+- origin tracking;
+- wrappers for more services;
+- coregrind's z/OS layer, so memcheck runs as valgrind does and not
+  inside zvex.

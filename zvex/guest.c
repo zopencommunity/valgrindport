@@ -77,3 +77,12 @@ NOINLINE long g_hello(long n) {
     fflush(stdout);
     return k;
 }
+
+/* zvex -m runs these once, on /dev/null, to find the stubs LE's read
+ * and write call */
+NOINLINE long g_probe_read(long fd) {
+    char b[1];
+    return (long)read((int)fd, b, 1);
+}
+
+NOINLINE long g_probe_write(long fd) { return (long)write((int)fd, "x", 1); }

@@ -12,6 +12,9 @@
 #   -q, --quiet                    --show-leak-kinds=..., -v (taken)
 # zvex's own: ZVEX_SYSTRACE, ZVEX_SCHEDTRACE, ZVEX_ARENA_MB.
 here=$(cd "$(dirname "$0")" && pwd)
+# zvex: beside this script (the build tree), or installed in libexec
+[ -x "$here/zvex" ] || here=$(cd "$here/../libexec/valgrind" 2>/dev/null && pwd) || here=
+[ -n "$here" ] && [ -x "$here/zvex" ] || { echo "valgrind: zvex not found" >&2; exit 1; }
 tool=memcheck
 usage() {
   sed -n '2,/^$/s/^# \{0,1\}//p' "$0" | sed '/^$/q'

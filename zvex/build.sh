@@ -21,3 +21,15 @@ echo built zvex
 clang $CF -fvisibility=default -shared -o client.so client.c
 clang $CF -fvisibility=default -shared -o bugs.so bugs.c
 echo built client.so bugs.so
+# real programs, from zopen's libraries, if they are there
+Z=${ZOPEN_PKGINSTALL:-$HOME/zopen/usr/local/zopen}
+PROG="$CF -fvisibility=default -Dmain=zvex_main"
+ZOSLIB=$(ls -d "$Z"/zoslib/*/lib 2>/dev/null | head -1)
+for p in sqlite:sqltest:sqlite3 zlib:ztest:z; do
+  IFS=: read pkg t lib <<< "$p"
+  d=$(ls -d "$Z/$pkg"/*/ 2>/dev/null | head -1)
+  [ -n "$d" ] || continue
+  # (zopen's libraries use zoslib, which has C++ in it: link with clang++)
+  clang $PROG -I"$d/include" -c $t.c -o $t.o &&
+    clang++ -m64 -shared -o $t.so $t.o "$d/lib/lib$lib.a" ${ZOSLIB:+"$ZOSLIB/libzoslib.a"} && echo built $t.so
+done

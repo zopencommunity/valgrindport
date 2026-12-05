@@ -103,9 +103,44 @@ is compiled unmodified. Its runtime is `zvex/mc.c`, which replaces
   zvex finds their stubs at start-up by running LE's `read()` and
   `write()` translated on `/dev/null`. The parameter list is R1 from
   before the call.
-- Not done yet: origin tracking (`--track-origins`), a leak search
-  (blocks not freed are listed with where they were allocated), the
-  stack (locals are never uninitialised), and suppressions.
+- The stack. XPLINK's stack pointer is R4, biased by 2048. An IR pass
+  after memcheck's instrumentation calls a helper before each write of
+  R4. When R4 moves down within the guest's stack, the new frame becomes
+  undefined, except its first 128 bytes: the prologue's STMG saves
+  registers there before R4 moves. This is what coregrind's SP tracking
+  does with R15 on Linux. LE's own code uses R4 for other things, so
+  moves outside the stack are ignored.
+- What native code writes. A callable service, a PC or an SVC can write
+  memory memcheck doesn't see. Without a wrapper for each service, such
+  a write would leave a new frame or block undefined. So before native
+  code runs, memcheck fills the undefined bytes it could write with the
+  marker 0xA5:
+  - the live stack;
+  - the blocks its registers point into;
+  - the blocks its parameter list points into, directly or through one
+    doubleword.
+  
+  Afterwards, any of those bytes that no longer holds 0xA5 was written
+  and becomes defined. An undefined byte has no value a correct program
+  can use, so changing it is safe. A byte written with 0xA5 itself stays
+  undefined.
+- The leak search, as memcheck's:
+  - from the roots, every defined, aligned doubleword that points into a
+    live block reaches it, at its start or inside it, and the blocks
+    reached are searched in turn;
+  - blocks not reached are definitely lost, and what only they reach is
+    indirectly lost.
+  
+  The roots are the client's writable static area. LE allocates it, the
+  descriptor's environment points into it, and LE's 16-byte heap header
+  before it (segment, length) gives its extent. Definitely and possibly
+  lost blocks are listed, one record per allocation stack, then a LEAK
+  SUMMARY.
+- Not done yet:
+  - origin tracking (`--track-origins`);
+  - suppressions;
+  - roots in LE's own data (a pointer kept only by LE, as `setvbuf` or
+    `putenv` keep one, counts as lost).
 
 To support this, zvex itself gained:
 - The guest state is followed by its two shadows and VEX's spill slots,
@@ -118,6 +153,9 @@ To support this, zvex itself gained:
   which VEX doesn't decode. zvex writes a slot of code that loads the
   guest's 16 registers with LGRL, runs the guest's own instruction, and
   stores the registers back with STGRL.
+
+A client's `exit()` or `_exit()` ends the run with its status, so the
+summaries still print. Without that, LE would end zvex too.
 
 `bugs.c` has one bug of each kind. Under `zvex -m --dll ./bugs.so`,
 memcheck reports:
@@ -132,10 +170,36 @@ Each comes with its stack, and with where the block was allocated and
 freed. `client.so` and the ten function tests give no errors under
 memcheck.
 
+## Real programs
+
+`build.sh` also builds two clients from zopen's libraries, when they are
+installed:
+- `sqltest.so`: SQLite 3.48 (`libsqlite3.a`). It creates an in-memory
+  database, inserts 500 rows through a prepared statement, creates an
+  index, and runs queries with sorting and aggregates.
+- `ztest.so`: zlib 1.3.2 (`libz.a`). It deflates and inflates a megabyte,
+  compares the result and checksums it, then ends with `exit()`.
+
+A program becomes a client with `-Dmain=zvex_main -fvisibility=default`,
+linked `-shared` with `clang++`, because zoslib has C++ in it.
+
+Both run fully translated, with the same results as native:
+- SQLite: about 12,000 translations and 1.4 million blocks.
+- zlib: 37 million blocks, under 4 seconds with memcheck.
+
+Under memcheck both report 0 errors and every block freed (SQLite: 338
+allocations).
+
+VEX exits zvex now handles:
+- YIELD (a spin-loop hint) and EMWARN: zvex goes on.
+- Fatal stops end with `_exit()`, because LE's `exit()` can hang on a
+  latch the guest holds.
+
 Next:
-- a leak search;
-- stack definedness (XPLINK's R4 moving down);
+- Programs as they are built, not as DLLs. That means running LE's
+  start-up translated, in its own enclave, which needs AMODE 31 code in
+  VEX and coregrind's loader.
 - origin tracking;
-- wrappers for more services;
+- suppressions;
 - coregrind's z/OS layer, so memcheck runs as valgrind does and not
   inside zvex.

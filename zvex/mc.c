@@ -16,8 +16,10 @@
  *     a while (the quarantine);
  *   - the errors memcheck reports, with an XPLINK stack trace and
  *     function names from each function's PPA1;
- *   - z/OS callable services wrapped: read defines what it read, write
- *     checks what it writes.
+ *   - the stack: a new frame (XPLINK's R4 moving down) is undefined;
+ *   - what native code (callable services, PC, SVC) writes becomes
+ *     defined, found with a marker; read and write are also wrapped:
+ *     read defines what it read, write checks what it writes.
  *
  * The core's pieces mc_translate.c calls (VG_(printf), XArray, ...)
  * are at the end. Origin tracking (--track-origins) is not done.
@@ -326,6 +328,7 @@ typedef struct Blk {
     Addr p;
     SizeT n;
     int freed, an, fn;
+    int reach, indirect, reported;   /* the leak search */
     Addr astk[MAX_STACK], fstk[MAX_STACK];
 } Blk;
 
@@ -353,6 +356,46 @@ static Blk *blk_near(Addr a) {
     return best;
 }
 
+/* The live blocks, sorted by address: which block holds an address */
+static Blk **live;
+static size_t n_live, cap_live;
+
+static size_t live_index(Addr a) {   /* the first block at or after a */
+    size_t lo = 0, hi = n_live;
+    while (lo < hi) {
+        size_t m = (lo + hi) / 2;
+        if (live[m]->p < a) lo = m + 1; else hi = m;
+    }
+    return lo;
+}
+
+static void live_add(Blk *b) {
+    if (n_live == cap_live) {
+        cap_live = cap_live ? 2 * cap_live : 1024;
+        live = realloc(live, cap_live * sizeof(Blk *));
+        if (!live) VG_(tool_panic)("no storage for the block index");
+    }
+    size_t i = live_index(b->p);
+    memmove(&live[i + 1], &live[i], (n_live - i) * sizeof(Blk *));
+    live[i] = b;
+    n_live++;
+}
+
+static void live_remove(Blk *b) {
+    size_t i = live_index(b->p);
+    while (i < n_live && live[i] != b) i++;
+    if (i == n_live) return;
+    memmove(&live[i], &live[i + 1], (n_live - i - 1) * sizeof(Blk *));
+    n_live--;
+}
+
+static Blk *live_holding(Addr a) {
+    size_t i = live_index(a + 1);
+    if (i == 0) return NULL;
+    Blk *b = live[i - 1];
+    return a < b->p + (b->n ? b->n : 1) ? b : NULL;
+}
+
 static void blk_unhash(Blk *b) {
     Blk **pp = &bh[bh_hash(b->p)];
     while (*pp != b) pp = &(*pp)->next;
@@ -377,6 +420,7 @@ static Addr do_malloc(SizeT n, int zero, const Addr *st, int sn) {
     unsigned h = bh_hash(p);
     b->next = bh[h];
     bh[h] = b;
+    live_add(b);
     n_allocs++;
     n_blocks++;
     allocd_bytes += n;
@@ -391,6 +435,7 @@ static void do_free(Blk *b, const Addr *st, int sn) {
     b->fn = sn;
     memcpy(b->fstk, st, sn * sizeof(Addr));
     set_state(b->p, b->n + RZ, ST_NOACCESS);
+    live_remove(b);
     n_frees++;
     n_blocks--;
     if (q_tail) q_tail->qnext = b; else q_head = b;
@@ -692,6 +737,10 @@ void mc_set_service(const char *name, Addr stub) {
     else if (!strcmp(name, "write")) stub_write = stub;
 }
 
+static void native_pre(const ULong *regs, Addr plist);
+static void native_post(void);
+static void check_service(Addr stub, const ULong *regs);
+
 static void service_stack(const ULong *regs, Addr *st, int *sn) {
     /* the caller (LE's read or write) called the stub with OS linkage:
      * R14 is where it goes on, R4 still its XPLINK stack */
@@ -699,6 +748,11 @@ static void service_stack(const ULong *regs, Addr *st, int *sn) {
 }
 
 void mc_service_pre(Addr stub, const ULong *regs) {
+    check_service(stub, regs);
+    native_pre(regs, regs[1]);
+}
+
+static void check_service(Addr stub, const ULong *regs) {
     if (stub != stub_read && stub != stub_write) return;
     const ULong *pl = (const ULong *)regs[1];
     Addr buf = *(const ULong *)pl[1];
@@ -719,11 +773,135 @@ void mc_service_pre(Addr stub, const ULong *regs) {
 }
 
 void mc_service_post(Addr stub, const ULong *regs) {
+    native_post();
     if (stub != stub_read) return;
     const ULong *pl = (const ULong *)regs[1];
     Int got = *(const Int *)pl[4];
     if (got > 0) set_state(*(const ULong *)pl[1], (SizeT)got, ST_DEFINED);
 }
+
+/* ------------------------------------------------------------------ */
+/* The stack                                                           */
+/* ------------------------------------------------------------------ */
+
+/*
+ * XPLINK's stack pointer is R4, biased by 2048: a function's frame is
+ * [R4+2048, its caller's R4+2048). When R4 moves down, the new frame is
+ * undefined, as coregrind's SP tracking does for Linux's R15, except
+ * its first 128 bytes: the register save area (and the words after),
+ * which the prologue's STMG wrote before it moved R4. Only moves within
+ * the guest's stack count: LE's own code uses R4 for other things.
+ */
+#define XPL_BIAS 2048
+#define XPL_SAVED 128
+
+static void sp_change(ULong newsp, ULong oldsp) {
+    if (newsp >= oldsp || oldsp - newsp > (stack_hi - stack_lo)) return;
+    if (newsp + XPL_BIAS < stack_lo || oldsp + XPL_BIAS > stack_hi) return;
+    Addr lo = newsp + XPL_BIAS + XPL_SAVED, hi = oldsp + XPL_BIAS;
+    if (lo < hi) set_state(lo, hi - lo, ST_UNDEFINED);
+}
+
+/* After memcheck's instrumentation: call sp_change before each write
+ * of R4 */
+static IRSB *sp_pass(IRSB *in) {
+    const Int off = offsetof(VexGuestS390XState, guest_r4);
+    IRSB *out = deepCopyIRSBExceptStmts(in);
+    for (Int i = 0; i < in->stmts_used; i++) {
+        IRStmt *st = in->stmts[i];
+        if (st->tag == Ist_Put && st->Ist.Put.offset == off && typeOfIRExpr(in->tyenv, st->Ist.Put.data) == Ity_I64) {
+            IRTemp old = newIRTemp(out->tyenv, Ity_I64);
+            addStmtToIRSB(out, IRStmt_WrTmp(old, IRExpr_Get(off, Ity_I64)));
+            IRDirty *d = unsafeIRDirty_0_N(0, "sp_change", (void *)sp_change,
+                                           mkIRExprVec_2(st->Ist.Put.data, IRExpr_RdTmp(old)));
+            addStmtToIRSB(out, IRStmt_Dirty(d));
+        }
+        addStmtToIRSB(out, st);
+    }
+    return out;
+}
+
+/*
+ * What a native service, PC or SVC writes. It changes memory memcheck
+ * does not see, so what it wrote would stay as it was: undefined, if
+ * it is a new frame or a new block. Without a wrapper for each service
+ * saying what it writes, do this: before it runs, fill the undefined
+ * bytes it could write (the live stack, and the blocks its parameter
+ * list or registers point into) with a marker; after, every one of
+ * them that is no longer the marker was written, and is defined. (An
+ * undefined byte has no value a correct program can use, so changing
+ * it is safe; a byte the service writes with the marker itself stays
+ * undefined.)
+ */
+#define MARK 0xA5
+#define MAX_MARKED 64
+static struct { Addr a; SizeT n; } marked[MAX_MARKED];
+static int n_marked;
+
+static void mark_range(Addr a, SizeT n) {
+    for (int i = 0; i < n_marked; i++)
+        if (marked[i].a == a) return;
+    if (n_marked == MAX_MARKED) return;
+    marked[n_marked].a = a;
+    marked[n_marked].n = n;
+    n_marked++;
+    for (SizeT i = 0; i < n; i++) {
+        SM *s = sm_find(a + i);
+        if (!s) { i += SM_BYTES - sm_off(a + i) - 1; continue; }
+        if (s->v[sm_off(a + i)] == 0xFF && !sm_na(s, a + i)) *(UChar *)(a + i) = MARK;
+    }
+}
+
+static void mark_pointee(Addr c) {
+    Blk *b = live_holding(c);
+    if (b) mark_range(b->p, b->n);
+}
+
+/* Read a doubleword that may not be there */
+static int peek(Addr a, ULong *out) {
+    volatile int ok = 0;
+    struct sigaction sa, o_segv;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = walk_fault;
+    sigaction(SIGSEGV, &sa, &o_segv);
+    if (!sigsetjmp(walk_jb, 1)) {
+        *out = *(const volatile ULong *)a;
+        ok = 1;
+    }
+    sigaction(SIGSEGV, &o_segv, NULL);
+    return ok;
+}
+
+/* regs: the guest's R0-R15; plist: the service's parameter list (or 0) */
+static void native_pre(const ULong *regs, Addr plist) {
+    n_marked = 0;
+    ULong sp = regs[4];
+    if (sp + XPL_BIAS >= stack_lo && sp + XPL_BIAS < stack_hi) mark_range(sp + XPL_BIAS, stack_hi - (sp + XPL_BIAS));
+    for (int r = 0; r < 16; r++) mark_pointee(regs[r]);
+    if (plist && !(plist & 7))
+        for (int i = 0; i < 12; i++) {
+            ULong p, q;
+            if (!peek(plist + 8 * i, &p)) break;
+            mark_pointee(p);
+            if (!(p & 7) && peek(p, &q)) mark_pointee(q);
+        }
+}
+
+static void native_post(void) {
+    for (int k = 0; k < n_marked; k++) {
+        Addr a = marked[k].a;
+        for (SizeT i = 0; i < marked[k].n; i++) {
+            SM *s = sm_find(a + i);
+            if (!s) { i += SM_BYTES - sm_off(a + i) - 1; continue; }
+            UWord o = sm_off(a + i);
+            if (s->v[o] == 0xFF && !sm_na(s, a + i) && *(const UChar *)(a + i) != MARK) s->v[o] = 0;
+        }
+    }
+    n_marked = 0;
+}
+
+void mc_native_pre(const ULong *regs) { native_pre(regs, 0); }
+void mc_native_post(void) { native_post(); }
 
 /* ------------------------------------------------------------------ */
 /* Start and end                                                       */
@@ -754,34 +932,169 @@ static IRSB *instrument(void *closure, IRSB *sb, const VexGuestLayout *l, const 
     c.nraddr = c.readdr = e->base[0];
     c.tid = 1;
     (void)closure;
-    return MC_(instrument)(&c, sb, l, e, ai, gw, hw);
+    return sp_pass(MC_(instrument)(&c, sb, l, e, ai, gw, hw));
 }
 
 void *mc_instrument_fn(void) { return (void *)instrument; }
 void *mc_finaltidy_fn(void) { return (void *)MC_(final_tidy); }
 
+/* ------------------------------------------------------------------ */
+/* The leak search                                                     */
+/* ------------------------------------------------------------------ */
+
+/*
+ * As memcheck's: from the roots, every defined, aligned doubleword that
+ * points at a live block reaches it (at its start, or inside it), and
+ * the blocks reached are searched in turn. A block not reached is
+ * definitely lost, and what only it reaches is indirectly lost. The
+ * roots are the client's static data (its writable static area, which
+ * LE allocated: the descriptor's environment points into it, and LE's
+ * heap header before it gives its length).
+ */
+enum { R_NONE, R_INTERIOR, R_START };
+static struct { Addr a; SizeT n; } roots[16];
+static int n_roots;
+static Blk **wl;
+static size_t n_wl, cap_wl;
+static Blk *clique;
+
+static void wl_push(Blk *b) {
+    if (n_wl == cap_wl) {
+        cap_wl = cap_wl ? 2 * cap_wl : 256;
+        wl = realloc(wl, cap_wl * sizeof(Blk *));
+        if (!wl) VG_(tool_panic)("no storage for the leak search");
+    }
+    wl[n_wl++] = b;
+}
+
+static void reach(ULong v, int lost_pass) {
+    Blk *b = live_holding(v);
+    if (!b) return;
+    if (!lost_pass) {
+        int how = v == b->p ? R_START : R_INTERIOR;
+        if (how > b->reach) {
+            if (!b->reach) wl_push(b);
+            b->reach = how;
+        }
+    } else if (!b->reach && !b->indirect && b != clique) {
+        b->indirect = 1;
+        wl_push(b);
+    }
+}
+
+static void scan(Addr a, SizeT n, int lost_pass) {
+    for (Addr w = (a + 7) & ~(Addr)7; w + 8 <= a + n; w += 8) {
+        SM *s = sm_find(w);
+        if (s && (first_noaccess(w, 8) || first_undefined(w, 8))) continue;
+        reach(*(const ULong *)w, lost_pass);
+    }
+}
+
+static void drain(int lost_pass) {
+    while (n_wl) {
+        Blk *b = wl[--n_wl];
+        scan(b->p, b->n, lost_pass);
+    }
+}
+
+void mc_add_roots(Addr env) {
+    /* LE's heap header: 16 bytes, the segment's address then the
+     * element's length (header included), just before the area */
+    for (Addr h = (env & ~(Addr)15) - 16; h + 4096 > env && n_roots < 16; h -= 16) {
+        ULong seg, len;
+        if (!peek(h, &seg) || !peek(h + 8, &len)) break;
+        if (seg && seg <= h && len >= 32 && len < (1UL << 30) && !(len & 15) && h + len > env) {
+            roots[n_roots].a = h + 16;
+            roots[n_roots].n = len - 16;
+            n_roots++;
+            return;
+        }
+    }
+    roots[n_roots].a = env;   /* not found: what is near */
+    roots[n_roots].n = 4096;
+    n_roots++;
+}
+
+static const char *const kind_name[] = { "definitely lost", "indirectly lost", "possibly lost", "still reachable" };
+
+static int kind_of(const Blk *b) {
+    if (b->reach == R_START) return 3;
+    if (b->reach == R_INTERIOR) return 2;
+    return b->indirect ? 1 : 0;
+}
+
+static unsigned long leak_check(void) {
+    for (size_t i = 0; i < n_live; i++) live[i]->reach = live[i]->indirect = live[i]->reported = 0;
+    for (int r = 0; r < n_roots; r++) scan(roots[r].a, roots[r].n, 0);
+    drain(0);
+    for (size_t i = 0; i < n_live; i++) {
+        Blk *b = live[i];
+        if (b->reach || b->indirect) continue;
+        clique = b;
+        scan(b->p, b->n, 1);
+        drain(1);
+    }
+    clique = NULL;
+
+    SizeT bytes[4] = { 0 };
+    unsigned long blocks[4] = { 0 }, records = 0, shown = 0;
+    for (size_t i = 0; i < n_live; i++) {
+        int k = kind_of(live[i]);
+        bytes[k] += live[i]->n;
+        blocks[k]++;
+    }
+    /* one record per kind and place of allocation; definitely and
+     * possibly lost ones shown, as memcheck's --leak-check=full */
+    for (size_t i = 0; i < n_live; i++) {
+        Blk *b = live[i];
+        if (b->reported) continue;
+        int k = kind_of(b);
+        SizeT rb = 0;
+        unsigned long rn = 0;
+        for (size_t j = i; j < n_live; j++) {
+            Blk *c = live[j];
+            if (!c->reported && kind_of(c) == k && c->an == b->an && !memcmp(c->astk, b->astk, b->an * sizeof(Addr))) {
+                c->reported = 1;
+                rb += c->n;
+                rn++;
+            }
+        }
+        records++;
+        if (k == 0 || k == 2) {
+            fprintf(stderr, "==%d== %lu bytes in %lu blocks are %s\n", pid, (unsigned long)rb, rn, kind_name[k]);
+            print_stack(b->astk, b->an);
+            fprintf(stderr, "==%d==\n", pid);
+            n_errs++;
+            n_err_total++;
+            shown++;
+        }
+    }
+    fprintf(stderr, "==%d== LEAK SUMMARY:\n", pid);
+    fprintf(stderr, "==%d==    definitely lost: %lu bytes in %lu blocks\n", pid, (unsigned long)bytes[0], blocks[0]);
+    fprintf(stderr, "==%d==    indirectly lost: %lu bytes in %lu blocks\n", pid, (unsigned long)bytes[1], blocks[1]);
+    fprintf(stderr, "==%d==      possibly lost: %lu bytes in %lu blocks\n", pid, (unsigned long)bytes[2], blocks[2]);
+    fprintf(stderr, "==%d==    still reachable: %lu bytes in %lu blocks\n", pid, (unsigned long)bytes[3], blocks[3]);
+    if (blocks[3] || blocks[1])
+        fprintf(stderr, "==%d== Reachable and indirectly lost blocks are not shown.\n", pid);
+    (void)records;
+    return shown;
+}
+
 unsigned long mc_fini(void) {
-    SizeT live = 0;
-    unsigned long nlive = 0;
-    for (unsigned i = 0; i < BH_SIZE; i++)
-        for (Blk *b = bh[i]; b; b = b->next)
-            if (!b->freed) { live += b->n; nlive++; }
     fprintf(stderr, "==%d==\n==%d== HEAP SUMMARY:\n", pid, pid);
-    fprintf(stderr, "==%d==     in use at exit: %lu bytes in %lu blocks\n", pid, (unsigned long)live, nlive);
+    SizeT in_use = 0;
+    for (size_t i = 0; i < n_live; i++) in_use += live[i]->n;
+    fprintf(stderr, "==%d==     in use at exit: %lu bytes in %lu blocks\n", pid, (unsigned long)in_use,
+            (unsigned long)n_live);
     fprintf(stderr, "==%d==   total heap usage: %lu allocs, %lu frees, %lu bytes allocated\n", pid, n_allocs,
             n_frees, (unsigned long)allocd_bytes);
-    if (nlive) {
+    fprintf(stderr, "==%d==\n", pid);
+    if (n_live) {
+        leak_check();
         fprintf(stderr, "==%d==\n", pid);
-        for (unsigned i = 0; i < BH_SIZE; i++)
-            for (Blk *b = bh[i]; b; b = b->next)
-                if (!b->freed) {
-                    fprintf(stderr, "==%d== %lu bytes in 1 blocks are not freed at exit\n", pid, (unsigned long)b->n);
-                    print_stack(b->astk, b->an);
-                    fprintf(stderr, "==%d==\n", pid);
-                }
-        fprintf(stderr, "==%d== (no leak search yet: which of these are still reachable is not worked out)\n", pid);
-    }
-    fprintf(stderr, "==%d==\n==%d== ERROR SUMMARY: %lu errors from %u contexts\n", pid, pid, n_err_total, n_errs);
+    } else
+        fprintf(stderr, "==%d== All heap blocks were freed -- no leaks are possible\n==%d==\n", pid, pid);
+    fprintf(stderr, "==%d== ERROR SUMMARY: %lu errors from %u contexts\n", pid, n_err_total, n_errs);
     return n_err_total;
 }
 

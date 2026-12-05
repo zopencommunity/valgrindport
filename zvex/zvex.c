@@ -14,7 +14,10 @@
  *                             run LIB's exported zvex_main(argc, argv) (z/OS
  *                             does not export a DLL's main) translated,
  *                             in zvex's own LE environment (LE's start-up is
- *                             not translated), and exit with its status
+ *                             not translated), and exit with its status;
+ *                             its exit() or _exit() ends the run. A program
+ *                             builds as one with -Dmain=zvex_main -shared
+ *                             -fvisibility=default (build.sh's sqltest, ztest)
  *   -m: memcheck (mc.c): memcheck's instrumentation on every block, its
  *       malloc and free, its errors and heap summary
  *
@@ -74,9 +77,16 @@ static struct { UChar below[256]; struct zv_run r; } __attribute__((aligned(16))
 static void *cp[6];          /* ZVADDRS: slow, fast, xindir, xassisted, evcheck, thunk */
 static int trace, memcheck, systrace;
 
+/* Stop at once: LE's exit() can wait for a latch the guest holds */
+static __attribute__((noreturn)) void die(int status) {
+    fflush(stdout);
+    fflush(stderr);
+    _exit(status);
+}
+
 static __attribute__((noreturn)) void vex_failed(void) {
     fprintf(stderr, "zvex: VEX failed\n");
-    exit(2);
+    die(2);
 }
 
 static void vex_log(const HChar *b, SizeT n) { fwrite(b, 1, n, stdout); }
@@ -128,11 +138,11 @@ static void *translate(Addr ga, Addr *lo, Addr *hi) {
     VexTranslateResult res = LibVEX_Translate(&vta);
     if (res.status != VexTransOK) {
         fprintf(stderr, "zvex: no translation for 0x%lx (status %d)\n", (unsigned long)ga, (int)res.status);
-        exit(2);
+        die(2);
     }
     if (tc_next + used > tc + TC_SIZE) {
         fprintf(stderr, "zvex: translation cache full\n");
-        exit(2);
+        die(2);
     }
     *lo = ext.base[0];
     *hi = ext.base[0] + ext.len[0];
@@ -305,7 +315,9 @@ static void native_insn(const UChar *insn, int len) {
         for (int i = 0; i < 16; i++) fprintf(stderr, " %lx", (unsigned long)slot_regs[i]);
         fprintf(stderr, "\n");
     }
+    if (memcheck) mc_native_pre(slot_regs);
     slot_fn();
+    if (memcheck) mc_native_post();
     if (systrace) {
         fprintf(stderr, "        after R0-R15:");
         for (int i = 0; i < 16; i++) fprintf(stderr, " %lx", (unsigned long)slot_regs[i]);
@@ -335,6 +347,9 @@ static long run_guest(long (*fn)(long), long arg, unsigned long *blocks) {
 #define STACK_SIZE (1 << 20)
 static UChar *stack;
 
+/* exit() and _exit() end the guest's run (in LE they would end zvex) */
+static Addr ent_exit, ent__exit;
+
 static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *blocks) {
     /* desc: the function's descriptor (environment, entry) */
     memset(&R.g, 0, sizeof(R.g));
@@ -356,6 +371,10 @@ static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *block
     for (;;) {
         Addr ia = R.g.guest_IA;
         if (ia == (Addr)stop_here + 2) break;
+        if (ia && (ia == ent_exit || ia == ent__exit)) {
+            R.g.guest_r3 = (ULong)(int)R.g.guest_r1;
+            break;
+        }
         if (memcheck && mc_intercept()) continue;
         if (is_stub(ia)) {
             native_service();
@@ -373,6 +392,8 @@ static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *block
         (*blocks)++;
         switch (two[0]) {
             case TRC_SLOW: case TRC_FAST: case TRC_MISS: case VEX_TRC_JMP_BORING:
+            case VEX_TRC_JMP_YIELD:    /* a spin-loop hint */
+            case VEX_TRC_JMP_EMWARN:   /* an emulation warning */
                 break;
             case TRC_EVC:
                 R.g.host_EvC_COUNTER = 100000;
@@ -384,7 +405,7 @@ static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *block
                 const UChar *svc = (const UChar *)R.g.guest_IA - 2;
                 if (svc[0] != 0x0A) {
                     fprintf(stderr, "zvex: a system call not by SVC at 0x%lx\n", (unsigned long)svc);
-                    exit(3);
+                    die(3);
                 }
                 native_insn(svc, 2);
                 break;
@@ -400,11 +421,11 @@ static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *block
                         ((UChar *)R.g.guest_IA)[2], ((UChar *)R.g.guest_IA)[3], ((UChar *)R.g.guest_IA)[4],
                         ((UChar *)R.g.guest_IA)[5]);
                 if (memcheck) mc_backtrace();
-                exit(3);
+                die(3);
             default:
                 fprintf(stderr, "zvex: translation exit %lu at 0x%lx\n", (unsigned long)two[0],
                         (unsigned long)R.g.guest_IA);
-                exit(3);
+                die(3);
         }
     }
     return (long)R.g.guest_r3;
@@ -472,6 +493,8 @@ int main(int argc, char **argv) {
     }
     stack = malloc(STACK_SIZE);
     make_slot(tc);
+    ent_exit = ((const ULong *)(void *)exit)[1];
+    ent__exit = ((const ULong *)(void *)_exit)[1];
     tc_next = tc + 4096;
     ZVADDRS(cp);
     find_stubs();
@@ -496,6 +519,7 @@ int main(int argc, char **argv) {
         void *m = dlsym(h, "zvex_main");
         if (!m) { fprintf(stderr, "zvex: %s exports no zvex_main\n", argv[2]); return 2; }
         unsigned long blocks;
+        if (memcheck) mc_add_roots(((const ULong *)m)[0]);
         long st = run_desc((const ULong *)m, (ULong)(argc - 2), (ULong)(argv + 2), &blocks);
         fflush(stdout);
         fprintf(stderr, "zvex: %s exited %ld (%u translations, %lu blocks run, %lu services, %lu system instructions)\n",

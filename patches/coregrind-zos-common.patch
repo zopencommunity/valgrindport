@@ -1,0 +1,3916 @@
+diff --git a/coregrind/m_addrinfo.c b/coregrind/m_addrinfo.c
+index 6615bbc..7218af9 100644
+--- a/coregrind/m_addrinfo.c
++++ b/coregrind/m_addrinfo.c
+@@ -228,7 +228,7 @@ void VG_(describe_addr) ( DiEpoch ep, Addr a, /*OUT*/AddrInfo* ai )
+       if (tid != VG_INVALID_THREADID) {
+          /* Should be below stack pointer, as if it is >= SP, it
+             will have been described as StackPos_stacked above. */
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+          const NSegment *seg = VG_(am_find_nsegment) (a);
+          /* On linux we might be hitting madvise guard pages, bug 514297 */
+          if (seg->hasGuardPages && VG_(is_guarded)(a) ) {
+diff --git a/coregrind/m_aspacemgr/aspacemgr-common.c b/coregrind/m_aspacemgr/aspacemgr-common.c
+index 95473ff..a3ae909 100644
+--- a/coregrind/m_aspacemgr/aspacemgr-common.c
++++ b/coregrind/m_aspacemgr/aspacemgr-common.c
+@@ -156,7 +156,7 @@ SysRes VG_(am_do_mmap_NO_NOTIFY)( Addr start, SizeT length, UInt prot,
+                           prot, flags, fd, offset / 4096);
+ #  elif defined(VGP_amd64_linux) \
+         || defined(VGP_ppc64be_linux)  || defined(VGP_ppc64le_linux) \
+-        || defined(VGP_s390x_linux) || defined(VGP_mips32_linux) \
++        || (defined(VGP_s390x_linux) || defined(VGP_s390x_zos)) || defined(VGP_mips32_linux) \
+         || defined(VGP_mips64_linux) || defined(VGP_arm64_linux) \
+         || defined(VGP_riscv64_linux)
+    res = VG_(do_syscall6)(__NR_mmap, (UWord)start, length, 
+@@ -224,7 +224,7 @@ SysRes ML_(am_do_extend_mapping_NO_NOTIFY)(
+    /* Extend the mapping old_addr .. old_addr+old_len-1 to have length
+       new_len, WITHOUT moving it.  If it can't be extended in place,
+       fail. */
+-#  if defined(VGO_linux) || defined(VGO_solaris)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris)
+    return VG_(do_syscall5)(
+              __NR_mremap, 
+              old_addr, old_len, new_len, 
+@@ -245,7 +245,7 @@ SysRes ML_(am_do_relocate_nooverlap_mapping_NO_NOTIFY)(
+       location and with the new length.  Only needs to handle the case
+       where the two areas do not overlap, neither length is zero, and
+       all args are page aligned. */
+-#  if defined(VGO_linux) || defined(VGO_solaris)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris)
+    return VG_(do_syscall5)(
+              __NR_mremap, 
+              old_addr, old_len, new_len, 
+@@ -268,7 +268,7 @@ SysRes ML_(am_open) ( const HChar* pathname, Int flags, Int mode )
+    /* More recent Linux platforms have only __NR_openat and no __NR_open. */
+    SysRes res = VG_(do_syscall4)(__NR_openat,
+                                  VKI_AT_FDCWD, (UWord)pathname, flags, mode);
+-#  elif defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_freebsd)
++#  elif (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_freebsd)
+    SysRes res = VG_(do_syscall3)(__NR_open, (UWord)pathname, flags, mode);
+ #  elif defined(VGO_solaris)
+    SysRes res = VG_(do_syscall4)(__NR_openat, VKI_AT_FDCWD, (UWord)pathname,
+@@ -297,7 +297,7 @@ Int ML_(am_readlink)(const HChar* path, HChar* buf, UInt bufsiz)
+       || defined(VGP_riscv64_linux)
+    res = VG_(do_syscall4)(__NR_readlinkat, VKI_AT_FDCWD,
+                                            (UWord)path, (UWord)buf, bufsiz);
+-#  elif defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_freebsd)
++#  elif (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_freebsd)
+    res = VG_(do_syscall3)(__NR_readlink, (UWord)path, (UWord)buf, bufsiz);
+ #  elif defined(VGO_solaris)
+    res = VG_(do_syscall4)(__NR_readlinkat, VKI_AT_FDCWD, (UWord)path,
+@@ -310,7 +310,7 @@ Int ML_(am_readlink)(const HChar* path, HChar* buf, UInt bufsiz)
+ 
+ Int ML_(am_fcntl) ( Int fd, Int cmd, Addr arg )
+ {
+-#  if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd)
+ #  if defined(VGP_nanomips_linux)
+    SysRes res = VG_(do_syscall3)(__NR_fcntl64, fd, cmd, arg);
+ #  else
+@@ -336,9 +336,9 @@ Bool ML_(am_get_fd_d_i_m)( Int fd,
+                            /*OUT*/ULong* dev, 
+                            /*OUT*/ULong* ino, /*OUT*/UInt* mode )
+ {
+-#  if defined(VGO_linux) || defined(VGO_darwin)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin)
+    SysRes          res;
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    /* First try with statx. */
+    struct vki_statx bufx;
+    const char* file_name = "";
+@@ -352,7 +352,7 @@ Bool ML_(am_get_fd_d_i_m)( Int fd,
+    }
+ #  endif // VGO_linux only
+ 
+-#  if defined(VGO_linux) && defined(__NR_fstat64)
++#  if (defined(VGO_linux) || defined(VGO_zos)) && defined(__NR_fstat64)
+    /* fstat64 is second candidate as it can cope with minor and major device
+       numbers outside the 0-255 range and it works properly for x86
+       binaries on amd64 systems where fstat seems to be broken. */
+@@ -425,7 +425,7 @@ static Char filedesc_buf[M_FILEDESC_BUF];
+    
+ Bool ML_(am_resolve_filename) ( Int fd, /*OUT*/HChar* buf, Int nbuf )
+ {
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    Int i;
+    HChar tmp[64];    // large enough
+    for (i = 0; i < nbuf; i++) buf[i] = 0;
+diff --git a/coregrind/m_aspacemgr/priv_aspacemgr.h b/coregrind/m_aspacemgr/priv_aspacemgr.h
+index e64ae5e..87a3949 100644
+--- a/coregrind/m_aspacemgr/priv_aspacemgr.h
++++ b/coregrind/m_aspacemgr/priv_aspacemgr.h
+@@ -62,7 +62,7 @@
+ #include "pub_core_mach.h"       // macos support
+ #endif
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ #include "pub_core_libcfile.h"   // VG_(safe_fd)
+ #include "pub_core_mallocfree.h" // VG_(calloc)
+ #endif
+diff --git a/coregrind/m_coredump/coredump-elf.c b/coregrind/m_coredump/coredump-elf.c
+index ab584eb..5f14a04 100644
+--- a/coregrind/m_coredump/coredump-elf.c
++++ b/coregrind/m_coredump/coredump-elf.c
+@@ -26,7 +26,7 @@
+    The GNU General Public License is contained in the file COPYING.
+ */
+ 
+-#if defined(VGO_linux) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_freebsd)
+ 
+ #include "pub_core_basics.h"
+ #include "pub_core_vki.h"
+@@ -277,7 +277,7 @@ static void fill_prstatus(const ThreadState *tst,
+    prs->pr_sid = VG_(getpgrp)();
+ #endif
+    
+-#if defined(VGP_s390x_linux) || defined(VGP_riscv64_linux)
++#if (defined(VGP_s390x_linux) || defined(VGP_s390x_zos)) || defined(VGP_riscv64_linux)
+    /* prs->pr_reg has struct type. Need to take address. */
+    regs = (struct vki_user_regs_struct *)&(prs->pr_reg);
+ #elif defined(VGP_mips32_linux) || defined(VGP_mips64_linux) \
+@@ -447,7 +447,7 @@ static void fill_prstatus(const ThreadState *tst,
+    regs->pc       = arch->vex.guest_PC;
+    regs->pstate  = LibVEX_GuestARM64_get_nzcv( &arch->vex ); /* is this correct? */
+ 
+-#elif defined(VGP_s390x_linux)
++#elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+ #  define DO(n)  regs->gprs[n] = arch->vex.guest_r##n
+    DO(0);  DO(1);  DO(2);  DO(3);  DO(4);  DO(5);  DO(6);  DO(7);
+    DO(8);  DO(9);  DO(10); DO(11); DO(12); DO(13); DO(14); DO(15);
+@@ -709,7 +709,7 @@ static void fill_fpu(const ThreadState *tst, vki_elf_fpregset_t *fpu)
+     fpu->fpsr      = *(const __vki_u32*)arch->vex.guest_QCFLAG;
+     fpu->fpcr      = arch->vex.guest_FPCR;
+ 
+-#elif defined(VGP_s390x_linux)
++#elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    /* NOTE: The 16 FP registers map to the first 16 VSX registers. */
+ #  define DO(n)  fpu->fprs[n].ui = *(const Double*)(&arch->vex.guest_v##n.w64[0])
+    DO(0);  DO(1);  DO(2);  DO(3);  DO(4);  DO(5);  DO(6);  DO(7);
+@@ -1054,7 +1054,7 @@ void VG_(make_coredump)(ThreadId tid, const vki_siginfo_t *si, ULong max_size)
+    make_elf_coredump(tid, si, max_size);
+ }
+ 
+-#endif // defined(VGO_linux)
++#endif // (defined(VGO_linux) || defined(VGO_zos))
+ 
+ /*--------------------------------------------------------------------*/
+ /*--- end                                                          ---*/
+diff --git a/coregrind/m_debuginfo/d3basics.c b/coregrind/m_debuginfo/d3basics.c
+index 485213d..aa40819 100644
+--- a/coregrind/m_debuginfo/d3basics.c
++++ b/coregrind/m_debuginfo/d3basics.c
+@@ -543,7 +543,7 @@ static Bool get_Dwarf_Reg( /*OUT*/Addr* a, Word regno, const RegSummary* regs )
+ #  elif defined(VGP_arm_linux)
+    if (regno == 13) { *a = regs->sp; return True; }
+    if (regno == 11) { *a = regs->fp; return True; } 
+-#  elif defined(VGP_s390x_linux)
++#  elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    if (regno == 15) { *a = regs->sp; return True; }
+    if (regno == 11) { *a = regs->fp; return True; }
+ #  elif defined(VGP_mips32_linux) || defined(VGP_nanomips_linux)
+diff --git a/coregrind/m_debuginfo/debuginfo.c b/coregrind/m_debuginfo/debuginfo.c
+index 6f3c281..60ce004 100644
+--- a/coregrind/m_debuginfo/debuginfo.c
++++ b/coregrind/m_debuginfo/debuginfo.c
+@@ -57,7 +57,7 @@
+ #include "priv_tytypes.h"
+ #include "priv_storage.h"
+ #include "priv_readdwarf.h"
+-#if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd)
+ # include "priv_readelf.h"
+ # include "priv_readdwarf3.h"
+ #elif defined(VGO_darwin)
+@@ -837,7 +837,7 @@ void VG_(di_initialise) ( void )
+ /*---                                                        ---*/
+ /*--------------------------------------------------------------*/
+ 
+-#if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ /* Helper (indirect) for di_notify_ACHIEVE_ACCEPT_STATE */
+ static Bool overlaps_DebugInfoMappings ( const DebugInfoMapping* map1,
+@@ -988,7 +988,7 @@ static ULong di_notify_ACHIEVE_ACCEPT_STATE ( struct _DebugInfo* di )
+    truncate_DebugInfoMapping_overlaps( di, di->fsm.maps );
+ 
+    /* And acquire new info. */
+-#  if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd)
+    ok = ML_(read_elf_object)( di );
+    if (ok)
+       di->deferred = True;
+@@ -1313,7 +1313,7 @@ ULong VG_(di_notify_mmap)( Addr a, Bool allow_SkFileV, Int use_fd )
+         || defined(VGA_arm) || defined(VGA_arm64) || defined(VGA_riscv64)
+    is_rx_map = seg->hasR && seg->hasX && !seg->hasW;
+    is_rw_map = seg->hasR && seg->hasW && !seg->hasX;
+-#  elif defined(VGP_s390x_linux)
++#  elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    is_rx_map = seg->hasR && seg->hasX && !seg->hasW;
+    is_rw_map = seg->hasR && seg->hasW;
+ #  else
+@@ -1892,7 +1892,7 @@ void VG_(di_notify_pdb_debuginfo)( Int fd_obj, Addr avma_obj,
+    if (pdbname) ML_(dinfo_free)(pdbname);
+ }
+ 
+-#endif /* defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd) */
++#endif /* (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd) */
+ 
+ #if defined(VGO_darwin) && DARWIN_VERS >= DARWIN_11_00
+ // Special version of VG_(di_notify_mmap) specifically to read debug info from the DYLD Shared Cache (DSC)
+@@ -2562,7 +2562,7 @@ Vg_FnNameKind VG_(get_fnname_kind) ( const HChar* name )
+       return Vg_FnNameMain;
+ 
+    } else if (
+-#      if defined(VGO_linux)
++#      if (defined(VGO_linux) || defined(VGO_zos))
+        VG_STREQ("__libc_start_main",  name) ||  // glibc glibness
+        VG_STREQ("__libc_start_call_main",  name) ||  // glibc glibness
+        VG_STREQN(18, "__libc_start_main.", name) || // gcc optimization
+diff --git a/coregrind/m_debuginfo/priv_readpdb.h b/coregrind/m_debuginfo/priv_readpdb.h
+index 49f2429..c5476e2 100644
+--- a/coregrind/m_debuginfo/priv_readpdb.h
++++ b/coregrind/m_debuginfo/priv_readpdb.h
+@@ -30,7 +30,7 @@
+    The GNU General Public License is contained in the file COPYING.
+ */
+ 
+-#if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ #ifndef __PRIV_READPDB_H
+ #define __PRIV_READPDB_H
+@@ -57,7 +57,7 @@ HChar* ML_(find_name_of_pdb_file)( const HChar* pename );
+ 
+ #endif /* ndef __PRIV_READPDB_H */
+ 
+-#endif // defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#endif // (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ /*--------------------------------------------------------------------*/
+ /*--- end                                                          ---*/
+diff --git a/coregrind/m_debuginfo/readdwarf.c b/coregrind/m_debuginfo/readdwarf.c
+index 3b5c6be..796e7c1 100644
+--- a/coregrind/m_debuginfo/readdwarf.c
++++ b/coregrind/m_debuginfo/readdwarf.c
+@@ -27,7 +27,7 @@
+    The GNU General Public License is contained in the file COPYING.
+ */
+ 
+-#if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ #include "pub_core_basics.h"
+ #include "pub_core_debuginfo.h"
+@@ -2054,7 +2054,7 @@ void ML_(read_debuginfo_dwarf1) (
+ #  define FP_REG         6
+ #  define SP_REG         7
+ #  define RA_REG_DEFAULT 16
+-#elif defined(VGP_s390x_linux)
++#elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+ #  define FP_REG         11    // sometimes s390 has a frame pointer in r11
+ #  define SP_REG         15    // stack is always r15
+ #  define RA_REG_DEFAULT 14    // the return address is in r14
+@@ -2086,7 +2086,7 @@ void ML_(read_debuginfo_dwarf1) (
+ # define N_CFI_REGS 320
+ #elif defined(VGP_arm64_linux) || defined(VGP_arm64_freebsd)
+ # define N_CFI_REGS 128
+-#elif defined(VGP_s390x_linux)
++#elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+ # define N_CFI_REGS 66
+ #elif defined(VGP_riscv64_linux)
+ # define N_CFI_REGS 128
+@@ -2366,7 +2366,7 @@ static Bool summarise_context(/*OUT*/Addr* base,
+    *len = 0;
+    VG_(bzero_inline)(si_m, sizeof(*si_m));
+ 
+-#  if defined(VGP_s390x_linux)
++#  if (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    #define is_s390x_linux True
+ #  else
+    #define is_s390x_linux False
+@@ -4664,7 +4664,7 @@ void ML_(read_callframe_info_dwarf3)
+     return;
+ }
+ 
+-#endif // defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#endif // (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ /*--------------------------------------------------------------------*/
+ /*--- end                                                          ---*/
+diff --git a/coregrind/m_debuginfo/readdwarf3.c b/coregrind/m_debuginfo/readdwarf3.c
+index b67e41b..6e5d5f4 100644
+--- a/coregrind/m_debuginfo/readdwarf3.c
++++ b/coregrind/m_debuginfo/readdwarf3.c
+@@ -35,7 +35,7 @@
+    without prior written permission.
+ */
+ 
+-#if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ /* REFERENCE (without which this code will not make much sense):
+ 
+@@ -6328,7 +6328,7 @@ ML_(new_dwarf3_reader) (
+    TRACE_SYMTAB("\n");
+ #endif
+ 
+-#endif // defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#endif // (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ /*--------------------------------------------------------------------*/
+ /*--- end                                                          ---*/
+diff --git a/coregrind/m_debuginfo/readelf.c b/coregrind/m_debuginfo/readelf.c
+index 52965a1..59e56ac 100644
+--- a/coregrind/m_debuginfo/readelf.c
++++ b/coregrind/m_debuginfo/readelf.c
+@@ -27,7 +27,7 @@
+    The GNU General Public License is contained in the file COPYING.
+ */
+ 
+-#if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ #include "pub_core_basics.h"
+ #include "pub_core_vki.h"
+@@ -1370,7 +1370,7 @@ DiImage* open_debug_file( const HChar* name, const HChar* buildid, UInt crc,
+    return dimg;
+ }
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ /* Return the path of the debuginfod-find executable. */
+ static
+ const HChar* debuginfod_find_path( void )
+@@ -1599,7 +1599,7 @@ DiImage* find_debug_file( struct _DebugInfo* di,
+       ML_(dinfo_free)(objdir);
+    }
+ 
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    if (VG_(clo_enable_debuginfod) && dimg == NULL)
+       dimg = find_debug_file_debuginfod(objpath, &debugpath, buildid, crc, rel_ok);
+ #  endif
+@@ -1790,7 +1790,7 @@ static HChar* readlink_path (const HChar *path)
+     || defined(VGP_riscv64_linux)
+       res = VG_(do_syscall4)(__NR_readlinkat, VKI_AT_FDCWD,
+                                               (UWord)path, (UWord)buf, bufsiz);
+-#elif defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_freebsd)
++#elif (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_freebsd)
+       res = VG_(do_syscall3)(__NR_readlink, (UWord)path, (UWord)buf, bufsiz);
+ #elif defined(VGO_solaris)
+       res = VG_(do_syscall4)(__NR_readlinkat, VKI_AT_FDCWD, (UWord)path,
+@@ -2716,7 +2716,7 @@ Bool ML_(read_elf_object) ( struct _DebugInfo* di )
+ 
+       /* PLT is different on different platforms, it seems. */
+ #     if defined(VGP_x86_linux) || defined(VGP_amd64_linux) \
+-         || defined(VGP_arm_linux) || defined (VGP_s390x_linux) \
++         || defined(VGP_arm_linux) || (defined(VGP_s390x_linux) || defined(VGP_s390x_zos)) \
+          || defined(VGP_mips32_linux) || defined(VGP_mips64_linux) \
+          || defined(VGP_arm64_linux) || defined(VGP_nanomips_linux) \
+          || defined(VGP_riscv64_linux) \
+@@ -4006,7 +4006,7 @@ Bool ML_(check_elf_and_get_rw_loads) ( Int fd, const HChar* filename,
+ 
+ 
+ 
+-#endif // defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#endif // (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ /*--------------------------------------------------------------------*/
+ /*--- end                                                          ---*/
+diff --git a/coregrind/m_debuginfo/readpdb.c b/coregrind/m_debuginfo/readpdb.c
+index 9e29fef..49d6cd5 100644
+--- a/coregrind/m_debuginfo/readpdb.c
++++ b/coregrind/m_debuginfo/readpdb.c
+@@ -33,7 +33,7 @@
+    The GNU General Public License is contained in the file COPYING.
+ */
+ 
+-#if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ #include "pub_core_basics.h"
+ #include "pub_core_debuginfo.h"
+@@ -2599,7 +2599,7 @@ HChar* ML_(find_name_of_pdb_file)( const HChar* pename )
+    return res;
+ }
+ 
+-#endif // defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#endif // (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ /*--------------------------------------------------------------------*/
+ /*--- end                                                          ---*/
+diff --git a/coregrind/m_debuginfo/storage.c b/coregrind/m_debuginfo/storage.c
+index baaa608..6cf4070 100644
+--- a/coregrind/m_debuginfo/storage.c
++++ b/coregrind/m_debuginfo/storage.c
+@@ -1556,7 +1556,7 @@ Bool preferName ( const DebugInfo* di,
+    vlena = VG_(strlen)(a_name);
+    vlenb = VG_(strlen)(b_name);
+ 
+-#  if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd)
+ #    define VERSION_CHAR '@'
+ #  elif defined(VGO_darwin)
+ #    define VERSION_CHAR '$'
+diff --git a/coregrind/m_debuglog.c b/coregrind/m_debuglog.c
+index ca69624..f70da0e 100644
+--- a/coregrind/m_debuglog.c
++++ b/coregrind/m_debuglog.c
+@@ -393,7 +393,7 @@ static UInt local_sys_getpid ( void )
+    return __res;
+ }
+ 
+-#elif defined(VGP_s390x_linux)
++#elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+ 
+ static UInt local_sys_write_stderr ( const HChar* buf, Int n )
+ {
+@@ -756,6 +756,21 @@ static UInt local_sys_getpid ( void )
+    return res;
+ }
+ 
++#elif defined(VGP_s390x_zos)
++/* The core is an LE program on z/OS: LE's write and getpid are its
++   system calls (z/OS's callable services underneath). */
++#include <unistd.h>
++static UInt local_sys_write_stderr ( const HChar* buf, Int n )
++{
++   long r = write(2, buf, (size_t)n);
++   return r < 0 ? (UInt)-1 : (UInt)r;
++}
++
++static UInt local_sys_getpid ( void )
++{
++   return (UInt)getpid();
++}
++
+ #else
+ # error Unknown platform
+ #endif
+diff --git a/coregrind/m_extension/extension-main.c b/coregrind/m_extension/extension-main.c
+index 4a2d3e4..4d04449 100644
+--- a/coregrind/m_extension/extension-main.c
++++ b/coregrind/m_extension/extension-main.c
+@@ -38,7 +38,7 @@
+    complex to be expressed with dirty helpers.
+  */
+ 
+-#if defined(VGP_s390x_linux)
++#if (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+ 
+ /* --- This is the main function of this file. --- */
+ 
+diff --git a/coregrind/m_extension/extension-s390x.c b/coregrind/m_extension/extension-s390x.c
+index efb9b8c..ab7032b 100644
+--- a/coregrind/m_extension/extension-s390x.c
++++ b/coregrind/m_extension/extension-s390x.c
+@@ -27,7 +27,7 @@
+ 
+ /* Contributed by Andreas Arnez */
+ 
+-#if defined(VGP_s390x_linux)
++#if (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+ 
+ #include "libvex_s390x_common.h"
+ #include "priv_extension.h"
+diff --git a/coregrind/m_gdbserver/remote-utils.c b/coregrind/m_gdbserver/remote-utils.c
+index de0991c..3c78dc5 100644
+--- a/coregrind/m_gdbserver/remote-utils.c
++++ b/coregrind/m_gdbserver/remote-utils.c
+@@ -31,7 +31,7 @@
+ 
+ #include "server.h"
+ 
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+ #include <sys/prctl.h>
+ #  endif
+ 
+diff --git a/coregrind/m_libcassert.c b/coregrind/m_libcassert.c
+index e757aa5..a810168 100644
+--- a/coregrind/m_libcassert.c
++++ b/coregrind/m_libcassert.c
+@@ -160,7 +160,33 @@
+         (srP)->misc.ARM64.x29 = block[2];                 \
+         (srP)->misc.ARM64.x30 = block[3];                 \
+       }
+-#elif defined(VGP_s390x_linux)
++#elif defined(VGP_s390x_zos)
++   /* XPLINK: the stack pointer is R4 (biased by 2048), the return
++      address R7; HLASM syntax, as z/OS clang's assembler takes it */
++#  define GET_STARTREGS(srP)                              \
++      { ULong ia, sp, lr;                                 \
++        __asm__ __volatile__(                             \
++           " BASR %0,0\n"                                 \
++           " LGR %1,4\n"                                  \
++           " LGR %2,7\n"                                  \
++           : /* out */ "=&r" (ia), "=&r" (sp), "=&r" (lr)  \
++           : /* in */                                     \
++           : /* trash */ "memory"                         \
++        );                                                \
++        (srP)->r_pc = ia;                                 \
++        (srP)->r_sp = sp;                                 \
++        (srP)->misc.S390X.r_fp = sp;                      \
++        (srP)->misc.S390X.r_lr = lr;                      \
++        (srP)->misc.S390X.r_f0 = 0;                       \
++        (srP)->misc.S390X.r_f1 = 0;                       \
++        (srP)->misc.S390X.r_f2 = 0;                       \
++        (srP)->misc.S390X.r_f3 = 0;                       \
++        (srP)->misc.S390X.r_f4 = 0;                       \
++        (srP)->misc.S390X.r_f5 = 0;                       \
++        (srP)->misc.S390X.r_f6 = 0;                       \
++        (srP)->misc.S390X.r_f7 = 0;                       \
++      }
++#elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+ #  define GET_STARTREGS(srP)                              \
+       { ULong ia;                                         \
+         ULong block[11];                                  \
+@@ -328,7 +354,7 @@ static void exit_wrk( Int status, Bool gdbserver_call_allowed)
+ __attribute__ ((__noreturn__))
+ void VG_(exit_now)( Int status )
+ {
+-#if defined(VGO_linux)
++#if defined(VGO_linux) || defined(VGO_zos)
+    (void)VG_(do_syscall1)(__NR_exit_group, status );
+ #elif defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+    (void)VG_(do_syscall1)(__NR_exit, status );
+diff --git a/coregrind/m_libcfile.c b/coregrind/m_libcfile.c
+index 2c5914d..44d3b2d 100644
+--- a/coregrind/m_libcfile.c
++++ b/coregrind/m_libcfile.c
+@@ -93,7 +93,7 @@ static Char filedesc_buf[M_FILEDESC_BUF];
+    cannot be deduced. */
+ Bool VG_(resolve_filename) ( Int fd, const HChar** result )
+ {
+-#  if defined(VGO_linux) || defined(VGO_solaris)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_zos)
+    static HChar *buf = NULL;
+    static SizeT  bufsiz = 0;
+ 
+@@ -104,7 +104,7 @@ Bool VG_(resolve_filename) ( Int fd, const HChar** result )
+ 
+    HChar tmp[64];   // large enough
+    {
+-#     if defined(VGO_linux)
++#     if (defined(VGO_linux) || defined(VGO_zos))
+       VG_(sprintf)(tmp, "/proc/self/fd/%d", fd);
+ #     elif defined(VGO_solaris)
+       VG_(sprintf)(tmp, "/proc/self/path/%d", fd);
+@@ -269,7 +269,7 @@ SysRes VG_(mknod) ( const HChar* pathname, Int mode, UWord dev )
+    /* More recent Linux platforms have only __NR_mknodat and no __NR_mknod. */
+    SysRes res = VG_(do_syscall4)(__NR_mknodat,
+                                  VKI_AT_FDCWD, (UWord)pathname, mode, dev);
+-#  elif defined(VGO_linux) || defined(VGO_darwin)
++#  elif (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin)
+    SysRes res = VG_(do_syscall3)(__NR_mknod,
+                                  (UWord)pathname, mode, dev);
+ #  elif defined(VGO_freebsd)
+@@ -296,7 +296,7 @@ SysRes VG_(open) ( const HChar* pathname, Int flags, Int mode )
+    /* More recent Linux platforms have only __NR_openat and no __NR_open. */
+    SysRes res = VG_(do_syscall4)(__NR_openat,
+                                  VKI_AT_FDCWD, (UWord)pathname, flags, mode);
+-#  elif defined(VGO_linux) || defined(VGO_freebsd)
++#  elif (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_freebsd) || defined(VGO_zos)
+    SysRes res = VG_(do_syscall3)(__NR_open,
+                                  (UWord)pathname, flags, mode);
+ #  elif defined(VGO_darwin)
+@@ -324,7 +324,7 @@ Int VG_(fd_open) (const HChar* pathname, Int flags, Int mode)
+ void VG_(close) ( Int fd )
+ {
+    /* Hmm.  Return value is not checked.  That's uncool. */
+-#  if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_zos) || defined(VGO_freebsd) || defined(VGO_zos)
+    (void)VG_(do_syscall1)(__NR_close, fd);
+ #  elif defined(VGO_darwin)
+    (void)VG_(do_syscall1)(__NR_close_nocancel, fd);
+@@ -336,7 +336,7 @@ void VG_(close) ( Int fd )
+ Int VG_(read) ( Int fd, void* buf, Int count)
+ {
+    Int    ret;
+-#  if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_zos) || defined(VGO_freebsd) || defined(VGO_zos)
+    SysRes res = VG_(do_syscall3)(__NR_read, fd, (UWord)buf, count);
+ #  elif defined(VGO_darwin)
+    SysRes res = VG_(do_syscall3)(__NR_read_nocancel, fd, (UWord)buf, count);
+@@ -356,7 +356,7 @@ Int VG_(read) ( Int fd, void* buf, Int count)
+ Int VG_(write) ( Int fd, const void* buf, Int count)
+ {
+    Int    ret;
+-#  if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_zos) || defined(VGO_freebsd) || defined(VGO_zos)
+    SysRes res = VG_(do_syscall3)(__NR_write, fd, (UWord)buf, count);
+ #  elif defined(VGO_darwin)
+    SysRes res = VG_(do_syscall3)(__NR_write_nocancel, fd, (UWord)buf, count);
+@@ -390,7 +390,7 @@ Int VG_(pipe) ( Int fd[2] )
+       || defined(VGP_riscv64_linux)
+    SysRes res = VG_(do_syscall2)(__NR_pipe2, (UWord)fd, 0);
+    return sr_isError(res) ? -1 : 0;
+-#  elif defined(VGO_linux)
++#  elif (defined(VGO_linux) || defined(VGO_zos))
+    SysRes res = VG_(do_syscall1)(__NR_pipe, (UWord)fd);
+    return sr_isError(res) ? -1 : 0;
+ #  elif defined(VGO_freebsd)
+@@ -431,7 +431,7 @@ Int VG_(pipe) ( Int fd[2] )
+ 
+ Off64T VG_(lseek) ( Int fd, Off64T offset, Int whence )
+ {
+-#  if defined(VGO_linux) || defined(VGP_amd64_darwin) || defined(VGP_amd64_freebsd) || defined(VGP_arm64_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGP_amd64_darwin) || defined(VGP_amd64_freebsd) || defined(VGP_arm64_freebsd)
+ #  if defined(__NR__llseek)
+    Off64T result;
+    SysRes res = VG_(do_syscall5)(__NR__llseek, fd,
+@@ -514,7 +514,7 @@ SysRes VG_(stat) ( const HChar* file_name, struct vg_stat* vgbuf )
+    SysRes res;
+    VG_(memset)(vgbuf, 0, sizeof(*vgbuf));
+ 
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    /* On Linux, first try with statx. If that doesn't work out, fall back to
+       the stat64 or vanilla version. */
+    { struct vki_statx buf;
+@@ -528,7 +528,7 @@ SysRes VG_(stat) ( const HChar* file_name, struct vg_stat* vgbuf )
+      }
+    }
+ #  endif
+-#  if defined(VGO_linux) || defined(VGO_darwin)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin)
+    /* Try with stat64. This is the second candidate on Linux, and the first
+       one on Darwin. If that doesn't work out, fall back to vanilla version.
+     */
+@@ -602,7 +602,7 @@ Int VG_(fstat) ( Int fd, struct vg_stat* vgbuf )
+    SysRes res;
+    VG_(memset)(vgbuf, 0, sizeof(*vgbuf));
+ 
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    /* On Linux, first try with statx. If that doesn't work out, fall back to
+       the fstat64 or vanilla version. */
+    { struct vki_statx buf;
+@@ -617,7 +617,7 @@ Int VG_(fstat) ( Int fd, struct vg_stat* vgbuf )
+      }
+    }
+ #endif
+-#  if defined(VGO_linux) || defined(VGO_darwin)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin)
+    /* Try with fstat64. This is the second candidate on Linux, and the first
+       one on Darwin. If that doesn't work out, fall back to vanilla version.
+     */
+@@ -680,7 +680,7 @@ SysRes VG_(lstat) ( const HChar* file_name, struct vg_stat* vgbuf )
+    SysRes res;
+    VG_(memset)(vgbuf, 0, sizeof(*vgbuf));
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ 
+ struct vki_stat buf;
+ 
+@@ -742,7 +742,7 @@ Long VG_(fsize) ( Int fd )
+ SysRes VG_(getxattr) ( const HChar* file_name, const HChar* attr_name, Addr attr_value, SizeT attr_value_len )
+ {
+    SysRes res;
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    res = VG_(do_syscall4)(__NR_getxattr, (UWord)file_name, (UWord)attr_name,
+                           attr_value, attr_value_len);
+ #else
+@@ -761,7 +761,7 @@ Bool VG_(is_dir) ( const HChar* f )
+ 
+ SysRes VG_(dup) ( Int oldfd )
+ {
+-#  if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_freebsd)
+    return VG_(do_syscall1)(__NR_dup, oldfd);
+ #  elif defined(VGO_solaris)
+    return VG_(do_syscall3)(__NR_fcntl, oldfd, F_DUPFD, 0);
+@@ -784,7 +784,7 @@ SysRes VG_(dup2) ( Int oldfd, Int newfd )
+       return VG_(mk_SysRes_Success)(newfd);
+    }
+    return VG_(do_syscall3)(__NR_dup3, oldfd, newfd, 0);
+-#  elif defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_freebsd)
++#  elif (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_freebsd)
+    return VG_(do_syscall2)(__NR_dup2, oldfd, newfd);
+ #  elif defined(VGO_solaris)
+    return VG_(do_syscall3)(__NR_fcntl, oldfd, F_DUP2FD, newfd);
+@@ -796,7 +796,7 @@ SysRes VG_(dup2) ( Int oldfd, Int newfd )
+ /* Returns -1 on error. */
+ Int VG_(fcntl) ( Int fd, Int cmd, Addr arg )
+ {
+-#  if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_zos) || defined(VGO_freebsd) || defined(VGO_zos)
+ #  if defined(VGP_nanomips_linux)
+    SysRes res = VG_(do_syscall3)(__NR_fcntl64, fd, cmd, arg);
+ #  else
+@@ -822,7 +822,7 @@ Int VG_(rename) ( const HChar* old_name, const HChar* new_name )
+    SysRes res = VG_(do_syscall5)(__NR_renameat2, VKI_AT_FDCWD, (UWord)old_name,
+                                  VKI_AT_FDCWD, (UWord)new_name, 0);
+ 
+-#  elif defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_freebsd)
++#  elif (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_freebsd)
+    SysRes res = VG_(do_syscall2)(__NR_rename, (UWord)old_name, (UWord)new_name);
+ #  else
+ #    error "Unknown OS"
+@@ -836,7 +836,7 @@ Int VG_(unlink) ( const HChar* file_name )
+       || defined(VGP_riscv64_linux)
+    SysRes res = VG_(do_syscall2)(__NR_unlinkat, VKI_AT_FDCWD,
+                                                 (UWord)file_name);
+-#  elif defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_freebsd)
++#  elif (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_freebsd)
+    SysRes res = VG_(do_syscall1)(__NR_unlink, (UWord)file_name);
+ #  elif defined(VGO_solaris)
+    SysRes res = VG_(do_syscall3)(__NR_unlinkat, VKI_AT_FDCWD,
+@@ -858,7 +858,7 @@ static HChar *startup_wd;
+    changes. */
+ void VG_(record_startup_wd) ( void )
+ {
+-#  if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_zos) || defined(VGO_freebsd) || defined(VGO_zos)
+    /* Simple: just ask the kernel */
+    SysRes res;
+    SizeT szB = 0;
+@@ -866,7 +866,7 @@ void VG_(record_startup_wd) ( void )
+       szB += 500;
+       startup_wd = VG_(realloc)("startup_wd", startup_wd, szB);
+       VG_(memset)(startup_wd, 0, szB);
+-#   if defined(VGO_linux) || defined(VGO_solaris)
++#   if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_zos)
+       res = VG_(do_syscall2)(__NR_getcwd, (UWord)startup_wd, szB-1);
+ #   elif defined(VGO_freebsd)
+       res = VG_(do_syscall2)(__NR___getcwd, (UWord)startup_wd, szB-1);
+@@ -924,7 +924,7 @@ SysRes VG_(poll) (struct vki_pollfd *fds, Int nfds, Int timeout)
+                           (UWord)fds, nfds, 
+                           (UWord)(timeout >= 0 ? &timeout_ts : NULL),
+                           (UWord)NULL);
+-#  elif defined(VGO_linux)
++#  elif (defined(VGO_linux) || defined(VGO_zos))
+    res = VG_(do_syscall3)(__NR_poll, (UWord)fds, nfds, timeout);
+ #  elif defined(VGO_freebsd)
+    res = VG_(do_syscall3)(__NR_poll, (UWord)fds, nfds, timeout);
+@@ -962,7 +962,7 @@ SSizeT VG_(readlink) (const HChar* path, HChar* buf, SizeT bufsiz)
+       || defined(VGP_riscv64_linux)
+    res = VG_(do_syscall4)(__NR_readlinkat, VKI_AT_FDCWD,
+                                            (UWord)path, (UWord)buf, bufsiz);
+-#  elif defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_freebsd)
++#  elif (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_freebsd)
+    res = VG_(do_syscall3)(__NR_readlink, (UWord)path, (UWord)buf, bufsiz);
+ #  elif defined(VGO_solaris)
+    res = VG_(do_syscall4)(__NR_readlinkat, VKI_AT_FDCWD, (UWord)path,
+@@ -973,7 +973,7 @@ SSizeT VG_(readlink) (const HChar* path, HChar* buf, SizeT bufsiz)
+    return sr_isError(res) ? -1 : sr_Res(res);
+ }
+ 
+-#if defined(VGO_linux) || defined(VGO_solaris)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_zos)
+ Int VG_(getdents64) (Int fd, struct vki_dirent64 *dirp, UInt count)
+ {
+    SysRes res;
+@@ -1025,7 +1025,7 @@ Int VG_(getdents64) (Int fd, struct vki_dirent64 *dirp, UInt count)
+    nonzero otherwise. */
+ Int VG_(access) ( const HChar* path, Bool irusr, Bool iwusr, Bool ixusr )
+ {
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    /* Very annoyingly, I cannot find any definition for R_OK et al in
+       the kernel interfaces.  Therefore I reluctantly resort to
+       hardwiring in these magic numbers that I determined by
+@@ -1041,7 +1041,7 @@ Int VG_(access) ( const HChar* path, Bool irusr, Bool iwusr, Bool ixusr )
+ #  if defined(VGP_arm64_linux) || defined(VGP_nanomips_linux) \
+       || defined(VGP_riscv64_linux)
+    SysRes res = VG_(do_syscall3)(__NR_faccessat, VKI_AT_FDCWD, (UWord)path, w);
+-#  elif defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_freebsd)
++#  elif (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_freebsd)
+    SysRes res = VG_(do_syscall2)(__NR_access, (UWord)path, w);
+ #  elif defined(VGO_solaris)
+    SysRes res = VG_(do_syscall4)(__NR_faccessat, VKI_AT_FDCWD, (UWord)path,
+@@ -1051,7 +1051,7 @@ Int VG_(access) ( const HChar* path, Bool irusr, Bool iwusr, Bool ixusr )
+ #  endif
+    return sr_isError(res) ? 1 : 0;   
+ 
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+ #  undef VKI_R_OK
+ #  undef VKI_W_OK
+ #  undef VKI_X_OK
+@@ -1183,7 +1183,7 @@ SysRes VG_(pread) ( Int fd, void* buf, Int count, OffT offset )
+    res = VG_(do_syscall6)(__NR_pread64, fd, (UWord)buf, count, 
+                           0, 0, offset);
+    return res;
+-#  elif defined(VGP_amd64_linux) || defined(VGP_s390x_linux) \
++#  elif defined(VGP_amd64_linux) || (defined(VGP_s390x_linux) || defined(VGP_s390x_zos)) \
+       || defined(VGP_ppc64be_linux)  || defined(VGP_ppc64le_linux) \
+       || defined(VGP_mips64_linux) || defined(VGP_arm64_linux) \
+       || defined(VGP_riscv64_linux)
+@@ -1349,7 +1349,7 @@ UShort VG_(ntohs) ( UShort x )
+ */
+ Int VG_(connect_via_socket)( const HChar* str )
+ {
+-#  if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+    Int sd, res;
+    struct vki_sockaddr_in servAddr;
+    UInt   ip   = 0;
+@@ -1440,7 +1440,7 @@ Int VG_(socket) ( Int domain, Int type, Int protocol )
+ {
+ #  if defined(VGP_x86_linux) || defined(VGP_ppc32_linux) \
+       || defined(VGP_ppc64be_linux) || defined(VGP_ppc64le_linux) \
+-      || defined(VGP_s390x_linux)
++      || (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    SysRes res;
+    UWord  args[3];
+    args[0] = domain;
+@@ -1495,7 +1495,7 @@ Int my_connect ( Int sockfd, struct vki_sockaddr_in* serv_addr, Int addrlen )
+ {
+ #  if defined(VGP_x86_linux) || defined(VGP_ppc32_linux) \
+       || defined(VGP_ppc64be_linux) || defined(VGP_ppc64le_linux) \
+-      || defined(VGP_s390x_linux)
++      || (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    SysRes res;
+    UWord  args[3];
+    args[0] = sockfd;
+@@ -1542,7 +1542,7 @@ Int VG_(write_socket)( Int sd, const void *msg, Int count )
+ 
+ #  if defined(VGP_x86_linux) || defined(VGP_ppc32_linux) \
+       || defined(VGP_ppc64be_linux) || defined(VGP_ppc64le_linux) \
+-      || defined(VGP_s390x_linux)
++      || (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    SysRes res;
+    UWord  args[4];
+    args[0] = sd;
+@@ -1580,7 +1580,7 @@ Int VG_(getsockname) ( Int sd, struct vki_sockaddr *name, Int *namelen)
+ {
+ #  if defined(VGP_x86_linux) || defined(VGP_ppc32_linux) \
+       || defined(VGP_ppc64be_linux) || defined(VGP_ppc64le_linux) \
+-      || defined(VGP_s390x_linux) \
++      || (defined(VGP_s390x_linux) || defined(VGP_s390x_zos)) \
+       || defined(VGP_mips32_linux)
+    SysRes res;
+    UWord  args[3];
+@@ -1620,7 +1620,7 @@ Int VG_(getpeername) ( Int sd, struct vki_sockaddr *name, Int *namelen)
+ {
+ #  if defined(VGP_x86_linux) || defined(VGP_ppc32_linux) \
+       || defined(VGP_ppc64be_linux) || defined(VGP_ppc64le_linux) \
+-      || defined(VGP_s390x_linux) \
++      || (defined(VGP_s390x_linux) || defined(VGP_s390x_zos)) \
+       || defined(VGP_mips32_linux)
+    SysRes res;
+    UWord  args[3];
+@@ -1661,7 +1661,7 @@ Int VG_(getsockopt) ( Int sd, Int level, Int optname, void *optval,
+ {
+ #  if defined(VGP_x86_linux) || defined(VGP_ppc32_linux) \
+       || defined(VGP_ppc64be_linux) || defined(VGP_ppc64le_linux) \
+-      || defined(VGP_s390x_linux)
++      || (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    SysRes res;
+    UWord  args[5];
+    args[0] = sd;
+@@ -1706,7 +1706,7 @@ Int VG_(setsockopt) ( Int sd, Int level, Int optname, void *optval,
+ {
+ #  if defined(VGP_x86_linux) || defined(VGP_ppc32_linux) \
+       || defined(VGP_ppc64be_linux) || defined(VGP_ppc64le_linux) \
+-      || defined(VGP_s390x_linux)
++      || (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    SysRes res;
+    UWord  args[5];
+    args[0] = sd;
+@@ -1881,7 +1881,7 @@ Bool VG_(realpath)(const HChar *path, HChar *resolved)
+          resolved_name += 2;
+       }
+       HChar wd[VKI_PATH_MAX];
+-#if defined(VGO_linux) || defined(VGO_solaris)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_zos)
+       res = VG_(do_syscall2)(__NR_getcwd, (UWord)wd, VKI_PATH_MAX);
+ #elif defined(VGO_freebsd)
+       res = VG_(do_syscall2)(__NR___getcwd, (UWord)wd, VKI_PATH_MAX);
+diff --git a/coregrind/m_libcprint.c b/coregrind/m_libcprint.c
+index ca3962b..594ffd4 100644
+--- a/coregrind/m_libcprint.c
++++ b/coregrind/m_libcprint.c
+@@ -252,7 +252,7 @@ void VG_(print_preamble)(Bool logging_to_fd)
+       VG_(umsg)("\n");
+ 
+    if (VG_(clo_verbosity) > 1) {
+-# if defined(VGO_linux)
++# if (defined(VGO_linux) || defined(VGO_zos))
+       SysRes fd;
+ # endif
+       VexArch vex_arch;
+@@ -266,7 +266,7 @@ void VG_(print_preamble)(Bool logging_to_fd)
+                      *(HChar **) VG_(indexXA)( VG_(args_for_valgrind), i));
+       }
+ 
+-# if defined(VGO_linux)
++# if (defined(VGO_linux) || defined(VGO_zos))
+       VG_(message)(Vg_DebugMsg, "Contents of /proc/version:\n");
+       fd = VG_(open)("/proc/version", VKI_O_RDONLY, 0);
+       if (sr_isError(fd)) {
+@@ -1190,7 +1190,7 @@ void VG_(err_config_error) ( const HChar* format, ... )
+    VG_(sr_as_string)()
+    ------------------------------------------------------------------ */
+ 
+-#if defined(VGO_linux) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_freebsd) || defined(VGO_zos)
+ // FIXME: Does this function need to be adjusted for MIPS's _valEx ?
+ const HChar *VG_(sr_as_string) ( SysRes sr )
+ {
+diff --git a/coregrind/m_libcproc.c b/coregrind/m_libcproc.c
+index 4c4b96e..59275ea 100644
+--- a/coregrind/m_libcproc.c
++++ b/coregrind/m_libcproc.c
+@@ -67,7 +67,7 @@ HChar** VG_(client_envp) = NULL;
+ const HChar *VG_(libdir) = VG_LIBDIR;
+ 
+ const HChar *VG_(LD_PRELOAD_var_name) =
+-#if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_zos) || defined(VGO_freebsd) || defined(VGO_zos)
+    "LD_PRELOAD";
+ #elif defined(VGO_darwin)
+    "DYLD_INSERT_LIBRARIES";
+@@ -348,7 +348,7 @@ void VG_(client_cmd_and_args)(HChar *buffer, SizeT buf_size)
+ 
+ Int VG_(waitpid)(Int pid, Int *status, Int options)
+ {
+-#  if defined(VGO_linux) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_freebsd) || defined(VGO_zos)
+    SysRes res = VG_(do_syscall4)(__NR_wait4,
+                                  pid, (UWord)status, options, 0);
+    return sr_isError(res) ? -1 : sr_Res(res);
+@@ -663,7 +663,7 @@ Int VG_(prctl) (Int option,
+                 ULong arg2, ULong arg3, ULong arg4, ULong arg5)
+ {
+    SysRes res = VG_(mk_SysRes_Error)(VKI_ENOSYS);
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    /* res = prctl( option, arg2, arg3, arg4, arg5 ); */
+    res = VG_(do_syscall5)(__NR_prctl, (UWord) option,
+                           (UWord) arg2, (UWord) arg3, (UWord) arg4,
+@@ -679,7 +679,7 @@ Int VG_(prctl) (Int option,
+ 
+ Int VG_(gettid)(void)
+ {
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    SysRes res = VG_(do_syscall0)(__NR_gettid);
+ 
+    if (sr_isError(res) && sr_Res(res) == VKI_ENOSYS) {
+@@ -757,7 +757,7 @@ Int VG_(getpgrp) ( void )
+ #  if defined(VGP_arm64_linux) || defined(VGP_nanomips_linux) \
+       || defined(VGP_riscv64_linux)
+    return sr_Res( VG_(do_syscall1)(__NR_getpgid, 0) );
+-#  elif defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_freebsd)
++#  elif (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_freebsd)
+    return sr_Res( VG_(do_syscall0)(__NR_getpgrp) );
+ #  elif defined(VGO_solaris)
+    /* Uses the shared pgrpsys syscall, 0 for the getpgrp variant. */
+@@ -770,7 +770,7 @@ Int VG_(getpgrp) ( void )
+ Int VG_(getppid) ( void )
+ {
+    /* ASSUMES SYSCALL ALWAYS SUCCEEDS */
+-#  if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_freebsd)
+    return sr_Res( VG_(do_syscall0)(__NR_getppid) );
+ #  elif defined(VGO_solaris)
+    /* Uses the shared getpid/getppid syscall, val2 contains a parent pid. */
+@@ -783,7 +783,7 @@ Int VG_(getppid) ( void )
+ Int VG_(geteuid) ( void )
+ {
+    /* ASSUMES SYSCALL ALWAYS SUCCEEDS */
+-#  if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_freebsd)
+    {
+ #     if defined(__NR_geteuid32)
+       // We use the 32-bit version if it's supported.  Otherwise, IDs greater
+@@ -804,7 +804,7 @@ Int VG_(geteuid) ( void )
+ 
+ Int VG_(getegid) ( void )
+ {
+-#  if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_freebsd)
+    /* ASSUMES SYSCALL ALWAYS SUCCEEDS */
+ #    if defined(__NR_getegid32)
+    // We use the 32-bit version if it's supported.  Otherwise, IDs greater
+@@ -849,7 +849,7 @@ Int VG_(getgroups)( Int size, UInt* list )
+ 
+ #  elif defined(VGP_amd64_linux) || defined(VGP_arm_linux) \
+         || defined(VGP_ppc64be_linux) || defined(VGP_ppc64le_linux)  \
+-        || defined(VGO_darwin) || defined(VGP_s390x_linux)    \
++        || defined(VGO_darwin) || (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))    \
+         || defined(VGP_mips32_linux) || defined(VGP_arm64_linux) \
+         || defined(VGO_solaris) || defined(VGP_nanomips_linux) \
+         || defined(VGP_riscv64_linux) || defined(VGO_freebsd)
+@@ -871,7 +871,7 @@ Int VG_(getgroups)( Int size, UInt* list )
+ Int VG_(ptrace) ( Int request, Int pid, void *addr, void *data )
+ {
+    SysRes res;
+-#  if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_freebsd)
+    res = VG_(do_syscall4)(__NR_ptrace, request, pid, (UWord)addr, (UWord)data);
+ #  elif defined(VGO_solaris)
+    /* There is no ptrace syscall on Solaris.  Such requests has to be
+@@ -963,7 +963,7 @@ Int VG_(fork) ( void )
+    register_sigchld_ignore(sr_Res(res), fds);
+    return sr_Res(res);
+ 
+-#  elif defined(VGO_linux) || defined(VGO_freebsd)
++#  elif (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_freebsd) || defined(VGO_zos)
+    SysRes res;
+    res = VG_(do_syscall0)(__NR_fork);
+    if (sr_isError(res))
+@@ -1019,7 +1019,7 @@ UInt VG_(read_millisecond_timer) ( void )
+    static ULong base = 0;
+    ULong  now;
+ 
+-#  if defined(VGO_linux) || defined(VGO_solaris)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_zos)
+    { SysRes res;
+      struct vki_timespec ts_now;
+      res = VG_(do_syscall2)(__NR_clock_gettime, VKI_CLOCK_MONOTONIC,
+@@ -1074,7 +1074,7 @@ UInt VG_(read_millisecond_timer) ( void )
+    return (now - base) / 1000;
+ }
+ 
+-#  if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_zos) || defined(VGO_freebsd) || defined(VGO_zos)
+ void VG_(clock_gettime) ( struct vki_timespec *ts, vki_clockid_t clk_id )
+ {
+     SysRes res;
+@@ -1105,7 +1105,7 @@ Int VG_(gettimeofday)(struct vki_timeval *tv, struct vki_timezone *tz)
+ UInt VG_(get_user_milliseconds)(void)
+ {
+    UInt res = 0;
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    {
+       struct vki_rusage ru;
+       VG_(memset)(&ru, 0, sizeof(ru));
+diff --git a/coregrind/m_libcsignal.c b/coregrind/m_libcsignal.c
+index d28b0b9..780e45d 100644
+--- a/coregrind/m_libcsignal.c
++++ b/coregrind/m_libcsignal.c
+@@ -215,7 +215,7 @@ void VG_(sigcomplementset)( vki_sigset_t* dst, const vki_sigset_t* src )
+ */
+ Int VG_(sigprocmask)( Int how, const vki_sigset_t* set, vki_sigset_t* oldset)
+ {
+-#  if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_zos) || defined(VGO_freebsd) || defined(VGO_zos)
+ #  if defined(__NR_rt_sigprocmask)
+    SysRes res = VG_(do_syscall4)(__NR_rt_sigprocmask, 
+                                  how, (UWord)set, (UWord)oldset, 
+@@ -270,7 +270,7 @@ Int VG_(sigaction) ( Int signum,
+                      const vki_sigaction_toK_t* act,  
+                      vki_sigaction_fromK_t* oldact)
+ {
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    /* Normal case: vki_sigaction_toK_t and vki_sigaction_fromK_t are
+       identical types. */
+    SysRes res = VG_(do_syscall4)(__NR_rt_sigaction,
+@@ -352,7 +352,7 @@ void
+ VG_(convert_sigaction_fromK_to_toK)( const vki_sigaction_fromK_t* fromK,
+                                      /*OUT*/vki_sigaction_toK_t* toK )
+ {
+-#  if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_zos) || defined(VGO_freebsd) || defined(VGO_zos)
+    *toK = *fromK;
+ #  elif defined(VGO_darwin)
+    toK->ksa_handler = fromK->ksa_handler;
+@@ -367,7 +367,7 @@ VG_(convert_sigaction_fromK_to_toK)( const vki_sigaction_fromK_t* fromK,
+ 
+ Int VG_(kill)( Int pid, Int signo )
+ {
+-#  if defined(VGO_linux) || defined(VGO_solaris)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_zos)
+    SysRes res = VG_(do_syscall2)(__NR_kill, pid, signo);
+ #  elif defined(VGO_darwin) || defined(VGO_freebsd)
+    SysRes res = VG_(do_syscall3)(__NR_kill,
+@@ -438,7 +438,7 @@ Int VG_(tkill)( Int lwpid, Int signo )
+ 
+ /* ---------- sigtimedwait_zero: Linux ----------- */
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ Int VG_(sigtimedwait_zero)( const vki_sigset_t *set,
+                             vki_siginfo_t *info )
+ {
+diff --git a/coregrind/m_machine.c b/coregrind/m_machine.c
+index 15227ef..4d8b92e 100644
+--- a/coregrind/m_machine.c
++++ b/coregrind/m_machine.c
+@@ -2403,7 +2403,7 @@ void* VG_(fnptr_to_fnentry)( void* f )
+ #  if defined(VGP_x86_linux) || defined(VGP_amd64_linux)  \
+       || defined(VGP_arm_linux) || defined(VGO_darwin) || defined(VGO_freebsd) \
+       || defined(VGP_ppc32_linux) || defined(VGP_ppc64le_linux) \
+-      || defined(VGP_s390x_linux) || defined(VGP_mips32_linux) \
++      || (defined(VGP_s390x_linux) || defined(VGP_s390x_zos)) || defined(VGP_mips32_linux) \
+       || defined(VGP_mips64_linux) || defined(VGP_arm64_linux) \
+       || defined(VGP_x86_solaris) || defined(VGP_amd64_solaris) \
+       || defined(VGP_nanomips_linux) || defined(VGP_riscv64_linux)
+diff --git a/coregrind/m_mallocfree.c b/coregrind/m_mallocfree.c
+index 3a08520..80ccec2 100644
+--- a/coregrind/m_mallocfree.c
++++ b/coregrind/m_mallocfree.c
+@@ -2372,7 +2372,7 @@ SizeT VG_(arena_malloc_usable_size) ( ArenaId aid, void* ptr )
+    return get_pszB(a, b);
+ }
+ 
+-#if defined(VGO_linux) || defined(VGO_solaris)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris)
+ 
+ // Implementation of mallinfo(). There is no recent standard that defines
+ // the behavior of mallinfo(). The meaning of the fields in struct mallinfo
+@@ -2435,7 +2435,7 @@ void VG_(mallinfo) ( ThreadId tid, struct vg_mallinfo* mi )
+ }
+ #endif
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ // The aforementioned older function, mallinfo(), is deprecated since the type
+ // used for the fields is too small.
+ void VG_(mallinfo2) ( ThreadId tid, struct vg_mallinfo2* mi )
+diff --git a/coregrind/m_options.c b/coregrind/m_options.c
+index 5373cbf..393b612 100644
+--- a/coregrind/m_options.c
++++ b/coregrind/m_options.c
+@@ -168,7 +168,7 @@ VgXTMemory VG_(clo_xtree_memory) =  Vg_XTMemory_None;
+ const HChar* VG_(clo_xtree_memory_file) = "xtmemory.kcg.%p";
+ Bool VG_(clo_xtree_compress_strings) = True;
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ Bool VG_(clo_enable_debuginfod) = True;
+ #endif
+ Int    VG_(clo_dump_error)     = 0;
+@@ -188,7 +188,7 @@ Bool   VG_(clo_keep_debuginfo) = False;
+ Bool   VG_(clo_show_emwarns)   = False;
+ Word   VG_(clo_max_stackframe) = 2000000;
+ UInt   VG_(clo_max_threads)    = MAX_THREADS_DEFAULT;
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ UInt   VG_(clo_max_guard_pages) = MAX_GUARDS_DEFAULT;
+ #endif
+ Word   VG_(clo_main_stacksize) = 0; /* use client's rlimit.stack */
+diff --git a/coregrind/m_redir.c b/coregrind/m_redir.c
+index 0c43731..b54afc7 100644
+--- a/coregrind/m_redir.c
++++ b/coregrind/m_redir.c
+@@ -419,7 +419,7 @@ void VG_(redir_notify_new_DebugInfo)( DebugInfo* newdi )
+    newdi_soname = VG_(DebugInfo_get_soname)(newdi);
+    vg_assert(newdi_soname != NULL);
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    /* libc is special, because it contains some of the core redirects.
+       Make sure it is fully loaded.  */
+    /* If ever it is needed on other platforms
+@@ -518,7 +518,7 @@ void VG_(redir_notify_new_DebugInfo)( DebugInfo* newdi )
+ 
+    specList = NULL; /* the spec list we're building up */
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    dehacktivate_pthread_stack_cache_var_search = 
+       SimHintiS(SimHint_no_nptl_pthread_stackcache, VG_(clo_sim_hints))
+       && (0 == VG_(strcmp)(newdi_soname, pthread_soname) ||
+@@ -693,7 +693,7 @@ void VG_(redir_notify_new_DebugInfo)( DebugInfo* newdi )
+       }
+       free_symname_array(names_init, &twoslots[0]);
+    }
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    if (dehacktivate_pthread_stack_cache_var_search) {
+       VG_(message)(Vg_DebugMsg,
+                    "WARNING: could not find symbol for var %s in %s\n",
+@@ -1271,7 +1271,7 @@ Addr VG_(redir_do_lookup) ( Addr orig, Bool* isWrap )
+    Considers various VG_U_LD* entries from pub_tool_redir.h. */
+ Bool VG_(is_soname_ld_so) (const HChar *soname)
+ {
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    if (VG_STREQ(soname, VG_U_LD_LINUX_SO_3))         return True;
+    if (VG_STREQ(soname, VG_U_LD_LINUX_SO_2))         return True;
+    if (VG_STREQ(soname, VG_U_LD_LINUX_X86_64_SO_2))  return True;
+@@ -1667,7 +1667,7 @@ void VG_(redir_initialise) ( void )
+ #     endif
+    }
+ 
+-#  elif defined(VGP_s390x_linux)
++#  elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    if (0==VG_(strcmp)("Memcheck", VG_(details).name)) {
+       // added in rsponse to BZ 327943
+       add_hardwired_spec("ld64.so.1", "index",
+diff --git a/coregrind/m_replacemalloc/replacemalloc_core.c b/coregrind/m_replacemalloc/replacemalloc_core.c
+index 2bef110..39b91ce 100644
+--- a/coregrind/m_replacemalloc/replacemalloc_core.c
++++ b/coregrind/m_replacemalloc/replacemalloc_core.c
+@@ -45,7 +45,7 @@
+ 
+ /* DEBUG: print malloc details?  default: NO */
+ Bool VG_(clo_trace_malloc)  = False;
+-#if defined(VGO_linux) && !defined(MUSL_LIBC)
++#if (defined(VGO_linux) || defined(VGO_zos)) && !defined(MUSL_LIBC)
+ Bool   VG_(clo_realloc_zero_bytes_frees) = True;
+ #else
+ Bool   VG_(clo_realloc_zero_bytes_frees) = False;
+diff --git a/coregrind/m_scheduler/scheduler.c b/coregrind/m_scheduler/scheduler.c
+index 88f0c58..22da6b0 100644
+--- a/coregrind/m_scheduler/scheduler.c
++++ b/coregrind/m_scheduler/scheduler.c
+@@ -516,7 +516,7 @@ void VG_(vg_yield)(void)
+    /* 
+       Tell the kernel we're yielding.
+     */
+-#  if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_freebsd)
+    VG_(do_syscall0)(__NR_sched_yield);
+ #  elif defined(VGO_solaris)
+    VG_(do_syscall0)(__NR_yield);
+@@ -556,7 +556,7 @@ static void os_state_clear(ThreadState *tst)
+    tst->os_state.lwpid       = 0;
+    tst->os_state.threadgroup = 0;
+    tst->os_state.stk_id = NULL_STK_ID;
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    /* no other fields to clear */
+ #  elif defined(VGO_freebsd)
+    /* no other fields to clear */
+@@ -2167,10 +2167,10 @@ void do_client_request ( ThreadId tid )
+ 	 info->tl___builtin_vec_delete = VG_(tdict).tool___builtin_vec_delete;
+ 	 info->tl___builtin_vec_delete_aligned = VG_(tdict).tool___builtin_vec_delete_aligned;
+ 	 info->tl_malloc_usable_size   = VG_(tdict).tool_malloc_usable_size;
+-#if defined(VGO_linux) || defined(VGO_solaris)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris)
+ 	 info->mallinfo                = VG_(mallinfo);
+ #endif
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ 	 info->mallinfo2               = VG_(mallinfo2);
+ #endif
+ 	 info->clo_trace_malloc        = VG_(clo_trace_malloc);
+diff --git a/coregrind/m_sigframe/sigframe-common.c b/coregrind/m_sigframe/sigframe-common.c
+index 628a032..05abb91 100644
+--- a/coregrind/m_sigframe/sigframe-common.c
++++ b/coregrind/m_sigframe/sigframe-common.c
+@@ -47,7 +47,7 @@ static void track_frame_memory ( Addr addr, SizeT size, ThreadId tid )
+    VG_TRACK( new_mem_stack_signal, addr - VG_STACK_REDZONE_SZB, size, tid );
+ }
+ 
+-#if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ /* Extend the stack segment downwards if needed so as to ensure the
+    new signal frames are mapped to something.  Return a Bool
+diff --git a/coregrind/m_signals.c b/coregrind/m_signals.c
+index 17069df..f859a4a 100644
+--- a/coregrind/m_signals.c
++++ b/coregrind/m_signals.c
+@@ -565,7 +565,7 @@ VgHashTable *ht_sigchld_ignore = NULL;
+         (srP)->misc.ARM64.x30 = (uc)->uc_mcontext.mc_gpregs.gp_lr; \
+       }
+ 
+-#elif defined(VGP_s390x_linux)
++#elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+ 
+ #  define VG_UCONTEXT_INSTR_PTR(uc)       ((uc)->uc_mcontext.regs.psw.addr)
+ #  define VG_UCONTEXT_STACK_PTR(uc)       ((uc)->uc_mcontext.regs.gprs[15])
+@@ -693,7 +693,7 @@ VgHashTable *ht_sigchld_ignore = NULL;
+ 
+ /* These macros allow use of uniform names when working with
+    both the Linux and Darwin vki definitions. */
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ #  define VKI_SIGINFO_si_addr  _sifields._sigfault._addr
+ #  define VKI_SIGINFO_si_pid   _sifields._kill._pid
+ #elif defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+@@ -1052,7 +1052,7 @@ extern void my_sigreturn(void);
+    "    movq $" VG_STRINGIFY(__NR_darwin_fake_sigreturn) ",%rax\n" \
+    "    syscall\n"
+ 
+-#elif defined(VGP_s390x_linux)
++#elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+ #  define _MY_SIGRETURN(name) \
+    ".text\n" \
+    ".globl my_sigreturn\n" \
+@@ -1731,7 +1731,7 @@ void VG_(kill_self)(Int sigNo)
+ // pass in some other details that can help when si_code is unreliable.
+ static Bool is_signal_from_kernel(ThreadId tid, int signum, int si_code)
+ {
+-#  if defined(VGO_linux) || defined(VGO_solaris)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris)
+    // On Linux, SI_USER is zero, negative values are from the user, positive
+    // values are from the kernel.  There are SI_FROMUSER and SI_FROMKERNEL
+    // macros but we don't use them here because other platforms don't have
+@@ -1866,7 +1866,7 @@ static void default_action(const vki_siginfo_t *info, ThreadId tid)
+    if (!terminate)
+       return;			/* nothing to do */
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    if (terminate && (tst->ptrace & VKI_PT_PTRACED)
+        && (sigNo != VKI_SIGKILL)) {
+       VG_(kill)(VG_(getpid)(), VKI_SIGSTOP);
+@@ -2006,7 +2006,7 @@ static void default_action(const vki_siginfo_t *info, ThreadId tid)
+          likely cause a segfault. */
+       if (VG_(is_valid_tid)(tid)) {
+          Word first_ip_delta = 0;
+-#if defined(VGO_linux) || defined(VGO_solaris)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris)
+          /* Make sure that the address stored in the stack pointer is 
+             located in a mapped page. That is not necessarily so. E.g.
+             consider the scenario where the stack pointer was decreased
+@@ -2113,7 +2113,7 @@ static void deliver_signal ( ThreadId tid, const vki_siginfo_t *info,
+    void			*handler_fn;
+    ThreadState		*tst = VG_(get_ThreadState)(tid);
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    /* If this signal is SIGCHLD and it came from a process which valgrind
+       created for some internal use, then it should not be delivered to
+       the client.  */
+@@ -2458,7 +2458,7 @@ static vki_siginfo_t *next_queued(ThreadId tid, const vki_sigset_t *set)
+ 
+ static int sanitize_si_code(int si_code)
+ {
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    /* The linux kernel uses the top 16 bits of si_code for it's own
+       use and only exports the bottom 16 bits to user space - at least
+       that is the theory, but it turns out that there are some kernels
+@@ -2801,7 +2801,7 @@ void sync_signalhandler_from_user ( ThreadId tid,
+       if (VG_(clo_trace_signals))
+          VG_(dmsg)("Routing user-sent sync signal %d via queue\n", sigNo);
+ 
+-#     if defined(VGO_linux)
++#     if (defined(VGO_linux) || defined(VGO_zos))
+       /* On Linux, first we have to do a sanity check of the siginfo. */
+       if (info->VKI_SIGINFO_si_pid == 0) {
+          /* There's a per-user limit of pending siginfo signals.  If
+@@ -2838,7 +2838,7 @@ void sync_signalhandler_from_user ( ThreadId tid,
+ #     endif
+ 
+       qtid = 0;         /* shared pending by default */
+-#     if defined(VGO_linux)
++#     if (defined(VGO_linux) || defined(VGO_zos))
+       if (info->si_code == VKI_SI_TKILL)
+          qtid = tid;    /* directed to us specifically */
+ #     endif
+diff --git a/coregrind/m_stacktrace.c b/coregrind/m_stacktrace.c
+index b9cf0e6..346a93e 100644
+--- a/coregrind/m_stacktrace.c
++++ b/coregrind/m_stacktrace.c
+@@ -242,7 +242,7 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
+    /* vg_assert(fp_min <= fp_max);*/
+    // On Darwin, this kicks in for pthread-related stack traces, so they're
+    // only 1 entry long which is wrong.
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    if (fp_min + 512 >= fp_max) {
+       /* If the stack limits look bogus, don't poke around ... but
+          don't bomb out either. */
+@@ -253,7 +253,7 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
+          if the stack limits look bogus.
+        */
+ #  endif
+-#  if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd)
+       if (sps) sps[0] = uregs.xsp;
+       if (fps) fps[0] = uregs.xbp;
+       ips[0] = uregs.xip;
+@@ -589,7 +589,7 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
+    /* vg_assert(fp_min <= fp_max);*/
+    // On Darwin, this kicks in for pthread-related stack traces, so they're
+    // only 1 entry long which is wrong.
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    if (fp_min + 256 >= fp_max) {
+       /* If the stack limits look bogus, don't poke around ... but
+          don't bomb out either. */
+@@ -600,7 +600,7 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
+          if the stack limits look bogus.
+        */
+ #  endif
+-#  if defined(VGO_linux) || defined(VGO_solaris)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris)
+ 
+       if (sps) sps[0] = uregs.xsp;
+       if (fps) fps[0] = uregs.xbp;
+@@ -1245,12 +1245,12 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
+    /* vg_assert(fp_min <= fp_max);*/
+    // On Darwin, this kicks in for pthread-related stack traces, so they're
+    // only 1 entry long which is wrong.
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    if (fp_min + 512 >= fp_max) {
+ #  elif defined(VGO_freebsd)
+    if (fp_max == 0) {
+ #endif
+-#  if defined(VGO_linux) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_freebsd)
+       /* If the stack limits look bogus, don't poke around ... but
+          don't bomb out either. */
+       if (sps) sps[0] = uregs.sp;
+@@ -1301,7 +1301,7 @@ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
+ 
+ /* ------------------------ s390x ------------------------- */
+ 
+-#if defined(VGP_s390x_linux)
++#if (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+ 
+ UInt VG_(get_StackTrace_wrk) ( ThreadId tid_if_known,
+                                /*OUT*/Addr* ips, UInt max_n_ips,
+@@ -1718,7 +1718,7 @@ UInt VG_(get_StackTrace_with_deltas)(
+                                        &startRegs,
+                                        stack_highest_byte);
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    /* glibc might insert some extra frames before doing a syscall to support
+       thread cancellation.  This breaks various suppressions and regtests
+       involving checking syscall arguments. So when processing a syscall just
+diff --git a/coregrind/m_syscall.c b/coregrind/m_syscall.c
+index eb7d6ee..c91c0fb 100644
+--- a/coregrind/m_syscall.c
++++ b/coregrind/m_syscall.c
+@@ -85,7 +85,7 @@ SysRes VG_(mk_SysRes_SuccessEx) ( UWord res, UWord resEx ) {
+ }
+ 
+ 
+-#elif defined(VGO_linux) \
++#elif (defined(VGO_linux) || defined(VGO_zos)) \
+       && !defined(VGP_mips32_linux) && !defined(VGP_mips64_linux)
+ 
+ /*
+@@ -967,7 +967,7 @@ asm(".private_extern _do_syscall_mach_WRK\n"
+     "        retq                     \n"
+     );
+ 
+-#elif defined(VGP_s390x_linux)
++#elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+ 
+ static UWord do_syscall_WRK (
+    UWord syscall_no,
+@@ -1316,7 +1316,7 @@ SysRes VG_(do_syscall) ( UWord sysno, RegWord a1, RegWord a2, RegWord a3,
+    }
+    return VG_(mk_SysRes_amd64_darwin)( scclass, err ? True : False, wHI, wLO );
+   
+-#elif defined(VGP_s390x_linux)
++#elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    UWord val;
+ 
+    if (sysno == __NR_mmap) {
+diff --git a/coregrind/m_syswrap/priv_types_n_macros.h b/coregrind/m_syswrap/priv_types_n_macros.h
+index 45c0f03..1774c0b 100644
+--- a/coregrind/m_syswrap/priv_types_n_macros.h
++++ b/coregrind/m_syswrap/priv_types_n_macros.h
+@@ -96,7 +96,7 @@ typedef
+       Int o_sysno;
+ #     if defined(VGP_x86_linux) || defined(VGP_amd64_linux) \
+          || defined(VGP_ppc32_linux) \
+-         || defined(VGP_arm_linux) || defined(VGP_s390x_linux) \
++         || defined(VGP_arm_linux) || (defined(VGP_s390x_linux) || defined(VGP_s390x_zos)) \
+          || defined(VGP_arm64_linux) \
+          || defined(VGP_nanomips_linux) || defined(VGP_riscv64_linux)
+       Int o_arg1;
+@@ -239,7 +239,7 @@ typedef
+    hence now use a function which can do arbitrary messing around to
+    find the required entry. */
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ extern
+ SyscallTableEntry* ML_(get_linux_syscall_entry)( UInt sysno );
+ 
+@@ -334,7 +334,7 @@ const SyscallTableEntry* ML_(get_freebsd_syscall_entry)( UInt sysno );
+     vgSysWrap_##auxstr##_##name##_after
+ 
+ /* Add a generic wrapper to a syscall table. */
+-#if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd)
+ #  define GENX_(sysno, name)  WRAPPER_ENTRY_X_(generic, sysno, name)
+ #  define GENXY(sysno, name)  WRAPPER_ENTRY_XY(generic, sysno, name)
+ #elif defined(VGO_darwin)
+@@ -483,7 +483,7 @@ static inline UWord getERR ( SyscallStatus* st ) {
+ #  define PRA6(s,t,a) PSRAn(6,s,t,a)
+ #  define PRA7(s,t,a) PSRAn(7,s,t,a)
+ 
+-#elif defined(VGO_linux) && !defined(VGP_mips32_linux)
++#elif (defined(VGO_linux) || defined(VGO_zos)) && !defined(VGP_mips32_linux)
+    /* Up to 6 parameters, all in registers. */
+ #  define PRA1(s,t,a) PRRAn(1,s,t,a)
+ #  define PRA2(s,t,a) PRRAn(2,s,t,a)
+diff --git a/coregrind/m_syswrap/syswrap-generic.c b/coregrind/m_syswrap/syswrap-generic.c
+index e3f4bf5..6d3dde8 100644
+--- a/coregrind/m_syswrap/syswrap-generic.c
++++ b/coregrind/m_syswrap/syswrap-generic.c
+@@ -28,7 +28,7 @@
+    The GNU General Public License is contained in the file COPYING.
+ */
+ 
+-#if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ #include "pub_core_basics.h"
+ #include "pub_core_vki.h"
+@@ -270,7 +270,7 @@ ML_(notify_core_and_tool_of_mprotect) ( Addr a, SizeT len, Int prot )
+                                  "ML_(notify_core_and_tool_of_mprotect)" );
+ }
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ void
+ ML_(notify_core_and_tool_of_madv_guard) ( Addr a, SizeT len, Bool install )
+ {
+@@ -1099,7 +1099,7 @@ void init_preopened_fds_without_proc_self_fd(void)
+ void VG_(init_preopened_fds)(void)
+ {
+ // DDD: should probably use HAVE_PROC here or similar, instead.
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    Int ret;
+    struct vki_dirent64 d;
+    SysRes f;
+@@ -2367,7 +2367,7 @@ SizeT get_shm_size ( Int shmid )
+ #if defined(__NR_shmctl) && \
+     !defined(VGP_x86_linux) && !defined(VGP_mips32_linux) && \
+     !defined(VGP_ppc32_linux) && !defined(VGP_ppc64be_linux) && \
+-    !defined(VGP_ppc64le_linux) && !defined(VGP_s390x_linux)
++    !defined(VGP_ppc64le_linux) && !(defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+ #  ifdef VKI_IPC_64
+    struct vki_shmid64_ds buf;
+      /*
+@@ -2379,7 +2379,7 @@ SizeT get_shm_size ( Int shmid )
+       * with the direct shmctl syscall (but still recognize it for the
+       * ipc-multiplexed version if that exists for the ABI).
+       */
+-#    if defined(VGO_linux) && !defined(VGP_arm_linux) && !defined(VGP_mips64_linux)
++#    if (defined(VGO_linux) || defined(VGO_zos)) && !defined(VGP_arm_linux) && !defined(VGP_mips64_linux)
+      SysRes __res = VG_(do_syscall3)(__NR_shmctl, shmid, 
+                                      VKI_IPC_STAT, (UWord)&buf);
+ #    else
+@@ -3127,7 +3127,7 @@ PRE(sys_madvise)
+                  unsigned long, start, vki_size_t, length, int, advice);
+ }
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ POST(sys_madvise)
+ {
+    if (ARG3 == VKI_MADV_GUARD_INSTALL) {
+@@ -3930,7 +3930,7 @@ PRE(sys_fork)
+ 
+    if (!SUCCESS) return;
+ 
+-#if defined(VGO_linux) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_freebsd)
+    // RES is 0 for child, non-0 (the child's PID) for parent.
+    is_child = ( RES == 0 ? True : False );
+    child_pid = ( is_child ? -1 : RES );
+@@ -4023,7 +4023,7 @@ PRE(sys_getdents)
+    PRE_MEM_WRITE( "getdents(dirp)", ARG2, ARG3 );
+ }
+ 
+-#if defined(VGO_linux) || defined(VGO_solaris)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris)
+ 
+ /* Check if the given file descriptor points to a /proc/PID/fd or /proc/PID/fdinfo directory.
+    Returns True if it's a directory we should filter Valgrind FDs from. */
+@@ -4190,7 +4190,7 @@ static SizeT filter_valgrind_fds_from_getdents64_with_refill(Int fd, struct vki_
+    return new_size;
+ }
+ 
+-#endif /* defined(VGO_linux) || defined(VGO_solaris) */
++#endif /* (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) */
+ 
+ POST(sys_getdents)
+ {
+@@ -4200,7 +4200,7 @@ POST(sys_getdents)
+       
+       /* Make sure we really need the proc filtering using (32bit) getdents,
+          which not every linux arch implements.  */
+-#if (defined(VGO_linux) || defined(VGO_solaris)) && defined(__NR_getdents)
++#if ((defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris)) && defined(__NR_getdents)
+ 
+       /* Only filter Valgrind FDs when listing /proc/PID/fd or /proc/PID/fdinfo directories */
+       if (is_proc_fd_directory(ARG1)) {
+@@ -4213,7 +4213,7 @@ POST(sys_getdents)
+          if (result_size != RES)
+             SET_STATUS_Success(result_size);
+       }
+-#endif /* (defined(VGO_linux) || defined(VGO_solaris)) && defined(__NR_getdents) */
++#endif /* ((defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris)) && defined(__NR_getdents) */
+       
+       POST_MEM_WRITE( ARG2, result_size );
+    }
+@@ -4792,7 +4792,7 @@ POST(sys_nanosleep)
+       POST_MEM_WRITE( ARG2, sizeof(struct vki_timespec) );
+ }
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ /* Handles the case where the open is of /proc/self/auxv or
+    /proc/<pid>/auxv, and just gives out a copy of the fd for the
+    fake file we cooked up at startup (in m_main).  Also, seeks the
+@@ -4857,12 +4857,12 @@ static Bool handle_self_exe_open(SyscallStatus *status, const HChar *filename,
+ 
+    return True;
+ }
+-#endif // defined(VGO_linux)
++#endif // (defined(VGO_linux) || defined(VGO_zos))
+ 
+ // int open(const char *path, int flags, mode_t mode);
+ PRE(sys_open)
+ {
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    HChar  name[30];   // large enough
+    Bool   proc_self_exe = False;
+ 
+@@ -4894,7 +4894,7 @@ PRE(sys_open)
+    // check that we are not trying to open the client exe for writing
+    if ((ARG2 & VKI_O_WRONLY) ||
+        (ARG2 & VKI_O_RDWR)) {
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+       if (proc_self_exe) {
+ 
+          SET_STATUS_Failure( VKI_ETXTBSY );
+@@ -4913,12 +4913,12 @@ PRE(sys_open)
+             }
+          }
+       }
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+       }
+ #endif
+    }
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    /* Handle the case where the open is of /proc/self/cmdline or
+       /proc/<pid>/cmdline, and just give it a copy of the fd for the
+       fake file we cooked up at startup (in m_main).  Also, seek the
+@@ -4951,7 +4951,7 @@ PRE(sys_open)
+       // do the syscall with VG_(resolved_exename)
+       ARG1 = (Word)VG_(resolved_exename);
+    }
+-#endif // defined(VGO_linux)
++#endif // (defined(VGO_linux) || defined(VGO_zos))
+ 
+    /* Otherwise handle normally */
+    *flags |= SfMayBlock;
+@@ -5094,9 +5094,9 @@ PRE(sys_readlink)
+    PRE_MEM_WRITE( "readlink(buf)", ARG2,ARG3 );
+ 
+    Bool fuse_may_block = True;
+-#if defined(VGO_linux) || defined(VGO_solaris)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris)
+    {
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ #define PID_EXEPATH  "/proc/%d/exe"
+ #define SELF_EXEPATH "/proc/self/exe"
+ #define SELF_EXEFD   "/proc/self/fd/%d"
+@@ -5619,7 +5619,7 @@ PRE(sys_renameat2)
+ #undef PRE
+ #undef POST
+ 
+-#endif // defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#endif // (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ /*--------------------------------------------------------------------*/
+ /*--- end                                                          ---*/
+diff --git a/coregrind/m_syswrap/syswrap-main.c b/coregrind/m_syswrap/syswrap-main.c
+index 3342ff3..cbc3595 100644
+--- a/coregrind/m_syswrap/syswrap-main.c
++++ b/coregrind/m_syswrap/syswrap-main.c
+@@ -294,7 +294,7 @@
+    implementations do attempt to return that, using the convention
+    0 for success, or 0x8000 | error-code for failure.
+ */
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ extern
+ UWord ML_(do_syscall_for_client_WRK)( Word syscallno, 
+                                       void* guest_state,
+@@ -353,7 +353,7 @@ void do_syscall_for_client ( Int syscallno,
+ {
+    vki_sigset_t saved;
+    UWord err;
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    err = ML_(do_syscall_for_client_WRK)(
+             syscallno, &tst->arch.vex, 
+             syscall_mask, &saved, sizeof(vki_sigset_t)
+@@ -875,7 +875,7 @@ void getSyscallArgsFromGuestState ( /*OUT*/SyscallArgs*       canonical,
+ 
+    // no canonical->canonical_sysno adjustment needed
+ 
+-#elif defined(VGP_s390x_linux)
++#elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    VexGuestS390XState* gst = (VexGuestS390XState*)gst_vanilla;
+    canonical->canonical_sysno = gst->guest_SYSNO;
+    canonical->arg1  = gst->guest_r2;
+@@ -1148,7 +1148,7 @@ void putSyscallArgsIntoGuestState ( /*IN*/ SyscallArgs*       canonical,
+    stack[1]       = canonical->arg7;
+    stack[2]       = canonical->arg8;
+ 
+-#elif defined(VGP_s390x_linux)
++#elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    VexGuestS390XState* gst = (VexGuestS390XState*)gst_vanilla;
+    gst->guest_SYSNO  = canonical->canonical_sysno;
+    gst->guest_r2     = canonical->arg1;
+@@ -1409,7 +1409,7 @@ void getSyscallStatusFromGuestState ( /*OUT*/SyscallStatus*     canonical,
+                      );
+    canonical->what = SsComplete;
+ 
+-#  elif defined(VGP_s390x_linux)
++#  elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    VexGuestS390XState* gst   = (VexGuestS390XState*)gst_vanilla;
+    canonical->sres = VG_(mk_SysRes_s390x_linux)( gst->guest_r2 );
+    canonical->what = SsComplete;
+@@ -1676,7 +1676,7 @@ void putSyscallStatusIntoGuestState ( /*IN*/ ThreadId tid,
+          break;
+    }
+    
+-#  elif defined(VGP_s390x_linux)
++#  elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    VexGuestS390XState* gst = (VexGuestS390XState*)gst_vanilla;
+    vg_assert(canonical->what == SsComplete);
+    if (sr_isError(canonical->sres)) {
+@@ -2004,7 +2004,7 @@ void getSyscallArgLayout ( /*OUT*/SyscallArgLayout* layout, /*IN*/Bool syscall_s
+    layout->s_arg7   = sizeof(UWord) * 1;
+    layout->s_arg8   = sizeof(UWord) * 2;
+ 
+-#elif defined(VGP_s390x_linux)
++#elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    layout->o_sysno  = OFFSET_s390x_SYSNO;
+    layout->o_arg1   = OFFSET_s390x_r2;
+    layout->o_arg2   = OFFSET_s390x_r3;
+@@ -2092,7 +2092,7 @@ static const SyscallTableEntry* get_syscall_entry ( Int syscallno )
+ {
+    const SyscallTableEntry* sys = NULL;
+ 
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    sys = ML_(get_linux_syscall_entry)( syscallno );
+ 
+ #  elif defined(VGO_freebsd)
+@@ -2261,7 +2261,7 @@ void VG_(client_syscall) ( ThreadId tid, UInt trc )
+ 
+       All this guff is of course Linux-specific.  Hence the ifdef.
+    */
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    if (tid == 1/*ROOT THREAD*/) {
+       Addr     stackMin   = VG_(get_SP)(tid) - VG_STACK_REDZONE_SZB;
+ 
+@@ -2722,7 +2722,7 @@ void VG_(post_syscall) (ThreadId tid)
+ /* These are addresses within ML_(do_syscall_for_client_WRK).  See
+    syscall-$PLAT.S for details. 
+ */
+-#if defined(VGO_linux) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_freebsd)
+   extern const Addr ML_(blksys_setup);
+   extern const Addr ML_(blksys_restart);
+   extern const Addr ML_(blksys_complete);
+@@ -3007,7 +3007,7 @@ void ML_(fixup_guest_state_to_restart_syscall) ( ThreadArchState* arch )
+        vg_assert(ok);
+    }
+    
+-#elif defined(VGP_s390x_linux)
++#elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    arch->vex.guest_IA -= 2;             // sizeof(syscall)
+ 
+    /* Make sure our caller is actually sane, and we're really backing
+@@ -3236,7 +3236,7 @@ VG_(fixup_guest_state_after_syscall_interrupted)( ThreadId tid,
+    th_regs = &tst->arch;
+    sci     = & syscallInfo[tid];
+ 
+-#  if defined(VGO_linux) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_freebsd)
+    outside_range
+       = ip < ML_(blksys_setup) || ip >= ML_(blksys_finished);
+    in_setup_to_restart
+diff --git a/coregrind/m_ume/elf.c b/coregrind/m_ume/elf.c
+index 3213874..638d421 100644
+--- a/coregrind/m_ume/elf.c
++++ b/coregrind/m_ume/elf.c
+@@ -26,7 +26,7 @@
+    The GNU General Public License is contained in the file COPYING.
+ */
+ 
+-#if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ #include "pub_core_basics.h"
+ #include "pub_core_vki.h"
+@@ -47,7 +47,7 @@
+ #include "priv_ume.h"
+ 
+ /* --- !!! --- EXTERNAL HEADERS start --- !!! --- */
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ #  define _GNU_SOURCE
+ #  define _FILE_OFFSET_BITS 64
+ #endif
+@@ -79,7 +79,7 @@ struct elfinfo
+    Int          fd;
+ };
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ 
+ /*
+    arch_elf_pt_proc() - check a PT_LOPROC..PT_HIPROC ELF program header
+@@ -552,7 +552,7 @@ Int VG_(load_ELF)(Int fd, const HChar* name, /*MOD*/ExeInfo* info)
+    ESZ(Addr) thrptr_addr = 0;
+ #  endif
+ 
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    Int retval;
+ #  endif
+ 
+@@ -695,7 +695,7 @@ Int VG_(load_ELF)(Int fd, const HChar* name, /*MOD*/ExeInfo* info)
+             }
+ #           endif
+ 
+-#           if defined(VGO_linux)
++#           if (defined(VGO_linux) || defined(VGO_zos))
+             if ((iph->p_type >= PT_LOPROC) && (iph->p_type <= PT_HIPROC)) {
+                retval = arch_elf_pt_proc(&interp->e, iph, intfd, True,
+                                          info->arch_elf_state);
+@@ -750,7 +750,7 @@ Int VG_(load_ELF)(Int fd, const HChar* name, /*MOD*/ExeInfo* info)
+          break;
+ #     endif
+ 
+-#     if defined(VGO_linux)
++#     if (defined(VGO_linux) || defined(VGO_zos))
+       case PT_LOPROC ... PT_HIPROC:
+          retval = arch_elf_pt_proc(&e->e, ph, fd, False, info->arch_elf_state);
+          if (retval)
+@@ -764,7 +764,7 @@ Int VG_(load_ELF)(Int fd, const HChar* name, /*MOD*/ExeInfo* info)
+       }
+    }
+ 
+-#  if defined(VGO_linux)
++#  if (defined(VGO_linux) || defined(VGO_zos))
+    retval = arch_check_elf(&e->e,
+                            interp != NULL,
+                            info->arch_elf_state);
+@@ -889,7 +889,7 @@ Int VG_(load_ELF)(Int fd, const HChar* name, /*MOD*/ExeInfo* info)
+    return 0;
+ }
+ 
+-#endif // defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#endif // (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ /*--------------------------------------------------------------------*/
+ /*--- end                                                          ---*/
+diff --git a/coregrind/m_ume/main.c b/coregrind/m_ume/main.c
+index 21e6459..02f46a6 100644
+--- a/coregrind/m_ume/main.c
++++ b/coregrind/m_ume/main.c
+@@ -50,7 +50,7 @@ typedef struct {
+ } ExeHandler;
+ 
+ static ExeHandler exe_handlers[] = {
+-#  if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd)
+    { VG_(match_ELF),    VG_(load_ELF) },
+ #  elif defined(VGO_darwin)
+    { VG_(match_macho),  VG_(load_macho) },
+diff --git a/coregrind/m_ume/priv_ume.h b/coregrind/m_ume/priv_ume.h
+index 64b0146..3fa39ff 100644
+--- a/coregrind/m_ume/priv_ume.h
++++ b/coregrind/m_ume/priv_ume.h
+@@ -25,7 +25,7 @@
+    The GNU General Public License is contained in the file COPYING.
+ */
+ 
+-#if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+ 
+ #ifndef __PRIV_UME_H
+ #define __PRIV_UME_H
+@@ -34,7 +34,7 @@
+ 
+ extern Int VG_(do_exec_inner)(const HChar *exe, ExeInfo *info);
+ 
+-#if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd)
+ extern Bool VG_(match_ELF) ( const void *hdr, SizeT len );
+ extern Int  VG_(load_ELF)  ( Int fd, const HChar *name, ExeInfo *info );
+ #elif defined(VGO_darwin)
+@@ -50,7 +50,7 @@ extern Int  VG_(load_script)  ( Int fd, HChar *name, ExeInfo *info );
+ 
+ #endif // __PRIV_UME_H
+ 
+-#endif // defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris)
++#endif // (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris)
+ 
+ /*--------------------------------------------------------------------*/
+ /*--- end                                                          ---*/
+diff --git a/coregrind/m_vki.c b/coregrind/m_vki.c
+index d10c312..827714e 100644
+--- a/coregrind/m_vki.c
++++ b/coregrind/m_vki.c
+@@ -76,7 +76,7 @@ void VG_(vki_do_initial_consistency_checks) ( void )
+ 
+    /* --- Platform-specific checks on signal sets --- */
+ 
+-#  if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd)
+    /* nothing to check */
+ #  elif defined(VGP_x86_darwin) || defined(VGP_amd64_darwin)
+    vg_assert(_VKI_NSIG == NSIG);
+@@ -90,7 +90,7 @@ void VG_(vki_do_initial_consistency_checks) ( void )
+ 
+    /* --- Platform-specific checks on sigactions --- */
+ 
+-#  if defined(VGO_linux) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_freebsd)
+    /* the toK- and fromK- forms are identical */
+    vg_assert( sizeof(vki_sigaction_toK_t) 
+               == sizeof(vki_sigaction_fromK_t) );
+diff --git a/coregrind/m_vkiscnums.c b/coregrind/m_vkiscnums.c
+index 83bc622..297d2b9 100644
+--- a/coregrind/m_vkiscnums.c
++++ b/coregrind/m_vkiscnums.c
+@@ -39,7 +39,7 @@
+ */
+ 
+ //---------------------------------------------------------------------------
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ //---------------------------------------------------------------------------
+ 
+ const HChar* VG_(sysnum_string)(Word sysnum)
+diff --git a/coregrind/pub_core_debuginfo.h b/coregrind/pub_core_debuginfo.h
+index 68ffed8..ff67a63 100644
+--- a/coregrind/pub_core_debuginfo.h
++++ b/coregrind/pub_core_debuginfo.h
+@@ -60,7 +60,7 @@ extern void VG_(di_initialise) ( void );
+    released by simply re-opening and closing the same file (even via
+    different fd!).
+ */
+-#if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+ extern ULong VG_(di_notify_mmap)( Addr a, Bool allow_SkFileV, Int use_fd );
+ 
+ extern void VG_(di_notify_munmap)( Addr a, SizeT len );
+diff --git a/coregrind/pub_core_initimg.h b/coregrind/pub_core_initimg.h
+index dcb45cf..84872ed 100644
+--- a/coregrind/pub_core_initimg.h
++++ b/coregrind/pub_core_initimg.h
+@@ -66,7 +66,7 @@ void VG_(ii_finalise_image)( IIFinaliseImageInfo );
+ 
+ /* ------------------------- Linux ------------------------- */
+ 
+-#if defined(VGO_linux) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_freebsd)
+ 
+ struct _IICreateImageInfo {
+    /* ------ Mandatory fields ------ */
+@@ -147,6 +147,35 @@ struct _IIFinaliseImageInfo {
+    Addr  initial_client_TP; /* thread pointer */
+ };
+ 
++/* ------------------------- z/OS ------------------------- */
++
++#elif defined(VGO_zos)
++
++/* The client is a z/OS program in LE, loaded by LE's dlopen into the
++   core's own LE environment, and run from its main: no initial stack
++   to build, as for an ELF image; its main's descriptor (environment
++   and entry) is what starts it. */
++struct _IICreateImageInfo {
++   /* ------ Mandatory fields ------ */
++   const HChar* toolname;
++   Addr    sp_at_startup;
++   Addr    clstack_end; /* highest stack addressable byte */
++   /* ------ Per-OS fields ------ */
++   HChar** argv;
++   HChar** envp;
++};
++
++struct _IIFinaliseImageInfo {
++   /* ------ Mandatory fields ------ */
++   SizeT clstack_max_size;
++   Addr  initial_client_SP;
++   /* ------ Per-OS fields ------ */
++   Addr  initial_client_IP;   /* main's entry */
++   Addr  initial_client_ENV;  /* main's environment (R5) */
++   Int   client_argc;
++   HChar** client_argv;
++};
++
+ #else
+ #  error "Unknown OS"
+ #endif
+diff --git a/coregrind/pub_core_machine.h b/coregrind/pub_core_machine.h
+index b9f2d01..50b4cc7 100644
+--- a/coregrind/pub_core_machine.h
++++ b/coregrind/pub_core_machine.h
+@@ -79,7 +79,7 @@
+ #  undef  VG_ELF_MACHINE
+ #  undef  VG_ELF_CLASS
+ #  undef  VG_PLAT_USES_PPCTOC
+-#elif defined(VGP_s390x_linux)
++#elif defined(VGP_s390x_linux) || defined(VGP_s390x_zos)
+ #  define VG_ELF_DATA2XXX     ELFDATA2MSB
+ #  define VG_ELF_MACHINE      EM_S390
+ #  define VG_ELF_CLASS        ELFCLASS64
+diff --git a/coregrind/pub_core_mallocfree.h b/coregrind/pub_core_mallocfree.h
+index 6276fda..0468eb7 100644
+--- a/coregrind/pub_core_mallocfree.h
++++ b/coregrind/pub_core_mallocfree.h
+@@ -76,7 +76,8 @@ typedef Int ArenaId;
+       defined(VGP_ppc32_linux)    || \
+       defined(VGP_ppc64be_linux)  || \
+       defined(VGP_ppc64le_linux)  || \
+-      defined(VGP_s390x_linux)    || \
++      (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))    || \
++      defined(VGP_s390x_zos)      || \
+       (defined(VGP_mips64_linux) && !defined(VGABI_N32)) || \
+       defined(VGP_x86_freebsd)    || \
+       defined(VGP_amd64_freebsd)  || \
+@@ -91,7 +92,7 @@ typedef Int ArenaId;
+ #  error Unknown platform
+ #endif
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ /* This struct definition MUST match the system one. */
+ /* SVID2/XPG mallinfo structure */
+ struct vg_mallinfo {
+@@ -163,10 +164,10 @@ extern SizeT VG_(arena_malloc_usable_size) ( ArenaId aid, void* payload );
+ 
+ extern SizeT VG_(arena_redzone_size) ( ArenaId aid );
+ 
+-#if defined(VGO_linux) || defined(VGO_solaris)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris)
+ extern void  VG_(mallinfo) ( ThreadId tid, struct vg_mallinfo* mi );
+ #endif
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ extern void  VG_(mallinfo2) ( ThreadId tid, struct vg_mallinfo2* mi );
+ #endif
+ 
+diff --git a/coregrind/pub_core_options.h b/coregrind/pub_core_options.h
+index 5ee0201..8909afa 100644
+--- a/coregrind/pub_core_options.h
++++ b/coregrind/pub_core_options.h
+@@ -132,7 +132,7 @@ extern const HChar* VG_(clo_trace_children_skip_by_arg);
+    after the subsequent exec(). */
+ extern Bool  VG_(clo_child_silent_after_fork);
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ /* If True, valgrind will attempt to query debuginfod servers for
+    any missing debuginfo. */
+ extern Bool VG_(clo_enable_debuginfod);
+@@ -327,7 +327,7 @@ extern Word VG_(clo_main_stacksize);
+ extern UInt VG_(clo_max_threads);
+ 
+ /* The maximum number of madvise guard pages we support. */
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ #define MAX_GUARDS_DEFAULT 500
+ extern UInt VG_(clo_max_guard_pages);
+ #endif
+diff --git a/coregrind/pub_core_replacemalloc.h b/coregrind/pub_core_replacemalloc.h
+index cd4969b..f4fade1 100644
+--- a/coregrind/pub_core_replacemalloc.h
++++ b/coregrind/pub_core_replacemalloc.h
+@@ -53,10 +53,10 @@ struct vg_mallocfunc_info {
+    void  (*tl___builtin_vec_delete_aligned)(ThreadId tid, void* p, SizeT n);
+    void* (*tl_realloc)             (ThreadId tid, void* p, SizeT size);
+    SizeT (*tl_malloc_usable_size)  (ThreadId tid, void* payload);
+-#if defined(VGO_linux) || defined(VGO_solaris)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris)
+    void  (*mallinfo)               (ThreadId tid, struct vg_mallinfo* mi);
+ #endif
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+    void  (*mallinfo2)              (ThreadId tid, struct vg_mallinfo2* mi);
+ #endif
+    Bool	clo_trace_malloc;
+diff --git a/coregrind/pub_core_trampoline.h b/coregrind/pub_core_trampoline.h
+index 67875ff..5bb31f3 100644
+--- a/coregrind/pub_core_trampoline.h
++++ b/coregrind/pub_core_trampoline.h
+@@ -151,7 +151,7 @@ extern UInt VG_(amd64_darwin_REDIR_FOR_arc4random)( void );
+ # endif
+ #endif
+ 
+-#if defined(VGP_s390x_linux)
++#if (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+ extern Addr VG_(s390x_linux_SUBST_FOR_sigreturn);
+ extern Addr VG_(s390x_linux_SUBST_FOR_rt_sigreturn);
+ // Note: Long for the 2nd parameter because according to z-series ABI,
+diff --git a/coregrind/pub_core_ume.h b/coregrind/pub_core_ume.h
+index 45626eb..db62a08 100644
+--- a/coregrind/pub_core_ume.h
++++ b/coregrind/pub_core_ume.h
+@@ -68,7 +68,7 @@ typedef
+       Bool  ldsoexec;          // OUT: the program is the runtime linker itself
+ #endif
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+       // INOUT: architecture-specific ELF loading state
+       struct vki_arch_elf_state *arch_elf_state;
+ #endif
+diff --git a/include/pub_tool_aspacemgr.h b/include/pub_tool_aspacemgr.h
+index cefd595..0354c31 100644
+--- a/include/pub_tool_aspacemgr.h
++++ b/include/pub_tool_aspacemgr.h
+@@ -114,7 +114,7 @@ typedef
+       Bool    isFF;     // True --> is a fixed file mapping
+       Bool    ignore_offset; // True --> we can't work out segment offset
+ #endif
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+       Bool    hasGuardPages; // True --> contains guard page (bug 514297)
+ #endif
+    }
+diff --git a/include/pub_tool_basics_asm.h b/include/pub_tool_basics_asm.h
+index b0b010a..1b70c8e 100644
+--- a/include/pub_tool_basics_asm.h
++++ b/include/pub_tool_basics_asm.h
+@@ -46,7 +46,7 @@
+ 
+ #define VGAPPEND(str1,str2) str1##str2
+  
+-#if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd) || defined(VGO_zos)
+ #  define VG_(str)    VGAPPEND( vgPlain_,          str)
+ #  define ML_(str)    VGAPPEND( vgModuleLocal_,    str)
+ #elif defined(VGO_darwin)
+@@ -60,7 +60,7 @@
+    The call to MARK_STACK_NO_EXEC should be put unconditionally
+    at the end of all asm source files.
+ */
+-#if defined(VGO_linux) || defined(VGO_freebsd)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_freebsd)
+ #  if defined(VGA_arm)
+ #    define MARK_STACK_NO_EXEC .section .note.GNU-stack,"",%progbits
+ #  else
+diff --git a/include/pub_tool_libcfile.h b/include/pub_tool_libcfile.h
+index 7805105..0081aee 100644
+--- a/include/pub_tool_libcfile.h
++++ b/include/pub_tool_libcfile.h
+@@ -92,7 +92,7 @@ extern SysRes VG_(poll) (struct vki_pollfd *fds, Int nfds, Int timeout);
+ 
+ extern SSizeT VG_(readlink)( const HChar* path, HChar* buf, SizeT bufsiz);
+ 
+-#if defined(VGO_linux) || defined(VGO_solaris)
++#if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris)
+ extern Int    VG_(getdents64)( Int fd, struct vki_dirent64 *dirp, UInt count );
+ #endif
+ 
+diff --git a/include/pub_tool_libcproc.h b/include/pub_tool_libcproc.h
+index c53285e..d7c29de 100644
+--- a/include/pub_tool_libcproc.h
++++ b/include/pub_tool_libcproc.h
+@@ -103,7 +103,7 @@ extern UInt VG_(read_millisecond_timer) ( void );
+ 
+ extern Int  VG_(gettimeofday)(struct vki_timeval *tv, struct vki_timezone *tz);
+ 
+-#  if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd) || defined(VGO_zos)
+ /* Get the clock value as specified by clk_id.  Asserts if unsuccessful.  */
+ extern void VG_(clock_gettime)(struct vki_timespec *ts, vki_clockid_t clk_id);
+ #  elif defined(VGO_darwin)
+diff --git a/include/pub_tool_libcsetjmp.h b/include/pub_tool_libcsetjmp.h
+index 97c509c..4614441 100644
+--- a/include/pub_tool_libcsetjmp.h
++++ b/include/pub_tool_libcsetjmp.h
+@@ -126,7 +126,7 @@ UWord VG_MINIMAL_SETJMP(VG_MINIMAL_JMP_BUF(_env));
+ __attribute__((noreturn))
+ void  VG_MINIMAL_LONGJMP(VG_MINIMAL_JMP_BUF(_env));
+ 
+-#elif defined(VGP_s390x_linux)
++#elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+ 
+ #define VG_MINIMAL_JMP_BUF(_name)        ULong _name [10 + 8]
+ __attribute__((returns_twice))
+diff --git a/include/pub_tool_redir.h b/include/pub_tool_redir.h
+index e2cbac4..b86aece 100644
+--- a/include/pub_tool_redir.h
++++ b/include/pub_tool_redir.h
+@@ -241,7 +241,9 @@
+ 
+ /* --- Soname of the standard C library. --- */
+ 
+-#if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if defined(VGO_zos)
++#  define  VG_Z_LIBC_SONAME  CELQLIB                 // LE's 64-bit C library
++#elif (defined(VGO_linux) || defined(VGO_zos)) || defined(VGO_solaris) || defined(VGO_freebsd)
+ # if defined(MUSL_LIBC)
+ #  define  VG_Z_LIBC_SONAME  libcZdZa              // libc.*
+ #else
+@@ -285,7 +287,7 @@
+ 
+ /* --- Soname of the pthreads library. --- */
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ #  define  VG_Z_LIBPTHREAD_SONAME  libpthreadZdsoZd0     // libpthread.so.0
+ #elif defined(VGO_freebsd)
+ #  define  VG_Z_LIBPTHREAD_SONAME  libthrZdsoZa          // libthr.so*
+@@ -294,13 +296,15 @@
+ #  define  VG_Z_LIBPTHREAD_SONAME  libsystemZupthreadZddylib  // libSystem.*.dylib
+ #elif defined(VGO_solaris)
+ #  define  VG_Z_LIBPTHREAD_SONAME  libpthreadZdsoZd1     // libpthread.so.1
++#elif defined(VGO_zos)
++#  define  VG_Z_LIBPTHREAD_SONAME  CELQLIB               // LE's, as libc
+ #else
+ #  error "Unknown platform"
+ #endif
+ 
+ /* --- Sonames for Linux ELF linkers, plus unencoded versions. --- */
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ 
+ #define  VG_Z_LD_LINUX_SO_3         ldZhlinuxZdsoZd3           // ld-linux.so.3
+ #define  VG_U_LD_LINUX_SO_3         "ld-linux.so.3"
+@@ -414,9 +418,9 @@ Bool VG_(is_soname_ld_so) (const HChar *soname);
+ 
+ #if defined(VGO_darwin) || defined(VGO_freebsd)
+ #define VG_WRAP_THREAD_FUNCTION_LIBPTHREAD_ONLY
+-#elif defined(VGO_solaris) || (defined(VGO_linux) && defined(MUSL_LIBC))
++#elif defined(VGO_solaris) || defined(VGO_zos) || ((defined(VGO_linux) || defined(VGO_zos)) && defined(MUSL_LIBC))
+ #define VG_WRAP_THREAD_FUNCTION_LIBC_ONLY
+-#elif defined(VGO_linux)
++#elif (defined(VGO_linux) || defined(VGO_zos))
+ #define VG_WRAP_THREAD_FUNCTION_LIBC_AND_LIBPTHREAD
+ #else
+ #  error "Unknown platform"
+diff --git a/include/pub_tool_vki.h b/include/pub_tool_vki.h
+index 9ca5195..74ed8ab 100644
+--- a/include/pub_tool_vki.h
++++ b/include/pub_tool_vki.h
+@@ -43,7 +43,7 @@
+ #ifndef __PUB_TOOL_VKI_H
+ #define __PUB_TOOL_VKI_H
+ 
+-#if defined(VGO_linux)
++#if (defined(VGO_linux) || defined(VGO_zos))
+ #  include "vki/vki-linux.h"
+ #  include "vki/vki-linux-drm.h"
+ #  include "vki/vki-linux-io_uring.h"
+@@ -54,6 +54,8 @@
+ #  include "vki/vki-solaris.h"
+ #elif defined(VGO_freebsd)
+ #  include "vki/vki-freebsd.h"
++#elif defined(VGO_zos)
++#  include "vki/vki-zos.h"
+ #else
+ #  error Unknown Plat/OS
+ #endif
+diff --git a/include/pub_tool_vkiscnums_asm.h b/include/pub_tool_vkiscnums_asm.h
+index b5f61d4..92ef9c0 100644
+--- a/include/pub_tool_vkiscnums_asm.h
++++ b/include/pub_tool_vkiscnums_asm.h
+@@ -49,7 +49,7 @@
+ #  include "vki/vki-scnums-shared-linux.h"
+ #  include "vki/vki-scnums-ppc64-linux.h"
+ 
+-#elif defined(VGP_s390x_linux)
++#elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+ #  include "vki/vki-scnums-shared-linux.h"
+ #  include "vki/vki-scnums-s390x-linux.h"
+ 
+@@ -85,6 +85,9 @@
+ #elif defined(VGP_x86_solaris) || (VGP_amd64_solaris)
+ #  include "vki/vki-scnums-solaris.h"
+ 
++#elif defined(VGP_s390x_zos)
++#  include "vki/vki-scnums-zos.h"
++
+ #else
+ #  error Unknown platform
+ #endif
+diff --git a/include/vki/vki-scnums-zos.h b/include/vki/vki-scnums-zos.h
+new file mode 100644
+index 0000000..88e93b6
+--- /dev/null
++++ b/include/vki/vki-scnums-zos.h
+@@ -0,0 +1,86 @@
++/*--------------------------------------------------------------------*/
++/*--- z/OS system call numbers.                vki-scnums-zos.h ---*/
++/*--------------------------------------------------------------------*/
++
++/* z/OS has no system call numbers: its kernel interface is the z/OS
++   UNIX callable services, which valgrind's core, an LE program on
++   z/OS, reaches through LE's C library (m_syscall.c). These numbers
++   only name the calls the core makes, for VG_(do_syscall). The
++   client's calls are the services themselves (m_syswrap). */
++
++#ifndef __VKI_SCNUMS_ZOS_H
++#define __VKI_SCNUMS_ZOS_H
++
++#define __NR_read             1
++#define __NR_write            2
++#define __NR_open             3
++#define __NR_close            4
++#define __NR_lseek            5
++#define __NR_stat             6
++#define __NR_fstat            7
++#define __NR_lstat            8
++#define __NR_access           9
++#define __NR_getpid           10
++#define __NR_getppid          11
++#define __NR_getpgrp          12
++#define __NR_getpgid          13
++#define __NR_kill             14
++#define __NR_tkill            15
++#define __NR_mmap             16
++#define __NR_munmap           17
++#define __NR_mprotect         18
++#define __NR_getcwd           19
++#define __NR_readlink         20
++#define __NR_getuid           21
++#define __NR_geteuid          22
++#define __NR_getgid           23
++#define __NR_getegid          24
++#define __NR_getgroups        25
++#define __NR_fcntl            26
++#define __NR_dup              27
++#define __NR_dup2             28
++#define __NR_pipe             29
++#define __NR_poll             30
++#define __NR_sigaction        31
++#define __NR_sigprocmask      32
++#define __NR_sigpending       33
++#define __NR_sigtimedwait     34
++#define __NR_sigreturn        35
++#define __NR_gettimeofday     36
++#define __NR_clock_gettime    37
++#define __NR_exit             38
++#define __NR_exit_group       39
++#define __NR_fork             40
++#define __NR_execve           41
++#define __NR_wait4            42
++#define __NR_rename           43
++#define __NR_unlink           44
++#define __NR_mknod            45
++#define __NR_getrlimit        46
++#define __NR_setrlimit        47
++#define __NR_getrusage        48
++#define __NR_uname            49
++#define __NR_sched_yield      50
++#define __NR_getdents         51
++#define __NR_pthread_kill     52
++#define __NR_pthread_sigmask  53
++#define __NR_gettid           54
++#define __NR_socket           55
++#define __NR_connect          56
++#define __NR_send             57
++#define __NR_sendto           58
++#define __NR_getsockname      59
++#define __NR_getpeername      60
++#define __NR_getsockopt       61
++#define __NR_setsockopt       62
++#define __NR_pread            63
++#define __NR_ptrace           64
++#define __NR_prctl            65
++
++#define __NR_ZOS_LAST        65
++
++#endif
++
++/*--------------------------------------------------------------------*/
++/*--- end                                                          ---*/
++/*--------------------------------------------------------------------*/
+diff --git a/include/vki/vki-zos.h b/include/vki/vki-zos.h
+new file mode 100644
+index 0000000..2c63726
+--- /dev/null
++++ b/include/vki/vki-zos.h
+@@ -0,0 +1,1506 @@
++/*--------------------------------------------------------------------*/
++/*--- z/OS-specific kernel interface.                  vki-zos.h ---*/
++/*--------------------------------------------------------------------*/
++
++/*
++   This file is part of Valgrind, a dynamic binary instrumentation
++   framework. (z/OS port.)
++
++   On z/OS, valgrind's core is a program in Language Environment, as
++   its client is, and the kernel interface is z/OS UNIX's: the callable
++   services (BPX1xxx/BPX4xxx), whose types and values LE's system
++   headers define. So the vki_ names are LE's, here, where LE has
++   them; the ones it lacks are defined below, or not at all (a
++   Linux-only facility, whose uses are left out on z/OS).
++
++   The list of names is the set valgrind's common code and memcheck
++   use (generated, then edited).
++*/
++
++#ifndef __VKI_ZOS_H
++#define __VKI_ZOS_H
++
++#include <stddef.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <poll.h>
++#include <dirent.h>
++#include <time.h>
++#include <termios.h>
++#include <ucontext.h>
++#include <sys/types.h>
++#include <sys/stat.h>
++#include <sys/mman.h>
++#include <sys/time.h>
++#include <sys/resource.h>
++#include <sys/socket.h>
++#include <sys/uio.h>
++#include <sys/wait.h>
++#include <sys/ioctl.h>
++#include <sys/utsname.h>
++#include <sys/ipc.h>
++#include <sys/shm.h>
++#include <sys/sem.h>
++#include <sys/msg.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <unistd.h>
++
++/* ------------------------------------------------------------------ */
++/* Values: LE's, where it has them                                     */
++/* ------------------------------------------------------------------ */
++
++#ifdef AF_BLUETOOTH
++#  define VKI_AF_BLUETOOTH AF_BLUETOOTH
++#endif
++#ifdef AF_INET
++#  define VKI_AF_INET AF_INET
++#endif
++#ifdef AF_INET6
++#  define VKI_AF_INET6 AF_INET6
++#endif
++#ifdef AF_NETLINK
++#  define VKI_AF_NETLINK AF_NETLINK
++#endif
++#ifdef AF_UNIX
++#  define VKI_AF_UNIX AF_UNIX
++#endif
++#ifdef AF_UNSPEC
++#  define VKI_AF_UNSPEC AF_UNSPEC
++#endif
++#ifdef AT_EMPTY_PATH
++#  define VKI_AT_EMPTY_PATH AT_EMPTY_PATH
++#endif
++#ifdef AT_FDCWD
++#  define VKI_AT_FDCWD AT_FDCWD
++#endif
++#ifdef AT_SYMLINK_NOFOLLOW
++#  define VKI_AT_SYMLINK_NOFOLLOW AT_SYMLINK_NOFOLLOW
++#endif
++#ifdef BIG_ENDIAN
++#  define VKI_BIG_ENDIAN BIG_ENDIAN
++#endif
++#ifdef BUS_ADRALN
++#  define VKI_BUS_ADRALN BUS_ADRALN
++#endif
++#ifdef BUS_ADRERR
++#  define VKI_BUS_ADRERR BUS_ADRERR
++#endif
++#ifdef BUS_OBJERR
++#  define VKI_BUS_OBJERR BUS_OBJERR
++#endif
++#ifdef BUS_OOMERR
++#  define VKI_BUS_OOMERR BUS_OOMERR
++#endif
++#ifdef CLD_CONTINUED
++#  define VKI_CLD_CONTINUED CLD_CONTINUED
++#endif
++#ifdef CLD_DUMPED
++#  define VKI_CLD_DUMPED CLD_DUMPED
++#endif
++#ifdef CLD_EXITED
++#  define VKI_CLD_EXITED CLD_EXITED
++#endif
++#ifdef CLD_KILLED
++#  define VKI_CLD_KILLED CLD_KILLED
++#endif
++#ifdef CLD_STOPPED
++#  define VKI_CLD_STOPPED CLD_STOPPED
++#endif
++#ifdef CLD_TRAPPED
++#  define VKI_CLD_TRAPPED CLD_TRAPPED
++#endif
++#ifdef CLOCK_MONOTONIC
++#  define VKI_CLOCK_MONOTONIC CLOCK_MONOTONIC
++#endif
++#ifdef CMSG_ALIGN
++#  define VKI_CMSG_ALIGN CMSG_ALIGN
++#endif
++#ifdef CMSG_DATA
++#  define VKI_CMSG_DATA CMSG_DATA
++#endif
++#ifdef CMSG_FIRSTHDR
++#  define VKI_CMSG_FIRSTHDR CMSG_FIRSTHDR
++#endif
++#ifdef CMSG_NXTHDR
++#  define VKI_CMSG_NXTHDR CMSG_NXTHDR
++#endif
++#ifdef CTL_KERN
++#  define VKI_CTL_KERN CTL_KERN
++#endif
++#ifdef E
++#  define VKI_E E
++#endif
++#ifdef E2BIG
++#  define VKI_E2BIG E2BIG
++#endif
++#ifdef EACCES
++#  define VKI_EACCES EACCES
++#endif
++#ifdef EAGAIN
++#  define VKI_EAGAIN EAGAIN
++#endif
++#ifdef EAX
++#  define VKI_EAX EAX
++#endif
++#ifdef EBADF
++#  define VKI_EBADF EBADF
++#endif
++#ifdef EBP
++#  define VKI_EBP EBP
++#endif
++#ifdef EBUSY
++#  define VKI_EBUSY EBUSY
++#endif
++#ifdef EBX
++#  define VKI_EBX EBX
++#endif
++#ifdef ECHILD
++#  define VKI_ECHILD ECHILD
++#endif
++#ifdef EDOM
++#  define VKI_EDOM EDOM
++#endif
++#ifdef EDX
++#  define VKI_EDX EDX
++#endif
++#ifdef EEXIST
++#  define VKI_EEXIST EEXIST
++#endif
++#ifdef EFAULT
++#  define VKI_EFAULT EFAULT
++#endif
++#ifdef EFBIG
++#  define VKI_EFBIG EFBIG
++#endif
++#ifdef EFL
++#  define VKI_EFL EFL
++#endif
++#ifdef EF_MIPS_FP64
++#  define VKI_EF_MIPS_FP64 EF_MIPS_FP64
++#endif
++#ifdef EF_NANOMIPS_ABI_P32
++#  define VKI_EF_NANOMIPS_ABI_P32 EF_NANOMIPS_ABI_P32
++#endif
++#ifdef EINTR
++#  define VKI_EINTR EINTR
++#endif
++#ifdef EINVAL
++#  define VKI_EINVAL EINVAL
++#endif
++#ifdef EIO
++#  define VKI_EIO EIO
++#endif
++#ifdef EIP
++#  define VKI_EIP EIP
++#endif
++#ifdef EISDIR
++#  define VKI_EISDIR EISDIR
++#endif
++#ifdef ELIBBAD
++#  define VKI_ELIBBAD ELIBBAD
++#endif
++#ifdef EMFILE
++#  define VKI_EMFILE EMFILE
++#endif
++#ifdef EMLINK
++#  define VKI_EMLINK EMLINK
++#endif
++#ifdef ENFILE
++#  define VKI_ENFILE ENFILE
++#endif
++#ifdef ENODEV
++#  define VKI_ENODEV ENODEV
++#endif
++#ifdef ENOENT
++#  define VKI_ENOENT ENOENT
++#endif
++#ifdef ENOEXEC
++#  define VKI_ENOEXEC ENOEXEC
++#endif
++#ifdef ENOMEM
++#  define VKI_ENOMEM ENOMEM
++#endif
++#ifdef ENOSPC
++#  define VKI_ENOSPC ENOSPC
++#endif
++#ifdef ENOSYS
++#  define VKI_ENOSYS ENOSYS
++#endif
++#ifdef ENOTBLK
++#  define VKI_ENOTBLK ENOTBLK
++#endif
++#ifdef ENOTDIR
++#  define VKI_ENOTDIR ENOTDIR
++#endif
++#ifdef ENOTTY
++#  define VKI_ENOTTY ENOTTY
++#endif
++#ifdef ENXIO
++#  define VKI_ENXIO ENXIO
++#endif
++#ifdef EOVERFLOW
++#  define VKI_EOVERFLOW EOVERFLOW
++#endif
++#ifdef EPERM
++#  define VKI_EPERM EPERM
++#endif
++#ifdef EPIPE
++#  define VKI_EPIPE EPIPE
++#endif
++#ifdef ERANGE
++#  define VKI_ERANGE ERANGE
++#endif
++#ifdef ERESTART
++#  define VKI_ERESTART ERESTART
++#endif
++#ifdef ERESTARTSYS
++#  define VKI_ERESTARTSYS ERESTARTSYS
++#endif
++#ifdef EROFS
++#  define VKI_EROFS EROFS
++#endif
++#ifdef ERR
++#  define VKI_ERR ERR
++#endif
++#ifdef ESPIPE
++#  define VKI_ESPIPE ESPIPE
++#endif
++#ifdef ESRCH
++#  define VKI_ESRCH ESRCH
++#endif
++#ifdef ETXTBSY
++#  define VKI_ETXTBSY ETXTBSY
++#endif
++#ifdef EXDEV
++#  define VKI_EXDEV EXDEV
++#endif
++#ifdef FD_CLOEXEC
++#  define VKI_FD_CLOEXEC FD_CLOEXEC
++#endif
++#ifdef FLASK_SID_TO_CONTEXT
++#  define VKI_FLASK_SID_TO_CONTEXT FLASK_SID_TO_CONTEXT
++#endif
++#ifdef FPE_FLTDEN
++#  define VKI_FPE_FLTDEN FPE_FLTDEN
++#endif
++#ifdef FPE_FLTDIV
++#  define VKI_FPE_FLTDIV FPE_FLTDIV
++#endif
++#ifdef FPE_FLTINV
++#  define VKI_FPE_FLTINV FPE_FLTINV
++#endif
++#ifdef FPE_FLTOVF
++#  define VKI_FPE_FLTOVF FPE_FLTOVF
++#endif
++#ifdef FPE_FLTRES
++#  define VKI_FPE_FLTRES FPE_FLTRES
++#endif
++#ifdef FPE_FLTSUB
++#  define VKI_FPE_FLTSUB FPE_FLTSUB
++#endif
++#ifdef FPE_FLTUND
++#  define VKI_FPE_FLTUND FPE_FLTUND
++#endif
++#ifdef FPE_INTDIV
++#  define VKI_FPE_INTDIV FPE_INTDIV
++#endif
++#ifdef FPE_INTOVF
++#  define VKI_FPE_INTOVF FPE_INTOVF
++#endif
++#ifdef FP_FR0
++#  define VKI_FP_FR0 FP_FR0
++#endif
++#ifdef FP_FR1
++#  define VKI_FP_FR1 FP_FR1
++#endif
++#ifdef FP_FRE
++#  define VKI_FP_FRE FP_FRE
++#endif
++#ifdef F_DUPFD
++#  define VKI_F_DUPFD F_DUPFD
++#endif
++#ifdef F_GETFD
++#  define VKI_F_GETFD F_GETFD
++#endif
++#ifdef F_GETFL
++#  define VKI_F_GETFL F_GETFL
++#endif
++#ifdef F_GETPATH
++#  define VKI_F_GETPATH F_GETPATH
++#endif
++#ifdef F_KINFO
++#  define VKI_F_KINFO F_KINFO
++#endif
++#ifdef F_SETFD
++#  define VKI_F_SETFD F_SETFD
++#endif
++#ifdef F_SETFL
++#  define VKI_F_SETFL F_SETFL
++#endif
++#ifdef GDT_LWPGS
++#  define VKI_GDT_LWPGS GDT_LWPGS
++#endif
++#ifdef GETALL
++#  define VKI_GETALL GETALL
++#endif
++#ifdef H
++#  define VKI_H H
++#endif
++#ifdef HVM_SAVE_CODE
++#  define VKI_HVM_SAVE_CODE HVM_SAVE_CODE
++#endif
++#ifdef HVM_SAVE_LENGTH
++#  define VKI_HVM_SAVE_LENGTH HVM_SAVE_LENGTH
++#endif
++#ifdef ILL_BADSTK
++#  define VKI_ILL_BADSTK ILL_BADSTK
++#endif
++#ifdef ILL_COPROC
++#  define VKI_ILL_COPROC ILL_COPROC
++#endif
++#ifdef ILL_ILLADR
++#  define VKI_ILL_ILLADR ILL_ILLADR
++#endif
++#ifdef ILL_ILLOPC
++#  define VKI_ILL_ILLOPC ILL_ILLOPC
++#endif
++#ifdef ILL_ILLOPN
++#  define VKI_ILL_ILLOPN ILL_ILLOPN
++#endif
++#ifdef ILL_ILLTRP
++#  define VKI_ILL_ILLTRP ILL_ILLTRP
++#endif
++#ifdef ILL_PRVOPC
++#  define VKI_ILL_PRVOPC ILL_PRVOPC
++#endif
++#ifdef ILL_PRVREG
++#  define VKI_ILL_PRVREG ILL_PRVREG
++#endif
++#ifdef IOC_DIR
++#  define VKI_IOC_DIR IOC_DIR
++#endif
++#ifdef IOC_NONE
++#  define VKI_IOC_NONE IOC_NONE
++#endif
++#ifdef IOC_READ
++#  define VKI_IOC_READ IOC_READ
++#endif
++#ifdef IOC_SIZE
++#  define VKI_IOC_SIZE IOC_SIZE
++#endif
++#ifdef IOC_WRITE
++#  define VKI_IOC_WRITE IOC_WRITE
++#endif
++#ifdef IPC64
++#  define VKI_IPC64 IPC64
++#endif
++#ifdef IPC_64
++#  define VKI_IPC_64 IPC_64
++#endif
++#ifdef IPC_INFO
++#  define VKI_IPC_INFO IPC_INFO
++#endif
++#ifdef IPC_SET
++#  define VKI_IPC_SET IPC_SET
++#endif
++#ifdef IPC_SET64
++#  define VKI_IPC_SET64 IPC_SET64
++#endif
++#ifdef IPC_STAT
++#  define VKI_IPC_STAT IPC_STAT
++#endif
++#ifdef IPC_STAT64
++#  define VKI_IPC_STAT64 IPC_STAT64
++#endif
++#ifdef IPPROTO_TCP
++#  define VKI_IPPROTO_TCP IPPROTO_TCP
++#endif
++#ifdef KERN_PROC
++#  define VKI_KERN_PROC KERN_PROC
++#endif
++#ifdef KERN_PROC_FILEDESC
++#  define VKI_KERN_PROC_FILEDESC KERN_PROC_FILEDESC
++#endif
++#ifdef KINFO_FILE_SIZE
++#  define VKI_KINFO_FILE_SIZE KINFO_FILE_SIZE
++#endif
++#ifdef LITTLE_ENDIAN
++#  define VKI_LITTLE_ENDIAN LITTLE_ENDIAN
++#endif
++#ifdef MADV_GUARD_INSTALL
++#  define VKI_MADV_GUARD_INSTALL MADV_GUARD_INSTALL
++#endif
++#ifdef MADV_GUARD_REMOVE
++#  define VKI_MADV_GUARD_REMOVE MADV_GUARD_REMOVE
++#endif
++#ifdef MAP_32BIT
++#  define VKI_MAP_32BIT MAP_32BIT
++#endif
++#ifdef MAP_ALIGN
++#  define VKI_MAP_ALIGN MAP_ALIGN
++#endif
++#ifdef MAP_ALIGNMENT_MASK
++#  define VKI_MAP_ALIGNMENT_MASK MAP_ALIGNMENT_MASK
++#endif
++#ifdef MAP_ALIGNMENT_SHIFT
++#  define VKI_MAP_ALIGNMENT_SHIFT MAP_ALIGNMENT_SHIFT
++#endif
++#ifdef MAP_ANONYMOUS
++#  define VKI_MAP_ANONYMOUS MAP_ANONYMOUS
++#endif
++#ifdef MAP_FIXED
++#  define VKI_MAP_FIXED MAP_FIXED
++#endif
++#ifdef MAP_FIXED_NOREPLACE
++#  define VKI_MAP_FIXED_NOREPLACE MAP_FIXED_NOREPLACE
++#endif
++#ifdef MAP_GUARD
++#  define VKI_MAP_GUARD MAP_GUARD
++#endif
++#ifdef MAP_PRIVATE
++#  define VKI_MAP_PRIVATE MAP_PRIVATE
++#endif
++#ifdef MAP_STACK
++#  define VKI_MAP_STACK MAP_STACK
++#endif
++#ifdef MAXGETDENTS_SIZE
++#  define VKI_MAXGETDENTS_SIZE MAXGETDENTS_SIZE
++#endif
++#ifdef MAXPATHLEN
++#  define VKI_MAXPATHLEN MAXPATHLEN
++#endif
++#ifdef MAXSIG
++#  define VKI_MAXSIG MAXSIG
++#endif
++#ifdef MAX_PAGE_SIZE
++#  define VKI_MAX_PAGE_SIZE MAX_PAGE_SIZE
++#endif
++#ifdef MINSIGSTKSZ
++#  define VKI_MINSIGSTKSZ MINSIGSTKSZ
++#endif
++#ifdef MIPS32_EF_CP0_EPC
++#  define VKI_MIPS32_EF_CP0_EPC MIPS32_EF_CP0_EPC
++#endif
++#ifdef MIPS32_EF_CP0_STATUS
++#  define VKI_MIPS32_EF_CP0_STATUS MIPS32_EF_CP0_STATUS
++#endif
++#ifdef MIPS32_EF_HI
++#  define VKI_MIPS32_EF_HI MIPS32_EF_HI
++#endif
++#ifdef MIPS32_EF_LO
++#  define VKI_MIPS32_EF_LO MIPS32_EF_LO
++#endif
++#ifdef MIPS32_EF_R
++#  define VKI_MIPS32_EF_R MIPS32_EF_R
++#endif
++#ifdef MIPS64_EF_CP0_EPC
++#  define VKI_MIPS64_EF_CP0_EPC MIPS64_EF_CP0_EPC
++#endif
++#ifdef MIPS64_EF_CP0_STATUS
++#  define VKI_MIPS64_EF_CP0_STATUS MIPS64_EF_CP0_STATUS
++#endif
++#ifdef MIPS64_EF_HI
++#  define VKI_MIPS64_EF_HI MIPS64_EF_HI
++#endif
++#ifdef MIPS64_EF_LO
++#  define VKI_MIPS64_EF_LO MIPS64_EF_LO
++#endif
++#ifdef MIPS64_EF_R
++#  define VKI_MIPS64_EF_R MIPS64_EF_R
++#endif
++#ifdef MIPS_ABI_FP_64
++#  define VKI_MIPS_ABI_FP_64 MIPS_ABI_FP_64
++#endif
++#ifdef MIPS_ABI_FP_64A
++#  define VKI_MIPS_ABI_FP_64A MIPS_ABI_FP_64A
++#endif
++#ifdef MIPS_ABI_FP_ANY
++#  define VKI_MIPS_ABI_FP_ANY MIPS_ABI_FP_ANY
++#endif
++#ifdef MIPS_ABI_FP_DOUBLE
++#  define VKI_MIPS_ABI_FP_DOUBLE MIPS_ABI_FP_DOUBLE
++#endif
++#ifdef MIPS_ABI_FP_OLD_64
++#  define VKI_MIPS_ABI_FP_OLD_64 MIPS_ABI_FP_OLD_64
++#endif
++#ifdef MIPS_ABI_FP_SINGLE
++#  define VKI_MIPS_ABI_FP_SINGLE MIPS_ABI_FP_SINGLE
++#endif
++#ifdef MIPS_ABI_FP_SOFT
++#  define VKI_MIPS_ABI_FP_SOFT MIPS_ABI_FP_SOFT
++#endif
++#ifdef MIPS_ABI_FP_UNKNOWN
++#  define VKI_MIPS_ABI_FP_UNKNOWN MIPS_ABI_FP_UNKNOWN
++#endif
++#ifdef MIPS_ABI_FP_XX
++#  define VKI_MIPS_ABI_FP_XX MIPS_ABI_FP_XX
++#endif
++#ifdef MREMAP_FIXED
++#  define VKI_MREMAP_FIXED MREMAP_FIXED
++#endif
++#ifdef MREMAP_MAYMOVE
++#  define VKI_MREMAP_MAYMOVE MREMAP_MAYMOVE
++#endif
++#ifdef MSG_NOSIGNAL
++#  define VKI_MSG_NOSIGNAL MSG_NOSIGNAL
++#endif
++#ifdef NSIG
++#  define VKI_NSIG NSIG
++#endif
++#ifdef NSIG_BPW
++#  define VKI_NSIG_BPW NSIG_BPW
++#endif
++#ifdef NSIG_WORDS
++#  define VKI_NSIG_WORDS NSIG_WORDS
++#endif
++#ifdef NT_FREEBSD_ABI_TAG
++#  define VKI_NT_FREEBSD_ABI_TAG NT_FREEBSD_ABI_TAG
++#endif
++#ifdef O_CREAT
++#  define VKI_O_CREAT O_CREAT
++#endif
++#ifdef O_DIRECT
++#  define VKI_O_DIRECT O_DIRECT
++#endif
++#ifdef O_EXCL
++#  define VKI_O_EXCL O_EXCL
++#endif
++#ifdef O_LARGEFILE
++#  define VKI_O_LARGEFILE O_LARGEFILE
++#endif
++#ifdef O_NONBLOCK
++#  define VKI_O_NONBLOCK O_NONBLOCK
++#endif
++#ifdef O_RDONLY
++#  define VKI_O_RDONLY O_RDONLY
++#endif
++#ifdef O_RDWR
++#  define VKI_O_RDWR O_RDWR
++#endif
++#ifdef O_TRUNC
++#  define VKI_O_TRUNC O_TRUNC
++#endif
++#ifdef O_WRONLY
++#  define VKI_O_WRONLY O_WRONLY
++#endif
++#ifdef PAGE_SHIFT
++#  define VKI_PAGE_SHIFT PAGE_SHIFT
++#endif
++#ifdef PAGE_SIZE
++#  define VKI_PAGE_SIZE PAGE_SIZE
++#endif
++#ifdef PATH_MAX
++#  define VKI_PATH_MAX PATH_MAX
++#endif
++#ifdef POLLERR
++#  define VKI_POLLERR POLLERR
++#endif
++#ifdef POLLHUP
++#  define VKI_POLLHUP POLLHUP
++#endif
++#ifdef POLLIN
++#  define VKI_POLLIN POLLIN
++#endif
++#ifdef POLLNAL
++#  define VKI_POLLNAL POLLNAL
++#endif
++#ifdef POLLNVAL
++#  define VKI_POLLNVAL POLLNVAL
++#endif
++#ifdef POLLOUT
++#  define VKI_POLLOUT POLLOUT
++#endif
++#ifdef PROT_EXEC
++#  define VKI_PROT_EXEC PROT_EXEC
++#endif
++#ifdef PROT_GROWSDOWN
++#  define VKI_PROT_GROWSDOWN PROT_GROWSDOWN
++#endif
++#ifdef PROT_GROWSUP
++#  define VKI_PROT_GROWSUP PROT_GROWSUP
++#endif
++#ifdef PROT_NONE
++#  define VKI_PROT_NONE PROT_NONE
++#endif
++#ifdef PROT_READ
++#  define VKI_PROT_READ PROT_READ
++#endif
++#ifdef PROT_WRITE
++#  define VKI_PROT_WRITE PROT_WRITE
++#endif
++#ifdef PRPSINFO_VERSION
++#  define VKI_PRPSINFO_VERSION PRPSINFO_VERSION
++#endif
++#ifdef PRSTATUS_VERSION
++#  define VKI_PRSTATUS_VERSION PRSTATUS_VERSION
++#endif
++#ifdef PR_GET_FP_MODE
++#  define VKI_PR_GET_FP_MODE PR_GET_FP_MODE
++#endif
++#ifdef PSR_C
++#  define VKI_PSR_C PSR_C
++#endif
++#ifdef PT_CCR
++#  define VKI_PT_CCR PT_CCR
++#endif
++#ifdef PT_LNK
++#  define VKI_PT_LNK PT_LNK
++#endif
++#ifdef PT_MIPS_ABIFLAGS
++#  define VKI_PT_MIPS_ABIFLAGS PT_MIPS_ABIFLAGS
++#endif
++#ifdef PT_NIP
++#  define VKI_PT_NIP PT_NIP
++#endif
++#ifdef PT_PTRACED
++#  define VKI_PT_PTRACED PT_PTRACED
++#endif
++#ifdef PT_R1
++#  define VKI_PT_R1 PT_R1
++#endif
++#ifdef PT_R3
++#  define VKI_PT_R3 PT_R3
++#endif
++#ifdef PT_SUNWDTRACE_SIZE
++#  define VKI_PT_SUNWDTRACE_SIZE PT_SUNWDTRACE_SIZE
++#endif
++#ifdef P_ALL
++#  define VKI_P_ALL P_ALL
++#endif
++#ifdef P_PGID
++#  define VKI_P_PGID P_PGID
++#endif
++#ifdef P_PID
++#  define VKI_P_PID P_PID
++#endif
++#ifdef REG_RAX
++#  define VKI_REG_RAX REG_RAX
++#endif
++#ifdef REG_RBP
++#  define VKI_REG_RBP REG_RBP
++#endif
++#ifdef REG_RBX
++#  define VKI_REG_RBX REG_RBX
++#endif
++#ifdef REG_RDX
++#  define VKI_REG_RDX REG_RDX
++#endif
++#ifdef REG_RFL
++#  define VKI_REG_RFL REG_RFL
++#endif
++#ifdef REG_RIP
++#  define VKI_REG_RIP REG_RIP
++#endif
++#ifdef REG_RSP
++#  define VKI_REG_RSP REG_RSP
++#endif
++#ifdef RLIM64_INFINITY
++#  define VKI_RLIM64_INFINITY RLIM64_INFINITY
++#endif
++#ifdef RLIMIT_CORE
++#  define VKI_RLIMIT_CORE RLIMIT_CORE
++#endif
++#ifdef RLIMIT_DATA
++#  define VKI_RLIMIT_DATA RLIMIT_DATA
++#endif
++#ifdef RLIMIT_NOFILE
++#  define VKI_RLIMIT_NOFILE RLIMIT_NOFILE
++#endif
++#ifdef RLIMIT_STACK
++#  define VKI_RLIMIT_STACK RLIMIT_STACK
++#endif
++#ifdef RLIM_INFINITY
++#  define VKI_RLIM_INFINITY RLIM_INFINITY
++#endif
++#ifdef RUSAGE_SELF
++#  define VKI_RUSAGE_SELF RUSAGE_SELF
++#endif
++#ifdef R_OK
++#  define VKI_R_OK R_OK
++#endif
++#ifdef SA_NOCLDSTOP
++#  define VKI_SA_NOCLDSTOP SA_NOCLDSTOP
++#endif
++#ifdef SA_NOCLDWAIT
++#  define VKI_SA_NOCLDWAIT SA_NOCLDWAIT
++#endif
++#ifdef SA_NODEFER
++#  define VKI_SA_NODEFER SA_NODEFER
++#endif
++#ifdef SA_NOMASK
++#  define VKI_SA_NOMASK SA_NOMASK
++#endif
++#ifdef SA_ONESHOT
++#  define VKI_SA_ONESHOT SA_ONESHOT
++#endif
++#ifdef SA_ONSTACK
++#  define VKI_SA_ONSTACK SA_ONSTACK
++#endif
++#ifdef SA_RESETHAND
++#  define VKI_SA_RESETHAND SA_RESETHAND
++#endif
++#ifdef SA_RESTART
++#  define VKI_SA_RESTART SA_RESTART
++#endif
++#ifdef SA_RESTORER
++#  define VKI_SA_RESTORER SA_RESTORER
++#endif
++#ifdef SA_SIGINFO
++#  define VKI_SA_SIGINFO SA_SIGINFO
++#endif
++#ifdef SCM_RIGHTS
++#  define VKI_SCM_RIGHTS SCM_RIGHTS
++#endif
++#ifdef SEEK_SET
++#  define VKI_SEEK_SET SEEK_SET
++#endif
++#ifdef SEGV_ACCERR
++#  define VKI_SEGV_ACCERR SEGV_ACCERR
++#endif
++#ifdef SEGV_MADE_UP_GPF
++#  define VKI_SEGV_MADE_UP_GPF SEGV_MADE_UP_GPF
++#endif
++#ifdef SEGV_MAPERR
++#  define VKI_SEGV_MAPERR SEGV_MAPERR
++#endif
++#ifdef SEGV_PAGE_FAULT
++#  define VKI_SEGV_PAGE_FAULT SEGV_PAGE_FAULT
++#endif
++#ifdef SEMCTL
++#  define VKI_SEMCTL SEMCTL
++#endif
++#ifdef SEM_INFO
++#  define VKI_SEM_INFO SEM_INFO
++#endif
++#ifdef SEM_STAT
++#  define VKI_SEM_STAT SEM_STAT
++#endif
++#ifdef SETALL
++#  define VKI_SETALL SETALL
++#endif
++#ifdef SETCONTEXT
++#  define VKI_SETCONTEXT SETCONTEXT
++#endif
++#ifdef SET_SIGMASK
++#  define VKI_SET_SIGMASK SET_SIGMASK
++#endif
++#ifdef SHMCTL
++#  define VKI_SHMCTL SHMCTL
++#endif
++#ifdef SHMLBA
++#  define VKI_SHMLBA SHMLBA
++#endif
++#ifdef SHM_INFO
++#  define VKI_SHM_INFO SHM_INFO
++#endif
++#ifdef SHM_RDONLY
++#  define VKI_SHM_RDONLY SHM_RDONLY
++#endif
++#ifdef SHM_STAT
++#  define VKI_SHM_STAT SHM_STAT
++#endif
++#ifdef SIGABRT
++#  define VKI_SIGABRT SIGABRT
++#endif
++#ifdef SIGALRM
++#  define VKI_SIGALRM SIGALRM
++#endif
++#ifdef SIGBUS
++#  define VKI_SIGBUS SIGBUS
++#endif
++#ifdef SIGCANCEL
++#  define VKI_SIGCANCEL SIGCANCEL
++#endif
++#ifdef SIGCHLD
++#  define VKI_SIGCHLD SIGCHLD
++#endif
++#ifdef SIGCLD
++#  define VKI_SIGCLD SIGCLD
++#endif
++#ifdef SIGCONT
++#  define VKI_SIGCONT SIGCONT
++#endif
++#ifdef SIGDANGER
++#  define VKI_SIGDANGER SIGDANGER
++#endif
++#ifdef SIGEMT
++#  define VKI_SIGEMT SIGEMT
++#endif
++#ifdef SIGFPE
++#  define VKI_SIGFPE SIGFPE
++#endif
++#ifdef SIGFREEZE
++#  define VKI_SIGFREEZE SIGFREEZE
++#endif
++#ifdef SIGGRANT
++#  define VKI_SIGGRANT SIGGRANT
++#endif
++#ifdef SIGHUP
++#  define VKI_SIGHUP SIGHUP
++#endif
++#ifdef SIGILL
++#  define VKI_SIGILL SIGILL
++#endif
++#ifdef SIGINFO
++#  define VKI_SIGINFO SIGINFO
++#endif
++#ifdef SIGINFO_
++#  define VKI_SIGINFO_ SIGINFO_
++#endif
++#ifdef SIGINT
++#  define VKI_SIGINT SIGINT
++#endif
++#ifdef SIGIO
++#  define VKI_SIGIO SIGIO
++#endif
++#ifdef SIGJVM1
++#  define VKI_SIGJVM1 SIGJVM1
++#endif
++#ifdef SIGJVM2
++#  define VKI_SIGJVM2 SIGJVM2
++#endif
++#ifdef SIGKILL
++#  define VKI_SIGKILL SIGKILL
++#endif
++#ifdef SIGLIBRT
++#  define VKI_SIGLIBRT SIGLIBRT
++#endif
++#ifdef SIGLOST
++#  define VKI_SIGLOST SIGLOST
++#endif
++#ifdef SIGLWP
++#  define VKI_SIGLWP SIGLWP
++#endif
++#ifdef SIGMSG
++#  define VKI_SIGMSG SIGMSG
++#endif
++#ifdef SIGPHONE
++#  define VKI_SIGPHONE SIGPHONE
++#endif
++#ifdef SIGPIPE
++#  define VKI_SIGPIPE SIGPIPE
++#endif
++#ifdef SIGPOLL
++#  define VKI_SIGPOLL SIGPOLL
++#endif
++#ifdef SIGPRIO
++#  define VKI_SIGPRIO SIGPRIO
++#endif
++#ifdef SIGPROF
++#  define VKI_SIGPROF SIGPROF
++#endif
++#ifdef SIGPWR
++#  define VKI_SIGPWR SIGPWR
++#endif
++#ifdef SIGQUIT
++#  define VKI_SIGQUIT SIGQUIT
++#endif
++#ifdef SIGRETRACT
++#  define VKI_SIGRETRACT SIGRETRACT
++#endif
++#ifdef SIGRTMAX
++#  define VKI_SIGRTMAX SIGRTMAX
++#endif
++#ifdef SIGRTMIN
++#  define VKI_SIGRTMIN SIGRTMIN
++#endif
++#ifdef SIGSAK
++#  define VKI_SIGSAK SIGSAK
++#endif
++#ifdef SIGSEGV
++#  define VKI_SIGSEGV SIGSEGV
++#endif
++#ifdef SIGSOUND
++#  define VKI_SIGSOUND SIGSOUND
++#endif
++#ifdef SIGSTKFLT
++#  define VKI_SIGSTKFLT SIGSTKFLT
++#endif
++#ifdef SIGSTOP
++#  define VKI_SIGSTOP SIGSTOP
++#endif
++#ifdef SIGSYS
++#  define VKI_SIGSYS SIGSYS
++#endif
++#ifdef SIGTERM
++#  define VKI_SIGTERM SIGTERM
++#endif
++#ifdef SIGTHAW
++#  define VKI_SIGTHAW SIGTHAW
++#endif
++#ifdef SIGTHR
++#  define VKI_SIGTHR SIGTHR
++#endif
++#ifdef SIGTRAP
++#  define VKI_SIGTRAP SIGTRAP
++#endif
++#ifdef SIGTSTP
++#  define VKI_SIGTSTP SIGTSTP
++#endif
++#ifdef SIGTTIN
++#  define VKI_SIGTTIN SIGTTIN
++#endif
++#ifdef SIGTTOU
++#  define VKI_SIGTTOU SIGTTOU
++#endif
++#ifdef SIGUNUSED
++#  define VKI_SIGUNUSED SIGUNUSED
++#endif
++#ifdef SIGURG
++#  define VKI_SIGURG SIGURG
++#endif
++#ifdef SIGUSR1
++#  define VKI_SIGUSR1 SIGUSR1
++#endif
++#ifdef SIGUSR2
++#  define VKI_SIGUSR2 SIGUSR2
++#endif
++#ifdef SIGVG
++#  define VKI_SIGVG SIGVG
++#endif
++#ifdef SIGVTALRM
++#  define VKI_SIGVTALRM SIGVTALRM
++#endif
++#ifdef SIGWAITING
++#  define VKI_SIGWAITING SIGWAITING
++#endif
++#ifdef SIGWINCH
++#  define VKI_SIGWINCH SIGWINCH
++#endif
++#ifdef SIGWIND
++#  define VKI_SIGWIND SIGWIND
++#endif
++#ifdef SIGXCPU
++#  define VKI_SIGXCPU SIGXCPU
++#endif
++#ifdef SIGXFSZ
++#  define VKI_SIGXFSZ SIGXFSZ
++#endif
++#ifdef SIGXRES
++#  define VKI_SIGXRES SIGXRES
++#endif
++#ifdef SIG_BLOCK
++#  define VKI_SIG_BLOCK SIG_BLOCK
++#endif
++#ifdef SIG_DFL
++#  define VKI_SIG_DFL SIG_DFL
++#endif
++#ifdef SIG_IGN
++#  define VKI_SIG_IGN SIG_IGN
++#endif
++#ifdef SIG_SETMASK
++#  define VKI_SIG_SETMASK SIG_SETMASK
++#endif
++#ifdef SIG_UNBLOCK
++#  define VKI_SIG_UNBLOCK SIG_UNBLOCK
++#endif
++#ifdef SI_LWP
++#  define VKI_SI_LWP SI_LWP
++#endif
++#ifdef SI_TKILL
++#  define VKI_SI_TKILL SI_TKILL
++#endif
++#ifdef SI_USER
++#  define VKI_SI_USER SI_USER
++#endif
++#ifdef SOCK_STREAM
++#  define VKI_SOCK_STREAM SOCK_STREAM
++#endif
++#ifdef SOL_SOCKET
++#  define VKI_SOL_SOCKET SOL_SOCKET
++#endif
++#ifdef SOV_DEFAULT
++#  define VKI_SOV_DEFAULT SOV_DEFAULT
++#endif
++#ifdef SO_NOSIGPIPE
++#  define VKI_SO_NOSIGPIPE SO_NOSIGPIPE
++#endif
++#ifdef SO_TYPE
++#  define VKI_SO_TYPE SO_TYPE
++#endif
++#ifdef SS_DISABLE
++#  define VKI_SS_DISABLE SS_DISABLE
++#endif
++#ifdef SS_ONSTACK
++#  define VKI_SS_ONSTACK SS_ONSTACK
++#endif
++#ifdef STATX_ALL
++#  define VKI_STATX_ALL STATX_ALL
++#endif
++#ifdef SYS_CONNECT
++#  define VKI_SYS_CONNECT SYS_CONNECT
++#endif
++#ifdef SYS_GETPEERNAME
++#  define VKI_SYS_GETPEERNAME SYS_GETPEERNAME
++#endif
++#ifdef SYS_GETSOCKNAME
++#  define VKI_SYS_GETSOCKNAME SYS_GETSOCKNAME
++#endif
++#ifdef SYS_GETSOCKOPT
++#  define VKI_SYS_GETSOCKOPT SYS_GETSOCKOPT
++#endif
++#ifdef SYS_SEND
++#  define VKI_SYS_SEND SYS_SEND
++#endif
++#ifdef SYS_SETSOCKOPT
++#  define VKI_SYS_SETSOCKOPT SYS_SETSOCKOPT
++#endif
++#ifdef SYS_SOCKET
++#  define VKI_SYS_SOCKET SYS_SOCKET
++#endif
++#ifdef S_IFIFO
++#  define VKI_S_IFIFO S_IFIFO
++#endif
++#ifdef S_IRGRP
++#  define VKI_S_IRGRP S_IRGRP
++#endif
++#ifdef S_IROTH
++#  define VKI_S_IROTH S_IROTH
++#endif
++#ifdef S_IRUSR
++#  define VKI_S_IRUSR S_IRUSR
++#endif
++#ifdef S_ISBLK
++#  define VKI_S_ISBLK S_ISBLK
++#endif
++#ifdef S_ISCHR
++#  define VKI_S_ISCHR S_ISCHR
++#endif
++#ifdef S_ISDIR
++#  define VKI_S_ISDIR S_ISDIR
++#endif
++#ifdef S_ISGID
++#  define VKI_S_ISGID S_ISGID
++#endif
++#ifdef S_ISLNK
++#  define VKI_S_ISLNK S_ISLNK
++#endif
++#ifdef S_ISREG
++#  define VKI_S_ISREG S_ISREG
++#endif
++#ifdef S_ISUID
++#  define VKI_S_ISUID S_ISUID
++#endif
++#ifdef S_IWOTH
++#  define VKI_S_IWOTH S_IWOTH
++#endif
++#ifdef S_IWUSR
++#  define VKI_S_IWUSR S_IWUSR
++#endif
++#ifdef S_IXGRP
++#  define VKI_S_IXGRP S_IXGRP
++#endif
++#ifdef S_IXOTH
++#  define VKI_S_IXOTH S_IXOTH
++#endif
++#ifdef S_IXUSR
++#  define VKI_S_IXUSR S_IXUSR
++#endif
++#ifdef TCP_NODELAY
++#  define VKI_TCP_NODELAY TCP_NODELAY
++#endif
++#ifdef TRAPNO
++#  define VKI_TRAPNO TRAPNO
++#endif
++#ifdef TRAP_BRKPT
++#  define VKI_TRAP_BRKPT TRAP_BRKPT
++#endif
++#ifdef T_BPTFLT
++#  define VKI_T_BPTFLT T_BPTFLT
++#endif
++#ifdef UC_FLAVOR
++#  define VKI_UC_FLAVOR UC_FLAVOR
++#endif
++#ifdef UC_TRAD
++#  define VKI_UC_TRAD UC_TRAD
++#endif
++#ifdef UESP
++#  define VKI_UESP UESP
++#endif
++#ifdef USRSTACK
++#  define VKI_USRSTACK USRSTACK
++#endif
++#ifdef USRSTACK64
++#  define VKI_USRSTACK64 USRSTACK64
++#endif
++#ifdef WCONTFLG
++#  define VKI_WCONTFLG WCONTFLG
++#endif
++#ifdef WCOREFLG
++#  define VKI_WCOREFLG WCOREFLG
++#endif
++#ifdef WEXITED
++#  define VKI_WEXITED WEXITED
++#endif
++#ifdef WSTOPFLG
++#  define VKI_WSTOPFLG WSTOPFLG
++#endif
++#ifdef WTRAPPED
++#  define VKI_WTRAPPED WTRAPPED
++#endif
++#ifdef W_OK
++#  define VKI_W_OK W_OK
++#endif
++#ifdef XENMAPSPACE_
++#  define VKI_XENMAPSPACE_ XENMAPSPACE_
++#endif
++#ifdef XENMEM_
++#  define VKI_XENMEM_ XENMEM_
++#endif
++#ifdef XENVER_
++#  define VKI_XENVER_ XENVER_
++#endif
++#ifdef XEN_
++#  define VKI_XEN_ XEN_
++#endif
++#ifdef XEN_DOMCTL_
++#  define VKI_XEN_DOMCTL_ XEN_DOMCTL_
++#endif
++#ifdef XEN_DOMCTL_DEV_DT
++#  define VKI_XEN_DOMCTL_DEV_DT XEN_DOMCTL_DEV_DT
++#endif
++#ifdef XEN_DOMCTL_DEV_PCI
++#  define VKI_XEN_DOMCTL_DEV_PCI XEN_DOMCTL_DEV_PCI
++#endif
++#ifdef XEN_DOMCTL_MONITOR_EVENT_GUEST_REQUEST
++#  define VKI_XEN_DOMCTL_MONITOR_EVENT_GUEST_REQUEST XEN_DOMCTL_MONITOR_EVENT_GUEST_REQUEST
++#endif
++#ifdef XEN_DOMCTL_MONITOR_EVENT_MOV_TO_MSR
++#  define VKI_XEN_DOMCTL_MONITOR_EVENT_MOV_TO_MSR XEN_DOMCTL_MONITOR_EVENT_MOV_TO_MSR
++#endif
++#ifdef XEN_DOMCTL_MONITOR_EVENT_WRITE_CTRLREG
++#  define VKI_XEN_DOMCTL_MONITOR_EVENT_WRITE_CTRLREG XEN_DOMCTL_MONITOR_EVENT_WRITE_CTRLREG
++#endif
++#ifdef XEN_DOMCTL_MONITOR_OP_DISABLE
++#  define VKI_XEN_DOMCTL_MONITOR_OP_DISABLE XEN_DOMCTL_MONITOR_OP_DISABLE
++#endif
++#ifdef XEN_DOMCTL_MONITOR_OP_ENABLE
++#  define VKI_XEN_DOMCTL_MONITOR_OP_ENABLE XEN_DOMCTL_MONITOR_OP_ENABLE
++#endif
++#ifdef XEN_DOMCTL_MONITOR_OP_GET_CAPABILITIES
++#  define VKI_XEN_DOMCTL_MONITOR_OP_GET_CAPABILITIES XEN_DOMCTL_MONITOR_OP_GET_CAPABILITIES
++#endif
++#ifdef XEN_DOMCTL_SCHEDOP_
++#  define VKI_XEN_DOMCTL_SCHEDOP_ XEN_DOMCTL_SCHEDOP_
++#endif
++#ifdef XEN_DOMCTL_SHADOW_OP_CLEAN
++#  define VKI_XEN_DOMCTL_SHADOW_OP_CLEAN XEN_DOMCTL_SHADOW_OP_CLEAN
++#endif
++#ifdef XEN_DOMCTL_SHADOW_OP_ENABLE
++#  define VKI_XEN_DOMCTL_SHADOW_OP_ENABLE XEN_DOMCTL_SHADOW_OP_ENABLE
++#endif
++#ifdef XEN_DOMCTL_SHADOW_OP_ENABLE_LOGDIRTY
++#  define VKI_XEN_DOMCTL_SHADOW_OP_ENABLE_LOGDIRTY XEN_DOMCTL_SHADOW_OP_ENABLE_LOGDIRTY
++#endif
++#ifdef XEN_DOMCTL_SHADOW_OP_GET_ALLOCATION
++#  define VKI_XEN_DOMCTL_SHADOW_OP_GET_ALLOCATION XEN_DOMCTL_SHADOW_OP_GET_ALLOCATION
++#endif
++#ifdef XEN_DOMCTL_SHADOW_OP_OFF
++#  define VKI_XEN_DOMCTL_SHADOW_OP_OFF XEN_DOMCTL_SHADOW_OP_OFF
++#endif
++#ifdef XEN_DOMCTL_SHADOW_OP_PEEK
++#  define VKI_XEN_DOMCTL_SHADOW_OP_PEEK XEN_DOMCTL_SHADOW_OP_PEEK
++#endif
++#ifdef XEN_DOMCTL_SHADOW_OP_SET_ALLOCATION
++#  define VKI_XEN_DOMCTL_SHADOW_OP_SET_ALLOCATION XEN_DOMCTL_SHADOW_OP_SET_ALLOCATION
++#endif
++#ifdef XEN_EVTCHNOP_
++#  define VKI_XEN_EVTCHNOP_ XEN_EVTCHNOP_
++#endif
++#ifdef XEN_GNTTABOP_
++#  define VKI_XEN_GNTTABOP_ XEN_GNTTABOP_
++#endif
++#ifdef XEN_HVMOP_
++#  define VKI_XEN_HVMOP_ XEN_HVMOP_
++#endif
++#ifdef XEN_MAP_PIRQ_TYPE_GSI
++#  define VKI_XEN_MAP_PIRQ_TYPE_GSI XEN_MAP_PIRQ_TYPE_GSI
++#endif
++#ifdef XEN_MAP_PIRQ_TYPE_MSI
++#  define VKI_XEN_MAP_PIRQ_TYPE_MSI XEN_MAP_PIRQ_TYPE_MSI
++#endif
++#ifdef XEN_MAP_PIRQ_TYPE_MSI_SEG
++#  define VKI_XEN_MAP_PIRQ_TYPE_MSI_SEG XEN_MAP_PIRQ_TYPE_MSI_SEG
++#endif
++#ifdef XEN_MAP_PIRQ_TYPE_MULTI_MSI
++#  define VKI_XEN_MAP_PIRQ_TYPE_MULTI_MSI XEN_MAP_PIRQ_TYPE_MULTI_MSI
++#endif
++#ifdef XEN_MMUEXT_CLEAR_PAGE
++#  define VKI_XEN_MMUEXT_CLEAR_PAGE XEN_MMUEXT_CLEAR_PAGE
++#endif
++#ifdef XEN_MMUEXT_COPY_PAGE
++#  define VKI_XEN_MMUEXT_COPY_PAGE XEN_MMUEXT_COPY_PAGE
++#endif
++#ifdef XEN_MMUEXT_FLUSH_CACHE
++#  define VKI_XEN_MMUEXT_FLUSH_CACHE XEN_MMUEXT_FLUSH_CACHE
++#endif
++#ifdef XEN_MMUEXT_FLUSH_CACHE_GLOBAL
++#  define VKI_XEN_MMUEXT_FLUSH_CACHE_GLOBAL XEN_MMUEXT_FLUSH_CACHE_GLOBAL
++#endif
++#ifdef XEN_MMUEXT_INVLPG_ALL
++#  define VKI_XEN_MMUEXT_INVLPG_ALL XEN_MMUEXT_INVLPG_ALL
++#endif
++#ifdef XEN_MMUEXT_INVLPG_LOCAL
++#  define VKI_XEN_MMUEXT_INVLPG_LOCAL XEN_MMUEXT_INVLPG_LOCAL
++#endif
++#ifdef XEN_MMUEXT_INVLPG_MULTI
++#  define VKI_XEN_MMUEXT_INVLPG_MULTI XEN_MMUEXT_INVLPG_MULTI
++#endif
++#ifdef XEN_MMUEXT_MARK_SUPER
++#  define VKI_XEN_MMUEXT_MARK_SUPER XEN_MMUEXT_MARK_SUPER
++#endif
++#ifdef XEN_MMUEXT_NEW_BASEPTR
++#  define VKI_XEN_MMUEXT_NEW_BASEPTR XEN_MMUEXT_NEW_BASEPTR
++#endif
++#ifdef XEN_MMUEXT_NEW_USER_BASEPTR
++#  define VKI_XEN_MMUEXT_NEW_USER_BASEPTR XEN_MMUEXT_NEW_USER_BASEPTR
++#endif
++#ifdef XEN_MMUEXT_PIN_L1_TABLE
++#  define VKI_XEN_MMUEXT_PIN_L1_TABLE XEN_MMUEXT_PIN_L1_TABLE
++#endif
++#ifdef XEN_MMUEXT_PIN_L2_TABLE
++#  define VKI_XEN_MMUEXT_PIN_L2_TABLE XEN_MMUEXT_PIN_L2_TABLE
++#endif
++#ifdef XEN_MMUEXT_PIN_L3_TABLE
++#  define VKI_XEN_MMUEXT_PIN_L3_TABLE XEN_MMUEXT_PIN_L3_TABLE
++#endif
++#ifdef XEN_MMUEXT_PIN_L4_TABLE
++#  define VKI_XEN_MMUEXT_PIN_L4_TABLE XEN_MMUEXT_PIN_L4_TABLE
++#endif
++#ifdef XEN_MMUEXT_SET_LDT
++#  define VKI_XEN_MMUEXT_SET_LDT XEN_MMUEXT_SET_LDT
++#endif
++#ifdef XEN_MMUEXT_TLB_FLUSH_ALL
++#  define VKI_XEN_MMUEXT_TLB_FLUSH_ALL XEN_MMUEXT_TLB_FLUSH_ALL
++#endif
++#ifdef XEN_MMUEXT_TLB_FLUSH_LOCAL
++#  define VKI_XEN_MMUEXT_TLB_FLUSH_LOCAL XEN_MMUEXT_TLB_FLUSH_LOCAL
++#endif
++#ifdef XEN_MMUEXT_TLB_FLUSH_MULTI
++#  define VKI_XEN_MMUEXT_TLB_FLUSH_MULTI XEN_MMUEXT_TLB_FLUSH_MULTI
++#endif
++#ifdef XEN_MMUEXT_UNMARK_SUPER
++#  define VKI_XEN_MMUEXT_UNMARK_SUPER XEN_MMUEXT_UNMARK_SUPER
++#endif
++#ifdef XEN_MMUEXT_UNPIN_TABLE
++#  define VKI_XEN_MMUEXT_UNPIN_TABLE XEN_MMUEXT_UNPIN_TABLE
++#endif
++#ifdef XEN_PHYSDEVOP_
++#  define VKI_XEN_PHYSDEVOP_ XEN_PHYSDEVOP_
++#endif
++#ifdef XEN_SCHEDOP_
++#  define VKI_XEN_SCHEDOP_ XEN_SCHEDOP_
++#endif
++#ifdef XEN_SCHEDULER_ARINC653
++#  define VKI_XEN_SCHEDULER_ARINC653 XEN_SCHEDULER_ARINC653
++#endif
++#ifdef XEN_SCHEDULER_CREDIT
++#  define VKI_XEN_SCHEDULER_CREDIT XEN_SCHEDULER_CREDIT
++#endif
++#ifdef XEN_SCHEDULER_CREDIT2
++#  define VKI_XEN_SCHEDULER_CREDIT2 XEN_SCHEDULER_CREDIT2
++#endif
++#ifdef XEN_SCHEDULER_RTDS
++#  define VKI_XEN_SCHEDULER_RTDS XEN_SCHEDULER_RTDS
++#endif
++#ifdef XEN_SCHEDULER_SEDF
++#  define VKI_XEN_SCHEDULER_SEDF XEN_SCHEDULER_SEDF
++#endif
++#ifdef XEN_SYSCTL_
++#  define VKI_XEN_SYSCTL_ XEN_SYSCTL_
++#endif
++#ifdef XEN_SYSCTL_CPUPOOL_OP_ADDCPU
++#  define VKI_XEN_SYSCTL_CPUPOOL_OP_ADDCPU XEN_SYSCTL_CPUPOOL_OP_ADDCPU
++#endif
++#ifdef XEN_SYSCTL_CPUPOOL_OP_CREATE
++#  define VKI_XEN_SYSCTL_CPUPOOL_OP_CREATE XEN_SYSCTL_CPUPOOL_OP_CREATE
++#endif
++#ifdef XEN_SYSCTL_CPUPOOL_OP_DESTROY
++#  define VKI_XEN_SYSCTL_CPUPOOL_OP_DESTROY XEN_SYSCTL_CPUPOOL_OP_DESTROY
++#endif
++#ifdef XEN_SYSCTL_CPUPOOL_OP_FREEINFO
++#  define VKI_XEN_SYSCTL_CPUPOOL_OP_FREEINFO XEN_SYSCTL_CPUPOOL_OP_FREEINFO
++#endif
++#ifdef XEN_SYSCTL_CPUPOOL_OP_INFO
++#  define VKI_XEN_SYSCTL_CPUPOOL_OP_INFO XEN_SYSCTL_CPUPOOL_OP_INFO
++#endif
++#ifdef XEN_SYSCTL_CPUPOOL_OP_MOVEDOMAIN
++#  define VKI_XEN_SYSCTL_CPUPOOL_OP_MOVEDOMAIN XEN_SYSCTL_CPUPOOL_OP_MOVEDOMAIN
++#endif
++#ifdef XEN_SYSCTL_CPUPOOL_OP_RMCPU
++#  define VKI_XEN_SYSCTL_CPUPOOL_OP_RMCPU XEN_SYSCTL_CPUPOOL_OP_RMCPU
++#endif
++#ifdef XEN_TMEMC_
++#  define VKI_XEN_TMEMC_ XEN_TMEMC_
++#endif
++#ifdef XEN_TMEM_
++#  define VKI_XEN_TMEM_ XEN_TMEM_
++#endif
++#ifdef XEN_VCPUAFFINITY_HARD
++#  define VKI_XEN_VCPUAFFINITY_HARD XEN_VCPUAFFINITY_HARD
++#endif
++#ifdef XEN_VCPUAFFINITY_SOFT
++#  define VKI_XEN_VCPUAFFINITY_SOFT XEN_VCPUAFFINITY_SOFT
++#endif
++#ifdef X_OK
++#  define VKI_X_OK X_OK
++#endif
++#ifdef _RUSAGESYS_GETRUSAGE
++#  define VKI__RUSAGESYS_GETRUSAGE _RUSAGESYS_GETRUSAGE
++#endif
++
++/* ------------------------------------------------------------------ */
++/* Types: LE's                                                         */
++/* ------------------------------------------------------------------ */
++
++#define vki_arch_elf_state arch_elf_state
++#define vki_caddr_t caddr_t
++#define vki_clockid_t clockid_t
++#define vki_cmsghdr cmsghdr
++#define vki_dirent dirent
++#define vki_dirent64 dirent64
++#define vki_do_initial_consistency_checks do_initial_consistency_checks
++#define vki_elf_fpregset_t elf_fpregset_t
++#define vki_elf_fpxregset_t elf_fpxregset_t
++#define vki_elf_greg_t elf_greg_t
++#define vki_elf_gregset_t elf_gregset_t
++#define vki_elf_prpsinfo elf_prpsinfo
++#define vki_elf_prstatus elf_prstatus
++#define vki_fd_set fd_set
++#define vki_freebsd11_stat freebsd11_stat
++#define vki_gid_t gid_t
++#define vki_how how
++#define vki_id_t id_t
++#define vki_idtype_t idtype_t
++#define vki_in_addr in_addr
++#define vki_int32_t int32_t
++#define vki_iovec iovec
++#define vki_itimerval itimerval
++#define vki_kf_fd kf_fd
++#define vki_kf_flags kf_flags
++#define vki_kf_path kf_path
++#define vki_kf_structsize kf_structsize
++#define vki_kinfo_file kinfo_file
++#define vki_mips_elf_abiflags_v0 mips_elf_abiflags_v0
++#define vki_mode_t mode_t
++#define vki_msghdr msghdr
++#define vki_new_utsname new_utsname
++#define vki_off_t off_t
++#define vki_pid_t pid_t
++#define vki_pmsg_strbuf pmsg_strbuf
++#define vki_pollfd pollfd
++#define vki_rlimit rlimit
++#define vki_rlimit64 rlimit64
++#define vki_rusage rusage
++#define vki_sa_family_t sa_family_t
++#define vki_sembuf sembuf
++#define vki_semid64_ds semid64_ds
++#define vki_semid_ds semid_ds
++#define vki_seminfo seminfo
++#define vki_semun semun
++#define vki_shm_info shm_info
++#define vki_shmid64_ds shmid64_ds
++#define vki_shmid_ds shmid_ds
++#define vki_shminfo shminfo
++#define vki_shminfo64 shminfo64
++#define vki_sigaction_ sigaction_
++#define vki_sigaction_from sigaction_from
++#define vki_sigaction_to sigaction_to
++#define vki_sigframe_t sigframe_t
++#define vki_siginfo_t siginfo_t
++#define vki_signal_to_deliver signal_to_deliver
++#define vki_signal_to_report signal_to_report
++#define vki_sigset sigset
++#define vki_sigset_t sigset_t
++#define vki_size_t size_t
++#define vki_sockaddr sockaddr
++#define vki_sockaddr_in sockaddr_in
++#define vki_sockaddr_in6 sockaddr_in6
++#define vki_sockaddr_nl sockaddr_nl
++#define vki_sockaddr_rc sockaddr_rc
++#define vki_sockaddr_un sockaddr_un
++#define vki_stack_t stack_t
++#define vki_stat stat
++#define vki_stat64 stat64
++#define vki_statfs statfs
++#define vki_statx statx
++#define vki_time_t time_t
++#define vki_timespec timespec
++#define vki_timeval timeval
++#define vki_timezone timezone
++#define vki_tms tms
++#define vki_u32 u32
++#define vki_ucontext ucontext
++#define vki_ucontext_t ucontext_t
++#define vki_uid_t uid_t
++#define vki_uint16_t uint16_t
++#define vki_uint32_t uint32_t
++#define vki_uint64_t uint64_t
++#define vki_uint8_t uint8_t
++#define vki_user_regs_struct user_regs_struct
++#define vki_utsname utsname
++#define vki_xen_ xen_
++#define vki_xen_add_to_physmap xen_add_to_physmap
++#define vki_xen_capabilities_info_t xen_capabilities_info_t
++#define vki_xen_changeset_info_t xen_changeset_info_t
++#define vki_xen_commandline_t xen_commandline_t
++#define vki_xen_compile_info xen_compile_info
++#define vki_xen_domain_handle_t xen_domain_handle_t
++#define vki_xen_domctl xen_domctl
++#define vki_xen_domctl_ext_vcpucontext_00000008 xen_domctl_ext_vcpucontext_00000008
++#define vki_xen_domctl_ext_vcpucontext_00000009 xen_domctl_ext_vcpucontext_00000009
++#define vki_xen_domctl_vcpu_msr_t xen_domctl_vcpu_msr_t
++#define vki_xen_domid_t xen_domid_t
++#define vki_xen_evtchn_alloc_unbound xen_evtchn_alloc_unbound
++#define vki_xen_evtchn_op xen_evtchn_op
++#define vki_xen_extraversion_t xen_extraversion_t
++#define vki_xen_feature_info xen_feature_info
++#define vki_xen_flask_op xen_flask_op
++#define vki_xen_foreign_memory_map xen_foreign_memory_map
++#define vki_xen_gnttab_setup_table xen_gnttab_setup_table
++#define vki_xen_guest_tsc_info_t xen_guest_tsc_info_t
++#define vki_xen_hvm_ xen_hvm_
++#define vki_xen_hvm_altp2m_op_t xen_hvm_altp2m_op_t
++#define vki_xen_hvm_get_mem_access_t xen_hvm_get_mem_access_t
++#define vki_xen_hvm_param xen_hvm_param
++#define vki_xen_hvm_set_mem_access_t xen_hvm_set_mem_access_t
++#define vki_xen_hvm_track_dirty_vram_t xen_hvm_track_dirty_vram_t
++#define vki_xen_machphys_mfn_list xen_machphys_mfn_list
++#define vki_xen_mem_event_op xen_mem_event_op
++#define vki_xen_memory_map xen_memory_map
++#define vki_xen_mmuext_op xen_mmuext_op
++#define vki_xen_pfn_t xen_pfn_t
++#define vki_xen_physdev_map_pirq xen_physdev_map_pirq
++#define vki_xen_physdev_unmap_pirq xen_physdev_unmap_pirq
++#define vki_xen_platform_parameters xen_platform_parameters
++#define vki_xen_remove_from_physmap xen_remove_from_physmap
++#define vki_xen_sysctl xen_sysctl
++#define vki_xen_tmem_op xen_tmem_op
++
++/* ------------------------------------------------------------------ */
++/* What LE has no name for                                             */
++/* ------------------------------------------------------------------ */
++
++/* pages: 4 KB */
++#define VKI_PAGE_SHIFT        12
++#define VKI_PAGE_SIZE         (1UL << VKI_PAGE_SHIFT)
++#define VKI_MAX_PAGE_SHIFT    VKI_PAGE_SHIFT
++#define VKI_MAX_PAGE_SIZE     VKI_PAGE_SIZE
++
++/* signals: z/OS's sigset_t holds 64 (two words of 32) */
++#define _VKI_NSIG             64
++#define _VKI_NSIG_BPW         32
++#define _VKI_NSIG_WORDS       (_VKI_NSIG / _VKI_NSIG_BPW)
++
++/* the sigaction the core passes to the kernel and gets back: LE's own
++   (the core calls LE's sigaction; m_libcsignal.c) */
++typedef struct sigaction vki_sigaction_toK_t;
++typedef struct sigaction vki_sigaction_fromK_t;
++
++#endif // __VKI_ZOS_H
++
++/*--------------------------------------------------------------------*/
++/*--- end                                                          ---*/
++/*--------------------------------------------------------------------*/
+diff --git a/memcheck/mc_main.c b/memcheck/mc_main.c
+index 8e5a22d..575c5d4 100644
+--- a/memcheck/mc_main.c
++++ b/memcheck/mc_main.c
+@@ -1353,7 +1353,7 @@ void mc_LOADV_128_or_256_slow ( /*OUT*/ULong* res,
+       ok |= pessim[j] != V_BITS64_DEFINED;
+    tl_assert(ok);
+ 
+-#  if defined(VGP_s390x_linux)
++#  if (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+    tl_assert(szB == 16); // s390 doesn't have > 128 bit SIMD
+    /* OK if all loaded bytes are from the same page. */
+    Bool alignedOK = ((a & 0xfff) <= 0x1000 - szB);

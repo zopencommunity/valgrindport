@@ -1,0 +1,11 @@
+# zoslib.supp - known bugs in zoslib (github.com/ibmruntimes/zoslib),
+# which zopen's programs link, so that memcheck reports the program's
+# own errors. zvex -m loads it by default (from zvex's directory).
+# Each is a real bug, to be fixed in zoslib.
+
+{
+   zoslib: __realpath_extended(path, NULL) loses its buffer when realpath fails (src/zos-bpx.cc)
+   Memcheck:Leak
+   fun:malloc
+   fun:__realpath_extended
+}

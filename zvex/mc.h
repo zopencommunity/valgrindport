@@ -7,9 +7,29 @@
 #include "libvex_basictypes.h"
 #include "libvex_guest_s390x.h"
 
-/* g: the guest state, followed by its two shadows; stop: where the
- * guest returns to when its run is over; the guest's stack */
-void mc_init(VexGuestS390XState *g, Addr stop, Addr stack, SizeT stack_size);
+/* A guest thread, as memcheck sees it: its guest state (followed by
+ * its two shadows) and its stack */
+#define MC_MAX_MARKED 64
+struct mc_thread {
+    VexGuestS390XState *g;
+    Addr stack_lo, stack_hi;
+    /* (memcheck's) */
+    ULong last_sp;
+    struct { Addr a; SizeT n; } marked[MC_MAX_MARKED];   /* around a native call */
+    int n_marked;
+};
+
+/* t: the first thread; stop: where the guest returns to when its run is
+ * over */
+void mc_init(struct mc_thread *t, Addr stop);
+
+/* The thread that runs from now on (zvex's big lock changed hands) */
+void mc_switch(struct mc_thread *t);
+
+/* zvex's big lock, released around a native call that may wait (and
+ * taken again with what zv_release returned) */
+void *zv_release(void);
+void zv_acquire(void *t);
 
 /* LibVEX_Translate's instrument1 and finaltidy (memcheck's own) */
 void *mc_instrument_fn(void);
@@ -25,6 +45,9 @@ int mc_intercept(void);
 void mc_service_pre(Addr stub, const ULong *regs);
 void mc_service_post(Addr stub, const ULong *regs);
 void mc_set_service(const char *name, Addr stub);
+
+/* Memory a native call zvex makes for the guest has written */
+void mc_defined(Addr a, SizeT n);
 
 /* A system instruction (PC, SVC) run natively, before and after */
 void mc_native_pre(const ULong *regs);

@@ -49,10 +49,13 @@
 #include "libvex_guest_s390x.h"
 #include "mc_include.h"
 #include "mc.h"
+#include "zvalloc.h"
 
 static VexGuestS390XState *G;   /* the guest state; its shadow follows */
 static Addr stop_ia;            /* the guest's run is over there */
-static Addr stack_lo, stack_hi; /* the guest's stack */
+static Addr stack_lo, stack_hi; /* the guest's stack (the running thread's) */
+static struct mc_thread *cur_t;  /* the running thread */
+static ULong last_sp;           /* the last frame made: the stack, when R4 is not it */
 static int pid;
 
 /* ------------------------------------------------------------------ */
@@ -86,12 +89,12 @@ static SM *sm_get(Addr a) {
     SM *s = sm_find(a);
     if (s) return s;
     if (n_sm >= SMT_SIZE / 2) {
-        fprintf(stderr, "zvex memcheck: out of shadow memory\n");
+        zv_eprintf("zvex memcheck: out of shadow memory\n");
         exit(2);
     }
-    s = calloc(1, sizeof(SM));
+    s = zv_alloc_perm(sizeof(SM));
     if (!s) {
-        fprintf(stderr, "zvex memcheck: no storage for shadow memory\n");
+        zv_eprintf("zvex memcheck: no storage for shadow memory\n");
         exit(2);
     }
     s->base = a & ~(SM_BYTES - 1);
@@ -328,9 +331,9 @@ static void print_stack(const Addr *st, int n) {
                       : st[i] == ent_realloc ? (e = st[i], "realloc")
                       : st[i] == ent_free ? (e = st[i], "free")
                       : name_at(st[i], &e, nm, sizeof(nm));
-        if (s) fprintf(stderr, "==%d==    %s 0x%08lX: %s (+0x%lx)\n", pid, i ? "by" : "at",
+        if (s) zv_eprintf("==%d==    %s 0x%08lX: %s (+0x%lx)\n", pid, i ? "by" : "at",
                        (unsigned long)st[i], s, (unsigned long)(st[i] - e));
-        else fprintf(stderr, "==%d==    %s 0x%08lX: ???\n", pid, i ? "by" : "at", (unsigned long)st[i]);
+        else zv_eprintf("==%d==    %s 0x%08lX: ???\n", pid, i ? "by" : "at", (unsigned long)st[i]);
     }
 }
 
@@ -395,7 +398,7 @@ static size_t live_index(Addr a) {   /* the first block at or after a */
 static void live_add(Blk *b) {
     if (n_live == cap_live) {
         cap_live = cap_live ? 2 * cap_live : 1024;
-        live = realloc(live, cap_live * sizeof(Blk *));
+        live = zv_realloc(live, cap_live * sizeof(Blk *));
         if (!live) VG_(tool_panic)("no storage for the block index");
     }
     size_t i = live_index(b->p);
@@ -428,8 +431,23 @@ static void blk_unhash(Blk *b) {
 static UInt ecu_of(const Addr *st, int sn);
 static void otag_range(Addr a, SizeT n, UInt t);
 
+/* LE's own malloc and free, with zvex's big lock released: another
+ * guest thread may hold LE's heap latch */
+static void *le_malloc(size_t n) {
+    void *t = zv_release();
+    void *p = malloc(n);
+    zv_acquire(t);
+    return p;
+}
+
+static void le_free(void *p) {
+    void *t = zv_release();
+    free(p);
+    zv_acquire(t);
+}
+
 static Addr do_malloc(SizeT n, int zero, const Addr *st, int sn) {
-    UChar *base = malloc(n + RZ);
+    UChar *base = le_malloc(n + RZ);
     if (!base) return 0;
     Addr p = (Addr)base;
     if (zero) {
@@ -440,7 +458,7 @@ static Addr do_malloc(SizeT n, int zero, const Addr *st, int sn) {
         if (MC_(clo_mc_level) == 3) otag_range(p, n, ecu_of(st, sn) | MC_OKIND_HEAP);
     }
     set_state(p + n, RZ, ST_NOACCESS);
-    Blk *b = calloc(1, sizeof(Blk));
+    Blk *b = zv_calloc(1, sizeof(Blk));
     b->p = p;
     b->n = n;
     b->an = sn;
@@ -475,9 +493,9 @@ static void do_free(Blk *b, const Addr *st, int sn) {
         if (!q_head) q_tail = NULL;
         q_bytes -= o->n;
         set_state(o->p, o->n + RZ, ST_DEFINED);
-        free((void *)o->p);
+        le_free((void *)o->p);
         blk_unhash(o);
-        free(o);
+        zv_free(o);
     }
 }
 
@@ -525,11 +543,17 @@ static int le_keeps(Addr ia) {
         set_result((ULong)(long)pthread_setspecific(k, (void *)a2));
         keep_pointer(a1 + 1, a2);
     } else if (ia == ent_putenv) {
-        set_result((ULong)(long)putenv((char *)a1));
+        void *t = zv_release();
+        int r = putenv((char *)a1);
+        zv_acquire(t);
+        set_result((ULong)(long)r);
         keep_pointer(0, a1);
     } else if (ia == ent_setvbuf) {
         ULong a4 = *(const ULong *)(G->guest_r4 + 2200);   /* XPLINK: the 4th argument */
-        set_result((ULong)(long)setvbuf((FILE *)a1, (char *)a2, (int)a3, (size_t)a4));
+        void *t = zv_release();
+        int r = setvbuf((FILE *)a1, (char *)a2, (int)a3, (size_t)a4);
+        zv_acquire(t);
+        set_result((ULong)(long)r);
         if (a2) keep_pointer(0, a2);
     } else
         return 0;
@@ -551,7 +575,7 @@ int mc_intercept(void) {
         if (a1) {
             Blk *b = blk_find(a1);
             if (b && !b->freed) do_free(b, st, sn);
-            else if (!bad_free(a1, st, sn)) free((void *)a1);   /* LE's own */
+            else if (!bad_free(a1, st, sn)) le_free((void *)a1);   /* LE's own */
         }
         set_result(0);
     } else {   /* realloc */
@@ -562,7 +586,12 @@ int mc_intercept(void) {
         Blk *b = blk_find(a1);
         if (!b || b->freed) {
             if (bad_free(a1, st, sn)) set_result(0);
-            else set_result((ULong)realloc((void *)a1, a2));   /* LE's own */
+            else {   /* LE's own */
+                void *t = zv_release();
+                void *np = realloc((void *)a1, a2);
+                zv_acquire(t);
+                set_result((ULong)np);
+            }
             return 1;
         }
         Addr p = do_malloc(a2, 0, st, sn);
@@ -628,7 +657,7 @@ static char *trim(char *l) {
 
 static int read_suppressions(const char *path) {
     FILE *f = fopen(path, "r");
-    if (!f) { fprintf(stderr, "zvex memcheck: cannot read suppressions %s\n", path); return -1; }
+    if (!f) { zv_eprintf("zvex memcheck: cannot read suppressions %s\n", path); return -1; }
     char line[512];
     struct supp *cur = NULL;
     int state = 0;   /* 0 outside, 1 name, 2 kind, 3 frames */
@@ -645,17 +674,17 @@ static int read_suppressions(const char *path) {
             cur = NULL;
             state = 0;
         } else if (cur && state == 1) {
-            cur->name = strdup(l);
+            cur->name = zv_strdup(l);
             state = 2;
         } else if (cur && state == 2) {
             if (strncmp(l, "Memcheck:", 9)) { cur = NULL; state = 0; continue; }   /* another tool's */
-            cur->kind = strdup(l + 9);
+            cur->kind = zv_strdup(l + 9);
             state = 3;
         } else if (cur && state == 3) {
             if (!strcmp(cur->kind, "Param") && !cur->param && strncmp(l, "fun:", 4) && strncmp(l, "obj:", 4) && strcmp(l, "..."))
-                cur->param = strdup(l);
+                cur->param = zv_strdup(l);
             else if (strncmp(l, "match-leak-kinds:", 17) && cur->n < MAX_SUPP_FR)
-                cur->fr[cur->n++] = strdup(l);
+                cur->fr[cur->n++] = zv_strdup(l);
         }
     }
     fclose(f);
@@ -709,14 +738,14 @@ static struct supp *suppressed(const char *kind, const char *param, const Addr *
 }
 
 static void print_suppression(const char *kind, const char *param, const Addr *st, int sn) {
-    fprintf(stderr, "{\n   <insert_a_suppression_name_here>\n   Memcheck:%s\n", kind);
-    if (*param) fprintf(stderr, "   %s\n", param);
+    zv_eprintf("{\n   <insert_a_suppression_name_here>\n   Memcheck:%s\n", kind);
+    if (*param) zv_eprintf("   %s\n", param);
     for (int i = 0; i < sn; i++) {
         char nm[132];
         const char *name = frame_name(st[i], nm, sizeof(nm));
-        if (name) fprintf(stderr, "   fun:%s\n", name); else fprintf(stderr, "   obj:*\n");
+        if (name) zv_eprintf("   fun:%s\n", name); else zv_eprintf("   obj:*\n");
     }
-    fprintf(stderr, "}\n");
+    zv_eprintf("}\n");
 }
 
 /* An error at st: is it suppressed? (counted if so) */
@@ -759,7 +788,7 @@ static void error_start(const char *what, const Addr *st, int sn, int *show) {
         n_errs++;
     }
     *show = 1;
-    fprintf(stderr, "==%d== %s\n", pid, what);
+    zv_eprintf("==%d== %s\n", pid, what);
     print_stack(st, sn);
     if (gen_supps) {
         char kind[32], param[96];
@@ -771,7 +800,7 @@ static void error_start(const char *what, const Addr *st, int sn, int *show) {
 static void describe(Addr a) {
     Blk *b = blk_near(a);
     if (!b) {
-        fprintf(stderr, "==%d==  Address 0x%lx is not stack'd, malloc'd or (recently) free'd\n", pid,
+        zv_eprintf("==%d==  Address 0x%lx is not stack'd, malloc'd or (recently) free'd\n", pid,
                 (unsigned long)a);
     } else {
         const char *rel;
@@ -779,15 +808,15 @@ static void describe(Addr a) {
         if (a < b->p) { rel = "before"; d = b->p - a; }
         else if (a >= b->p + b->n) { rel = "after"; d = a - (b->p + b->n); }
         else { rel = "inside"; d = a - b->p; }
-        fprintf(stderr, "==%d==  Address 0x%lx is %lu bytes %s a block of size %lu %s\n", pid,
+        zv_eprintf("==%d==  Address 0x%lx is %lu bytes %s a block of size %lu %s\n", pid,
                 (unsigned long)a, (unsigned long)d, rel, (unsigned long)b->n, b->freed ? "free'd" : "alloc'd");
         if (b->freed) {
             print_stack(b->fstk, b->fn);
-            fprintf(stderr, "==%d==  Block was alloc'd at\n", pid);
+            zv_eprintf("==%d==  Block was alloc'd at\n", pid);
         }
         print_stack(b->astk, b->an);
     }
-    fprintf(stderr, "==%d==\n", pid);
+    zv_eprintf("==%d==\n", pid);
 }
 
 void mc_backtrace(void) {
@@ -820,7 +849,7 @@ static void value_error_o(const char *what, UWord otag) {
     error_start(what, st, sn, &show);
     if (show) {
         if (MC_(clo_mc_level) == 3) describe_origin(otag);
-        fprintf(stderr, "==%d==\n", pid);
+        zv_eprintf("==%d==\n", pid);
     }
 }
 
@@ -956,7 +985,7 @@ static OSM *osm_get(Addr a, int make) {
     for (; osmt[i]; i = (i + 1) & (OSMT_SIZE - 1))
         if (osmt[i]->base == b) return osm_last = osmt[i];
     if (!make) return NULL;
-    OSM *o = calloc(1, sizeof(OSM));
+    OSM *o = zv_alloc_perm(sizeof(OSM));
     if (!o) VG_(tool_panic)("no storage for origins");
     o->base = b;
     osmt[i] = o;
@@ -1011,7 +1040,7 @@ static void describe_origin(UWord otag) {
     UInt ecu = (UInt)otag >> 2;
     if (!ecu || ecu > n_ecus) return;
     UInt kind = (UInt)otag & 3;
-    fprintf(stderr, "==%d==  Uninitialised value was created by a %s\n", pid,
+    zv_eprintf("==%d==  Uninitialised value was created by a %s\n", pid,
             kind == MC_OKIND_HEAP ? "heap allocation" : kind == MC_OKIND_STACK ? "stack allocation" : "client request");
     print_stack(ecus[ecu - 1].st, ecus[ecu - 1].n);
 }
@@ -1096,7 +1125,6 @@ void mc_service_post(Addr stub, const ULong *regs) {
 #define XPL_BIAS 2048
 #define XPL_SAVED 128
 
-static ULong last_sp;   /* the last frame made: the stack, when R4 is not it */
 
 static void sp_change(ULong newsp, ULong oldsp, ULong fn) {
     if (newsp + XPL_BIAS >= stack_lo && newsp + XPL_BIAS < stack_hi) last_sp = newsp;
@@ -1139,14 +1167,17 @@ static IRSB *sp_pass(IRSB *in, Addr fn) {
  * bytes it could write (the live stack, and the blocks its parameter
  * list or registers point into) with a marker; after, every one of
  * them that is no longer the marker was written, and is defined. (An
- * undefined byte has no value a correct program can use, so changing
- * it is safe; a byte the service writes with the marker itself stays
- * undefined.)
+ * undefined byte has no value a correct program can use, so changing it
+ * is safe, as long as memcheck is right that it is undefined: native
+ * calls whose effects zvex knows, as pthread_create's and
+ * pthread_join's, say so instead (mc_defined). A byte the native code
+ * writes with the marker itself stays undefined: putting the old byte
+ * back there would undo a real write.)
  */
 #define MARK 0xA5
-#define MAX_MARKED 64
-static struct { Addr a; SizeT n; } marked[MAX_MARKED];
-static int n_marked;
+#define MAX_MARKED MC_MAX_MARKED
+#define marked (cur_t->marked)      /* (per thread: it may wait in the native call) */
+#define n_marked (cur_t->n_marked)
 
 static void mark_range(Addr a, SizeT n) {
     for (int i = 0; i < n_marked; i++)
@@ -1211,6 +1242,8 @@ static void native_post(void) {
     n_marked = 0;
 }
 
+void mc_defined(Addr a, SizeT n) { set_state(a, n, ST_DEFINED); }
+
 void mc_native_pre(const ULong *regs) { native_pre(regs, regs[1]); }   /* (R1: a parameter list, often) */
 void mc_native_post(void) { native_post(); }
 
@@ -1222,11 +1255,27 @@ void mc_reg_defined(UInt offset, UInt size) {
     memset((UChar *)G + sizeof(VexGuestS390XState) + offset, 0, size);
 }
 
-void mc_init(VexGuestS390XState *g, Addr stop, Addr stack, SizeT stack_size) {
-    G = g;
+/* every guest thread memcheck has seen: their registers and stacks are
+ * roots of the leak search */
+#define MAX_THREADS 256
+static struct mc_thread *all_threads[MAX_THREADS];
+static int n_all_threads;
+
+void mc_switch(struct mc_thread *t) {
+    int seen = 0;
+    for (int i = 0; i < n_all_threads && !seen; i++) seen = all_threads[i] == t;
+    if (!seen && n_all_threads < MAX_THREADS) all_threads[n_all_threads++] = t;
+    if (cur_t) cur_t->last_sp = last_sp;
+    cur_t = t;
+    G = t->g;
+    stack_lo = t->stack_lo;
+    stack_hi = t->stack_hi;
+    last_sp = t->last_sp;
+}
+
+void mc_init(struct mc_thread *t, Addr stop) {
+    mc_switch(t);
     stop_ia = stop;
-    stack_lo = stack;
-    stack_hi = stack + stack_size;
     pid = (int)getpid();
     ent_malloc = ((const Addr *)(void *)malloc)[1];
     ent_calloc = ((const Addr *)(void *)calloc)[1];
@@ -1236,8 +1285,8 @@ void mc_init(VexGuestS390XState *g, Addr stop, Addr stack, SizeT stack_size) {
     ent_putenv = ((const Addr *)(void *)putenv)[1];
     ent_setvbuf = ((const Addr *)(void *)setvbuf)[1];
     MC_(do_instrumentation_startup_checks)();
-    fprintf(stderr, "==%d== Memcheck, a memory error detector (zvex: VEX and memcheck's instrumentation on z/OS)\n", pid);
-    fprintf(stderr, "==%d==\n", pid);
+    zv_eprintf("==%d== Memcheck, a memory error detector (zvex: VEX and memcheck's instrumentation on z/OS)\n", pid);
+    zv_eprintf("==%d==\n", pid);
 }
 
 static IRSB *instrument(void *closure, IRSB *sb, const VexGuestLayout *l, const VexGuestExtents *e,
@@ -1280,7 +1329,7 @@ static Blk *clique;
 static void wl_push(Blk *b) {
     if (n_wl == cap_wl) {
         cap_wl = cap_wl ? 2 * cap_wl : 256;
-        wl = realloc(wl, cap_wl * sizeof(Blk *));
+        wl = zv_realloc(wl, cap_wl * sizeof(Blk *));
         if (!wl) VG_(tool_panic)("no storage for the leak search");
     }
     wl[n_wl++] = b;
@@ -1384,6 +1433,12 @@ static unsigned long leak_check(void) {
     for (size_t i = 0; i < n_live; i++) live[i]->reach = live[i]->indirect = live[i]->reported = 0;
     for (int r = 0; r < n_roots; r++) scan_guarded(roots[r].a, roots[r].n);
     for (int i = 0; i < n_kept; i++) reach(kept[i].p, 0);
+    for (int i = 0; i < n_all_threads; i++) {   /* each thread's registers and its live stack */
+        const struct mc_thread *t = all_threads[i];
+        for (int r = 0; r < 16; r++) reach((&t->g->guest_r0)[r], 0);
+        Addr sp = t->g->guest_r4 + XPL_BIAS;
+        if (sp >= t->stack_lo && sp < t->stack_hi) scan_guarded(sp, t->stack_hi - sp);
+    }
     drain(0);
     for (size_t i = 0; i < n_live; i++) {
         Blk *b = live[i];
@@ -1394,8 +1449,8 @@ static unsigned long leak_check(void) {
     }
     clique = NULL;
 
-    SizeT bytes[4] = { 0 };
-    unsigned long blocks[4] = { 0 }, records = 0, shown = 0;
+    SizeT bytes[4] = { 0 }, supp_bytes = 0;
+    unsigned long blocks[4] = { 0 }, records = 0, shown = 0, supp_blocks = 0;
     for (size_t i = 0; i < n_live; i++) {
         int k = kind_of(live[i]);
         bytes[k] += live[i]->n;
@@ -1418,51 +1473,56 @@ static unsigned long leak_check(void) {
             }
         }
         records++;
-        if ((k == 0 || k == 2) && suppressed("Leak", "", b->astk, b->an)) {
+        if ((k == 0 || k == 2) && suppressed("Leak", "", b->astk, b->an)) {   /* counted as suppressed */
             n_suppressed++;
+            supp_bytes += rb;
+            supp_blocks += rn;
+            bytes[k] -= rb;
+            blocks[k] -= rn;
             continue;
         }
         if (k == 0 || k == 2) {
-            fprintf(stderr, "==%d== %lu bytes in %lu blocks are %s\n", pid, (unsigned long)rb, rn, kind_name[k]);
+            zv_eprintf("==%d== %lu bytes in %lu blocks are %s\n", pid, (unsigned long)rb, rn, kind_name[k]);
             print_stack(b->astk, b->an);
             if (gen_supps) print_suppression("Leak", "", b->astk, b->an);
-            fprintf(stderr, "==%d==\n", pid);
+            zv_eprintf("==%d==\n", pid);
             n_errs++;
             n_err_total++;
             shown++;
         }
     }
-    fprintf(stderr, "==%d== LEAK SUMMARY:\n", pid);
-    fprintf(stderr, "==%d==    definitely lost: %lu bytes in %lu blocks\n", pid, (unsigned long)bytes[0], blocks[0]);
-    fprintf(stderr, "==%d==    indirectly lost: %lu bytes in %lu blocks\n", pid, (unsigned long)bytes[1], blocks[1]);
-    fprintf(stderr, "==%d==      possibly lost: %lu bytes in %lu blocks\n", pid, (unsigned long)bytes[2], blocks[2]);
-    fprintf(stderr, "==%d==    still reachable: %lu bytes in %lu blocks\n", pid, (unsigned long)bytes[3], blocks[3]);
+    zv_eprintf("==%d== LEAK SUMMARY:\n", pid);
+    zv_eprintf("==%d==    definitely lost: %lu bytes in %lu blocks\n", pid, (unsigned long)bytes[0], blocks[0]);
+    zv_eprintf("==%d==    indirectly lost: %lu bytes in %lu blocks\n", pid, (unsigned long)bytes[1], blocks[1]);
+    zv_eprintf("==%d==      possibly lost: %lu bytes in %lu blocks\n", pid, (unsigned long)bytes[2], blocks[2]);
+    zv_eprintf("==%d==    still reachable: %lu bytes in %lu blocks\n", pid, (unsigned long)bytes[3], blocks[3]);
+    zv_eprintf("==%d==         suppressed: %lu bytes in %lu blocks\n", pid, (unsigned long)supp_bytes, supp_blocks);
     if (blocks[3] || blocks[1])
-        fprintf(stderr, "==%d== Reachable and indirectly lost blocks are not shown.\n", pid);
+        zv_eprintf("==%d== Reachable and indirectly lost blocks are not shown.\n", pid);
     (void)records;
     return shown;
 }
 
 unsigned long mc_fini(void) {
-    fprintf(stderr, "==%d==\n==%d== HEAP SUMMARY:\n", pid, pid);
+    zv_eprintf("==%d==\n==%d== HEAP SUMMARY:\n", pid, pid);
     SizeT in_use = 0;
     for (size_t i = 0; i < n_live; i++) in_use += live[i]->n;
-    fprintf(stderr, "==%d==     in use at exit: %lu bytes in %lu blocks\n", pid, (unsigned long)in_use,
+    zv_eprintf("==%d==     in use at exit: %lu bytes in %lu blocks\n", pid, (unsigned long)in_use,
             (unsigned long)n_live);
-    fprintf(stderr, "==%d==   total heap usage: %lu allocs, %lu frees, %lu bytes allocated\n", pid, n_allocs,
+    zv_eprintf("==%d==   total heap usage: %lu allocs, %lu frees, %lu bytes allocated\n", pid, n_allocs,
             n_frees, (unsigned long)allocd_bytes);
-    fprintf(stderr, "==%d==\n", pid);
+    zv_eprintf("==%d==\n", pid);
     if (n_live) {
         leak_check();
-        fprintf(stderr, "==%d==\n", pid);
+        zv_eprintf("==%d==\n", pid);
     } else
-        fprintf(stderr, "==%d== All heap blocks were freed -- no leaks are possible\n==%d==\n", pid, pid);
+        zv_eprintf("==%d== All heap blocks were freed -- no leaks are possible\n==%d==\n", pid, pid);
     if (n_supps) {
-        fprintf(stderr, "==%d== used suppressions:\n", pid);
+        zv_eprintf("==%d== used suppressions:\n", pid);
         for (int i = 0; i < n_supps; i++)
-            if (supps[i].count) fprintf(stderr, "==%d== %6lu %s\n", pid, supps[i].count, supps[i].name);
+            if (supps[i].count) zv_eprintf("==%d== %6lu %s\n", pid, supps[i].count, supps[i].name);
     }
-    fprintf(stderr, "==%d== ERROR SUMMARY: %lu errors from %u contexts (suppressed: %lu)\n", pid, n_err_total, n_errs,
+    zv_eprintf("==%d== ERROR SUMMARY: %lu errors from %u contexts (suppressed: %lu)\n", pid, n_err_total, n_errs,
             n_suppressed);
     return n_err_total;
 }
@@ -1474,13 +1534,15 @@ unsigned long mc_fini(void) {
 UInt VG_(printf)(const HChar *format, ...) {
     va_list ap;
     va_start(ap, format);
-    int n = vfprintf(stderr, format, ap);
+    char buf[2048];
+    int n = vsnprintf(buf, sizeof(buf), format, ap);
     va_end(ap);
+    zv_eprintf("%s", buf);
     return n < 0 ? 0 : (UInt)n;
 }
 
 void VG_(tool_panic)(const HChar *str) {
-    fprintf(stderr, "zvex memcheck: panic: %s\n", str);
+    zv_eprintf("zvex memcheck: panic: %s\n", str);
     abort();
 }
 
@@ -1488,23 +1550,23 @@ void VG_(assert_fail)(Bool isCore, const HChar *expr, const HChar *file, Int lin
                       const HChar *format, ...) {
     (void)isCore;
     (void)format;
-    fprintf(stderr, "zvex memcheck: %s:%d (%s): assertion '%s' failed\n", file, line, fn, expr);
+    zv_eprintf("zvex memcheck: %s:%d (%s): assertion '%s' failed\n", file, line, fn, expr);
     abort();
 }
 
 void *VG_(malloc)(const HChar *cc, SizeT n) {
-    void *p = malloc(n ? n : 1);
+    void *p = zv_alloc(n ? n : 1);
     if (!p) VG_(tool_panic)(cc);
     return p;
 }
 
 void *VG_(calloc)(const HChar *cc, SizeT n, SizeT m) {
-    void *p = calloc(n ? n : 1, m ? m : 1);
+    void *p = zv_calloc(n ? n : 1, m ? m : 1);
     if (!p) VG_(tool_panic)(cc);
     return p;
 }
 
-void VG_(free)(void *p) { free(p); }
+void VG_(free)(void *p) { zv_free(p); }
 void *VG_(memset)(void *s, Int c, SizeT n) { return memset(s, c, n); }
 Int VG_(strcmp)(const HChar *a, const HChar *b) { return strcmp(a, b); }
 

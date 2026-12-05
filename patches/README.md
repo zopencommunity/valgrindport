@@ -274,7 +274,69 @@ Under memcheck:
 - xz: hangs. It is multithreaded, and zvex translates only the thread
   it started on: `pthread_create`'s threads run natively.
 
-Next:
-- Threads: each translated, with a scheduler as coregrind has.
-- coregrind's z/OS layer, so this is `valgrind --tool=memcheck`: the
-  address-space manager, signals, and valgrind's own C library.
+## Threads
+
+Each guest thread is translated, with a scheduler like coregrind's.
+- **Per-thread state.** A `zv_thread` has the thread's guest state, its
+  stack, its slot for native instructions, its linkage stack and its
+  addressing mode. `cur` is the one running.
+- **The big lock.** One guest thread runs at a time, under a ticket lock
+  so threads take turns in order. A thread gives it up:
+  - around a callable service or a native instruction, where it may
+    wait;
+  - around memcheck's own calls into LE;
+  - every event check (100,000 blocks), when another thread is waiting.
+- **`pthread_create`** starts a native thread. That thread takes the
+  lock and runs the guest's start routine translated, with its own CAA
+  in R12. **`pthread_exit`** ends that run.
+- **LE's pthread synchronisation runs natively**, replaced as malloc is:
+  mutex lock, unlock and trylock; condition wait, timed wait, signal and
+  broadcast; `pthread_join`.
+  - Translated, LE's wait never wakes. It waits with `SVC 137`, POST and
+    WAIT on its own ECBs.
+  - The calls run with the lock released.
+  - LE's `_03` versions call the base ones, so `pthr.c`, built without
+    `_UNIX03_THREADS`, gives zvex the base entry points.
+- **zvex's own storage (`zvalloc.c`).** It takes an arena at start-up
+  (`ZVEX_ARENA_MB`, 1024 by default) and writes messages with
+  `write()` to its own copy of fd 2.
+  - Once a program has threads, LE's heap takes a latch. memcheck,
+    called in the middle of translated LE heap code, waited on that
+    latch, held by the same thread. Valgrind's core has its own
+    allocator for the same reason.
+  - xz closes stderr before it exits, so the summaries need their own
+    descriptor.
+- **memcheck per thread.** Its view of the running thread (guest state,
+  stack, marker records) switches with the lock. Every thread's
+  registers and live stack are roots of the leak search.
+  `pthread_create`'s thread ID and `pthread_join`'s value are marked
+  defined directly.
+- **The marker step leaves bytes as written.** A byte native code writes
+  with the marker value (0xA5) itself stays undefined. Putting the old
+  byte back there undid a real write: xz's thread returned 0x5A550.
+
+`threads.c` has four workers, a mutex, a condition variable and one
+planted bug. Its output under zvex is identical to native. Under
+memcheck it reports exactly the planted bug, on the worker thread, and
+no leaks.
+
+zopen's `xz -T4` gives identical output with and without memcheck,
+with 0 errors and no leaks.
+
+Default suppressions:
+- `le.supp` adds `getpwuid`/`getgr*`, which keep the struct they
+  return.
+- `zoslib.supp` suppresses zoslib's realpath leak, a real bug.
+
+The LEAK SUMMARY reports suppressed leaks on their own line.
+
+Not done:
+- Signal handlers and `atexit` handlers the guest registers run
+  natively, in LE.
+- A guest stuck in a loop ignores SIGTERM, because its handler (xz's
+  sets one) runs natively and the loop never looks. Use `timeout -s
+  KILL`.
+- Translated code in 31-bit mode still computes addresses in 64 bits.
+  Native SVCs and PCs run in the guest's mode.
+
+Next: coregrind's z/OS layer, so this is `valgrind --tool=memcheck`.

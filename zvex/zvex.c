@@ -35,6 +35,7 @@
 
 #define _ALL_SOURCE 1
 #define _UNIX03_SOURCE 1
+#define _UNIX03_THREADS 1   /* (PTHREAD_COND_INITIALIZER is UNIX03 threads') */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,8 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <time.h>
 
 #include "libvex_basictypes.h"
 #include "libvex.h"
@@ -49,6 +52,7 @@
 #include "libvex_trc_values.h"
 #include "libvex_emnote.h"
 #include "mc.h"
+#include "zvalloc.h"
 
 extern void ZVRUN(ULong *two, void *gst, void *host);
 extern void ZVADDRS(void **out);
@@ -78,10 +82,45 @@ _Static_assert(offsetof(struct zv_run, spill) - offsetof(struct zv_run, g) == 3 
 
 enum { TRC_SLOW = 1001, TRC_FAST, TRC_MISS, TRC_EVC };
 
-/* R15 points at the context while translations run, and VEX's code
- * moves it down to make room for a V128 a helper returns: room below */
-static struct { UChar below[256]; struct zv_run r; } __attribute__((aligned(16))) frame;
-#define R (frame.r)
+/*
+ * A guest thread: its guest state (with room below it: R15 points at
+ * the context while translations run, and VEX's code moves it down to
+ * make room for a V128 a helper returns), its stack, its slot for
+ * native instructions, its linkage stack, memcheck's view of it.
+ * cur is the one that holds zvex's big lock, and so is running.
+ */
+#define LS_MAX 256
+struct zv_thread {
+    struct { UChar below[256]; struct zv_run r; } __attribute__((aligned(16))) frame;
+    UChar *gstack;
+    UChar *s_code, *s_insn, *s_vsave, *s_pre, *s_post;
+    ULong *s_regs, *s_save, *s_cc, *s_ccword, *s_gvr;
+    ULong s_desc[2];
+    void (*volatile s_fn)(void);
+    struct { ULong gpr[16]; UInt ar[16]; Addr ret; int cc, amode31; } ls[LS_MAX];
+    int n_ls;
+    int amode31;   /* the guest's addressing mode: 31-bit (and 24), or 64 */
+    int is_main, done;
+    const ULong *start;   /* a new thread's start routine (descriptor), and its argument */
+    ULong arg;
+    struct mc_thread mc;
+} __attribute__((aligned(16)));
+
+static struct zv_thread main_thread;
+static struct zv_thread *cur = &main_thread;
+#define R (cur->frame.r)
+#define slot (cur->s_code)
+#define slot_insn (cur->s_insn)
+#define slot_regs (cur->s_regs)
+#define slot_save (cur->s_save)
+#define slot_cc (cur->s_cc)
+#define slot_ccword (cur->s_ccword)
+#define slot_gvr (cur->s_gvr)
+#define slot_vsave (cur->s_vsave)
+#define slot_desc (cur->s_desc)
+#define slot_fn (cur->s_fn)
+#define lstack (cur->ls)
+#define n_lstack (cur->n_ls)
 static void *cp[6];          /* ZVADDRS: slow, fast, xindir, xassisted, evcheck, thunk */
 static int trace, memcheck, systrace;
 
@@ -115,7 +154,7 @@ static __attribute__((noreturn)) void die(int status) {
 }
 
 static __attribute__((noreturn)) void vex_failed(void) {
-    fprintf(stderr, "zvex: VEX failed\n");
+    zv_eprintf("zvex: VEX failed\n");
     die(2);
 }
 
@@ -167,11 +206,11 @@ static void *translate(Addr ga, Addr *lo, Addr *hi) {
     }
     VexTranslateResult res = LibVEX_Translate(&vta);
     if (res.status != VexTransOK) {
-        fprintf(stderr, "zvex: no translation for 0x%lx (status %d)\n", (unsigned long)ga, (int)res.status);
+        zv_eprintf("zvex: no translation for 0x%lx (status %d)\n", (unsigned long)ga, (int)res.status);
         die(2);
     }
     if (tc_next + used > tc + TC_SIZE) {
-        fprintf(stderr, "zvex: translation cache full\n");
+        zv_eprintf("zvex: translation cache full\n");
         die(2);
     }
     *lo = ext.base[0];
@@ -261,26 +300,82 @@ static int is_stub(Addr a) {
  * the guest's return address */
 static Addr probed;   /* the last service a probe called */
 
+/*
+ * zvex's big lock, as coregrind's: one guest thread runs at a time
+ * (translations, VEX and memcheck's state are shared). It is a ticket
+ * lock, so threads take turns in order. A thread gives it up around a
+ * callable service and a native instruction (SVC, PC), where it may
+ * wait, around memcheck's own calls into LE, and every event check
+ * (100000 blocks) when another thread is waiting for it.
+ */
+static pthread_mutex_t big_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t big_c = PTHREAD_COND_INITIALIZER;
+static unsigned long tk_next, tk_serving;
+static unsigned long nthreads;   /* guest threads started */
+static int schedtrace;           /* ZVEX_SCHEDTRACE=1 */
+
+void zv_acquire(void *t) {
+    pthread_mutex_lock(&big_m);
+    unsigned long me = tk_next++;
+    while (me != tk_serving) {
+        if (!schedtrace) {
+            pthread_cond_wait(&big_c, &big_m);
+            continue;
+        }
+        struct timespec ts;   /* (with ZVEX_SCHEDTRACE: say so when a wait is long) */
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 5;
+        if (pthread_cond_timedwait(&big_c, &big_m, &ts))
+            zv_eprintf("zvex: [%p] has waited 5 s for the lock (ticket %lu, serving %lu, holder %p)\n", t, me,
+                    tk_serving, (void *)cur);
+    }
+    pthread_mutex_unlock(&big_m);
+    cur = t;
+    if (memcheck) mc_switch(&cur->mc);
+}
+
+static int others_waiting(void) {
+    pthread_mutex_lock(&big_m);
+    int w = tk_next != tk_serving + 1;
+    pthread_mutex_unlock(&big_m);
+    return w;
+}
+
+void *zv_release(void) {
+    void *t = cur;
+    pthread_mutex_lock(&big_m);
+    tk_serving++;
+    pthread_cond_broadcast(&big_c);
+    pthread_mutex_unlock(&big_m);
+    return t;
+}
+
 static void native_service(void) {
     ULong regs[16 + 12];
     memcpy(regs, &R.g.guest_r0, 16 * sizeof(ULong));
     if (systrace) {
-        fprintf(stderr, "zvex: service 0x%lx R1 0x%lx:", (unsigned long)R.g.guest_IA, (unsigned long)regs[1]);
-        if (regs[1]) for (int k = 0; k < 7; k++) fprintf(stderr, " %lx", (unsigned long)((ULong *)regs[1])[k]);
-        fprintf(stderr, "\n");
+        zv_eprintf("zvex: service 0x%lx R1 0x%lx:", (unsigned long)R.g.guest_IA, (unsigned long)regs[1]);
+        if (regs[1]) for (int k = 0; k < 7; k++) zv_eprintf(" %lx", (unsigned long)((ULong *)regs[1])[k]);
+        zv_eprintf("\n");
         if (regs[1] && systrace > 1)
             for (int k = 0; k < 9; k++) {
                 const UChar *q = (const UChar *)((ULong *)regs[1])[k];
                 if (!q || (ULong)q < 4096) break;
-                fprintf(stderr, "    [%d] ->", k);
-                for (int i = 0; i < 16; i++) fprintf(stderr, "%s%02x", i % 4 ? "" : " ", q[i]);
-                fprintf(stderr, "\n");
+                zv_eprintf("    [%d] ->", k);
+                for (int i = 0; i < 16; i++) zv_eprintf("%s%02x", i % 4 ? "" : " ", q[i]);
+                zv_eprintf("\n");
             }
     }
     if (memcheck) mc_service_pre(R.g.guest_IA, regs);
     ULong before[16];
     memcpy(before, regs, sizeof(before));
-    ZVNATIVE(R.g.guest_IA, regs);
+    ULong entry = R.g.guest_IA;
+    if (schedtrace) zv_eprintf("zvex: [%p] service 0x%lx from 0x%lx\n", (void *)cur, (unsigned long)entry,
+                            (unsigned long)R.g.guest_r14);
+    void *me = zv_release();   /* (cur may change from here) */
+    ZVNATIVE(entry, regs);
+    zv_acquire(me);
+    if (schedtrace) zv_eprintf("zvex: [%p] back from 0x%lx\n", (void *)cur, (unsigned long)entry);
     if (memcheck) {
         mc_service_post(R.g.guest_IA, before);
         mc_reg_defined(offsetof(VexGuestS390XState, guest_r0), 16);
@@ -310,16 +405,14 @@ static void native_service(void) {
  * function to C. Setting the condition code first means an instruction
  * that does not set one leaves the guest's as it was.
  */
-static UChar *slot;          /* the code */
-static UChar *slot_insn;     /* where the guest's instruction goes (6 bytes) */
-static ULong *slot_regs;     /* the guest's R0-R15 */
-static ULong *slot_save;     /* the caller's R4-R15 */
-static ULong *slot_cc;       /* the condition code after it (IPM's) */
-static ULong *slot_ccword;   /* the guest's condition code, for SPM */
-static ULong *slot_gvr;      /* -> the guest's vector registers */
-static UChar *slot_vsave;    /* the caller's vector registers, FPC */
-static ULong slot_desc[2];   /* the slot as a function descriptor */
-static void (*volatile slot_fn)(void);   /* (volatile: clang would call slot_desc as code) */
+/* (each thread's slot: its fields in struct zv_thread) slot: the code;
+ * slot_insn: where the guest's instruction goes (6 bytes); slot_regs:
+ * the guest's R0-R15; slot_save: the caller's R4-R15; slot_cc: the
+ * condition code after it (IPM's); slot_ccword: the guest's condition
+ * code, for SPM; slot_gvr: -> the guest's vector registers; slot_vsave:
+ * the caller's vector registers and FPC; slot_desc: the slot as a
+ * function descriptor; slot_fn: a pointer to it (volatile: clang would
+ * call slot_desc as code) */
 
 static UChar *ril(UChar *p, UChar op1, UChar op2, int r, const void *target) {
     long off = ((const UChar *)target - p) / 2;
@@ -348,7 +441,7 @@ static UChar *vregs(UChar *p, int store, unsigned d, unsigned dfpc) {
     return put(p, f, 4);
 }
 
-static void make_slot(UChar *at) {
+static void make_slot(UChar *at) {   /* (cur's) */
     enum { LGRL = 0x8, STGRL = 0xB };
     static const UChar spm1[2] = { 0x04, 0x10 }, ipm0[4] = { 0xB2, 0x22, 0x00, 0x00 };
     static const UChar ret[4] = { 0x47, 0xF0, 0x70, 0x02 };   /* B 2(,R7) */
@@ -370,8 +463,12 @@ static void make_slot(UChar *at) {
     p = ril(p, 0xC4, LGRL, 1, slot_ccword);
     p = put(p, spm1, 2);
     for (int r = 0; r <= 15; r++) p = ril(p, 0xC4, LGRL, r, &slot_regs[r]);
+    cur->s_pre = p;    /* SAM31 when the guest is in 31-bit mode, else NOPR */
+    p += 2;
     slot_insn = p;
     p += 6;
+    cur->s_post = p;   /* SAM64 then */
+    p += 2;
     for (int r = 0; r <= 15; r++) p = ril(p, 0xC4, STGRL, r, &slot_regs[r]);
     p = put(p, ipm0, 4);
     p = ril(p, 0xC4, STGRL, 0, slot_cc);
@@ -420,10 +517,10 @@ static int sac(const UChar *p) {
     ULong a = d2 + (b2 ? (&R.g.guest_r0)[b2] : 0);
     unsigned mode = (unsigned)(a >> 8) & 0xF;
     if (mode != 0 && mode != 2) {
-        fprintf(stderr, "zvex: SAC to mode %u (secondary or home space) at 0x%lx\n", mode, (unsigned long)p);
+        zv_eprintf("zvex: SAC to mode %u (secondary or home space) at 0x%lx\n", mode, (unsigned long)p);
         die(3);
     }
-    if (systrace) fprintf(stderr, "zvex: SAC %u at 0x%lx (zvex stays in primary mode)\n", mode, (unsigned long)p);
+    if (systrace) zv_eprintf("zvex: SAC %u at 0x%lx (zvex stays in primary mode)\n", mode, (unsigned long)p);
     return 1;
 }
 
@@ -451,9 +548,6 @@ static Addr strip_mode(ULong a) {
  * code outside translation, so zvex keeps the guest's entries itself.
  * (A PC, run natively, stacks and unstacks its own, natively.)
  */
-#define LS_MAX 256
-static struct { ULong gpr[16]; UInt ar[16]; Addr ret; int cc; } lstack[LS_MAX];
-static int n_lstack;
 
 static int linkage_stack(void) {
     const UChar *p = (const UChar *)R.g.guest_IA;
@@ -461,10 +555,12 @@ static int linkage_stack(void) {
     UInt *ar = &R.g.guest_a0;
     if (p[0] == 0xB2 && p[1] == 0x40) {   /* BAKR R1,R2 */
         unsigned r1 = p[3] >> 4, r2 = p[3] & 0xF;
-        if (n_lstack == LS_MAX) { fprintf(stderr, "zvex: the guest's linkage stack is full\n"); die(3); }
+        if (n_lstack == LS_MAX) { zv_eprintf("zvex: the guest's linkage stack is full\n"); die(3); }
         memcpy(lstack[n_lstack].gpr, g, sizeof(lstack[0].gpr));
         memcpy(lstack[n_lstack].ar, ar, sizeof(lstack[0].ar));
         lstack[n_lstack].ret = r1 ? strip_mode(g[r1]) : R.g.guest_IA + 4;
+        lstack[n_lstack].amode31 = r1 ? ((g[r1] & 1) ? 0 : ((g[r1] >> 32) == 0 && (g[r1] & 0x80000000UL)) ? 1 : cur->amode31)
+                                      : cur->amode31;
         lstack[n_lstack].cc = (int)s390_calculate_cc(R.g.guest_CC_OP, R.g.guest_CC_DEP1, R.g.guest_CC_DEP2,
                                                      R.g.guest_CC_NDEP);
         n_lstack++;
@@ -472,11 +568,12 @@ static int linkage_stack(void) {
         return 1;
     }
     if (p[0] == 0x01 && p[1] == 0x01) {   /* PR */
-        if (!n_lstack) { fprintf(stderr, "zvex: PR at 0x%lx with no entry of the guest's\n", (unsigned long)p); die(3); }
+        if (!n_lstack) { zv_eprintf("zvex: PR at 0x%lx with no entry of the guest's\n", (unsigned long)p); die(3); }
         n_lstack--;
         for (int r = 2; r <= 14; r++) { g[r] = lstack[n_lstack].gpr[r]; ar[r] = lstack[n_lstack].ar[r]; }
         if (memcheck) mc_reg_defined(offsetof(VexGuestS390XState, guest_r2), 13 * 8);
         set_cc(lstack[n_lstack].cc);
+        cur->amode31 = lstack[n_lstack].amode31;
         R.g.guest_IA = lstack[n_lstack].ret;
         return 1;
     }
@@ -499,8 +596,9 @@ static int linkage_stack(void) {
 static int mode_switch(void) {
     const UChar *p = (const UChar *)R.g.guest_IA;
     if (p[0] == 0x01 && (p[1] == 0x0C || p[1] == 0x0D || p[1] == 0x0E)) {   /* SAM24, SAM31, SAM64 */
-        if (systrace) fprintf(stderr, "zvex: SAM%s at 0x%lx (zvex stays in 64-bit mode)\n",
-                              p[1] == 0x0C ? "24" : p[1] == 0x0D ? "31" : "64", (unsigned long)p);
+        cur->amode31 = p[1] != 0x0E;
+        if (systrace) zv_eprintf("zvex: SAM%s at 0x%lx\n", p[1] == 0x0C ? "24" : p[1] == 0x0D ? "31" : "64",
+                              (unsigned long)p);
         R.g.guest_IA += 2;
         return 1;
     }
@@ -508,10 +606,17 @@ static int mode_switch(void) {
         unsigned r1 = p[1] >> 4, r2 = p[1] & 0xF;
         ULong *g = &R.g.guest_r0;
         ULong target = g[r2];
-        if (p[0] == 0x0C) g[r1] = (R.g.guest_IA + 2) | 1;          /* BASSM: link */
-        else if (r1) g[r1] |= 1;                                   /* BSM: the mode bit */
+        ULong mode = cur->amode31 ? 0x80000000UL : 1;   /* the current mode, as a link address shows it */
+        if (p[0] == 0x0C) g[r1] = (R.g.guest_IA + 2) | mode;       /* BASSM: link */
+        else if (r1) g[r1] = cur->amode31 ? (g[r1] & ~1UL) | mode : g[r1] | 1;   /* BSM: the mode bit */
         if (memcheck && r1) mc_reg_defined(offsetof(VexGuestS390XState, guest_r0) + 8 * r1, 8);
-        R.g.guest_IA = r2 ? strip_mode(target) : R.g.guest_IA + 2;
+        if (r2) {
+            cur->amode31 = !(target & 1);
+            R.g.guest_IA = strip_mode(target);
+        } else
+            R.g.guest_IA += 2;
+        if (systrace) zv_eprintf("zvex: %s at 0x%lx to %d-bit mode\n", p[0] == 0x0C ? "BASSM" : "BSM",
+                              (unsigned long)p, cur->amode31 ? 31 : 64);
         return 1;
     }
     return 0;
@@ -521,26 +626,38 @@ static int mode_switch(void) {
  * condition code it leaves becomes the guest's, which is also returned */
 static int native_insn(const UChar *insn, int len) {
     static const UChar nopr[6] = { 0x07, 0x00, 0x07, 0x00, 0x07, 0x00 };
+    static const UChar sam31[2] = { 0x01, 0x0D }, sam64[2] = { 0x01, 0x0E };
     memcpy(slot_insn, nopr, 6);
     memcpy(slot_insn, insn, (size_t)len);
+    /* in the guest's addressing mode: a 31-bit caller's SVC or PC must be
+     * one (the system reads only its registers' right halves then) */
+    memcpy(cur->s_pre, cur->amode31 ? sam31 : nopr, 2);
+    memcpy(cur->s_post, cur->amode31 ? sam64 : nopr, 2);
     memcpy(slot_regs, &R.g.guest_r0, 16 * sizeof(ULong));
     ULong mask;
     __asm__ volatile(" IPM %0\n" : "=r"(mask));   /* (SPM also sets the program mask: keep ours) */
     UInt gcc = s390_calculate_cc(R.g.guest_CC_OP, R.g.guest_CC_DEP1, R.g.guest_CC_DEP2, R.g.guest_CC_NDEP);
     *slot_ccword = (mask & 0x0F000000UL) | ((ULong)gcc << 28);
     if (systrace) {
-        fprintf(stderr, "zvex: native %02x%02x%02x%02x%02x%02x at 0x%lx R0-R15:", slot_insn[0], slot_insn[1],
+        zv_eprintf("zvex: native %02x%02x%02x%02x%02x%02x at 0x%lx R0-R15:", slot_insn[0], slot_insn[1],
                 slot_insn[2], slot_insn[3], slot_insn[4], slot_insn[5], (unsigned long)insn);
-        for (int i = 0; i < 16; i++) fprintf(stderr, " %lx", (unsigned long)slot_regs[i]);
-        fprintf(stderr, "\n");
+        for (int i = 0; i < 16; i++) zv_eprintf(" %lx", (unsigned long)slot_regs[i]);
+        zv_eprintf("\n");
+        if (memcheck) mc_backtrace();
     }
     if (memcheck) mc_native_pre(slot_regs);
-    slot_fn();
+    void (*fn)(void) = slot_fn;
+    if (schedtrace) zv_eprintf("zvex: [%p] %02x%02x r0 %lx r1 %lx at 0x%lx\n", (void *)cur, insn[0], insn[1],
+                            (unsigned long)slot_regs[0], (unsigned long)slot_regs[1], (unsigned long)insn);
+    void *me = zv_release();   /* (it may wait: LE's pthread_cond_wait does, in an SVC) */
+    fn();
+    zv_acquire(me);
+    if (schedtrace) zv_eprintf("zvex: [%p] back, r15 %lx\n", (void *)cur, (unsigned long)slot_regs[15]);
     if (memcheck) mc_native_post();
     if (systrace) {
-        fprintf(stderr, "        after R0-R15:");
-        for (int i = 0; i < 16; i++) fprintf(stderr, " %lx", (unsigned long)slot_regs[i]);
-        fprintf(stderr, "  cc %d\n", (int)(*slot_cc >> 28) & 3);
+        zv_eprintf("        after R0-R15:");
+        for (int i = 0; i < 16; i++) zv_eprintf(" %lx", (unsigned long)slot_regs[i]);
+        zv_eprintf("  cc %d\n", (int)(*slot_cc >> 28) & 3);
     }
     memcpy(&R.g.guest_r0, slot_regs, 16 * sizeof(ULong));
     if (memcheck) {
@@ -620,13 +737,16 @@ static long run_guest(long (*fn)(long), long arg, unsigned long *blocks) {
 }
 
 #define STACK_SIZE (1 << 20)
-static UChar *stack;
+#define stack (cur->gstack)
 
-/* exit() and _exit() end the guest's run (in LE they would end zvex) */
-static Addr ent_exit, ent__exit;
+/* exit() and _exit() end the guest's run (in LE they would end zvex);
+ * pthread_create starts a guest thread, pthread_exit ends one */
+static Addr ent_exit, ent__exit, ent_pthread_create, ent_pthread_exit;
+static int threads(void);
 
 static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *blocks) {
     /* desc: the function's descriptor (environment, entry) */
+    cur->done = 0;
     memset(&R.g, 0, sizeof(R.g));
     memset(&R.shadow1, 0, sizeof(R.shadow1));   /* all defined */
     memset(&R.shadow2, 0, sizeof(R.shadow2));
@@ -648,7 +768,17 @@ static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *block
         if (ia == (Addr)stop_here + 2) break;
         if (ia && (ia == ent_exit || ia == ent__exit)) {
             R.g.guest_r3 = (ULong)(int)R.g.guest_r1;
+            if (!cur->is_main) {   /* a thread's exit() ends them all */
+                fflush(stdout);
+                zv_eprintf("zvex: exit(%d) in a thread\n", (int)R.g.guest_r3);
+                if (memcheck) mc_fini();
+                die((int)R.g.guest_r3);
+            }
             break;
+        }
+        if (threads()) {
+            if (cur->done) break;
+            continue;
         }
         if (memcheck && mc_intercept()) continue;
         if (is_stub(ia)) {
@@ -656,11 +786,11 @@ static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *block
             continue;
         }
         if (trace_after && nsysinsns >= trace_after) {
-            fprintf(stderr, "zvex: block 0x%lx:", (unsigned long)ia);
-            for (int k = 0; k < 64; k++) fprintf(stderr, "%s%02x", k % 4 ? "" : " ", ((UChar *)ia)[k]);
-            fprintf(stderr, "\n R0-R15:");
-            for (int k = 0; k < 16; k++) fprintf(stderr, " %lx", (unsigned long)(&R.g.guest_r0)[k]);
-            fprintf(stderr, "\n");
+            zv_eprintf("zvex: block 0x%lx:", (unsigned long)ia);
+            for (int k = 0; k < 64; k++) zv_eprintf("%s%02x", k % 4 ? "" : " ", ((UChar *)ia)[k]);
+            zv_eprintf("\n R0-R15:");
+            for (int k = 0; k < 16; k++) zv_eprintf(" %lx", (unsigned long)(&R.g.guest_r0)[k]);
+            zv_eprintf("\n");
             if (memcheck) mc_backtrace();
         }
         ZVRUN(two, &R.g, lookup(ia));
@@ -672,6 +802,12 @@ static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *block
                 break;
             case TRC_EVC:
                 R.g.host_EvC_COUNTER = 100000;
+                if (schedtrace) zv_eprintf("zvex: [%p] running at 0x%lx\n", (void *)cur, (unsigned long)R.g.guest_IA);
+                if (nthreads && others_waiting()) {   /* their turn */
+                    if (schedtrace) zv_eprintf("zvex: [%p] yields at 0x%lx\n", (void *)cur, (unsigned long)R.g.guest_IA);
+                    void *me = zv_release();
+                    zv_acquire(me);
+                }
                 break;
             case VEX_TRC_JMP_INVALICACHE:   /* after an EXECUTE */
                 discard(R.g.guest_CMSTART, R.g.guest_CMLEN);
@@ -682,7 +818,7 @@ static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *block
             case VEX_TRC_JMP_SYS_SYSCALL: {   /* SVC: guest_IA is after it */
                 const UChar *svc = (const UChar *)R.g.guest_IA - 2;
                 if (svc[0] != 0x0A) {
-                    fprintf(stderr, "zvex: a system call not by SVC at 0x%lx\n", (unsigned long)svc);
+                    zv_eprintf("zvex: a system call not by SVC at 0x%lx\n", (unsigned long)svc);
                     die(3);
                 }
                 native_insn(svc, 2);
@@ -700,28 +836,155 @@ static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *block
                     R.g.guest_IA += n;
                     break;
                 }
-                fprintf(stderr, "zvex: %s at 0x%lx cannot run natively (it would leave translation)\n",
+                zv_eprintf("zvex: %s at 0x%lx cannot run natively (it would leave translation)\n",
                         never_native((const UChar *)R.g.guest_IA), (unsigned long)R.g.guest_IA);
-                fprintf(stderr, "zvex: VEX cannot decode the instruction at 0x%lx: %02x%02x%02x%02x%02x%02x\n",
+                zv_eprintf("zvex: VEX cannot decode the instruction at 0x%lx: %02x%02x%02x%02x%02x%02x\n",
                         (unsigned long)R.g.guest_IA, ((UChar *)R.g.guest_IA)[0], ((UChar *)R.g.guest_IA)[1],
                         ((UChar *)R.g.guest_IA)[2], ((UChar *)R.g.guest_IA)[3], ((UChar *)R.g.guest_IA)[4],
                         ((UChar *)R.g.guest_IA)[5]);
                 if (memcheck) mc_backtrace();
                 die(3);
             case VEX_TRC_JMP_EMFAIL:
-                fprintf(stderr, "zvex: VEX cannot emulate the instruction at 0x%lx (%02x%02x%02x%02x%02x%02x): %s\n",
+                zv_eprintf("zvex: VEX cannot emulate the instruction at 0x%lx (%02x%02x%02x%02x%02x%02x): %s\n",
                         (unsigned long)R.g.guest_IA, ((UChar *)R.g.guest_IA)[0], ((UChar *)R.g.guest_IA)[1],
                         ((UChar *)R.g.guest_IA)[2], ((UChar *)R.g.guest_IA)[3], ((UChar *)R.g.guest_IA)[4],
                         ((UChar *)R.g.guest_IA)[5], LibVEX_EmNote_string((VexEmNote)R.g.guest_EMNOTE));
                 if (memcheck) mc_backtrace();
                 die(3);
             default:
-                fprintf(stderr, "zvex: translation exit %lu at 0x%lx\n", (unsigned long)two[0],
+                zv_eprintf("zvex: translation exit %lu at 0x%lx\n", (unsigned long)two[0],
                         (unsigned long)R.g.guest_IA);
                 die(3);
         }
     }
     return (long)R.g.guest_r3;
+}
+
+/*
+ * Guest threads. pthread_create makes a zv_thread (a guest state, a
+ * stack, a slot) and starts a native thread, which takes the big lock
+ * and runs the guest's start routine translated; pthread_exit ends
+ * that run. The native thread's LE environment is the guest thread's
+ * (R12, its CAA, is the native thread's).
+ */
+static UChar *tc_alloc(size_t n) {
+    if (tc_next + n > tc + TC_SIZE) { zv_eprintf("zvex: translation cache full\n"); die(2); }
+    UChar *p = tc_next;
+    tc_next += (n + 15) & ~(size_t)15;
+    return p;
+}
+
+static void set_ret(ULong r3) {   /* a replaced function returns r3 */
+    R.g.guest_r3 = r3;
+    if (memcheck) mc_reg_defined(offsetof(VexGuestS390XState, guest_r3), 8);
+    R.g.guest_IA = R.g.guest_r7 + 2;   /* XPLINK return */
+}
+
+static struct zv_thread *new_thread(void) {
+    UChar *m = zv_alloc(sizeof(struct zv_thread) + 16);   /* (not LE's heap: see zvalloc.h) */
+    UChar *st = zv_alloc(STACK_SIZE);
+    if (!m || !st) { zv_eprintf("zvex: no storage for a thread\n"); die(2); }
+    struct zv_thread *t = (struct zv_thread *)(((Addr)m + 15) & ~(Addr)15);
+    memset(t, 0, sizeof(*t));
+    t->gstack = st;
+    struct zv_thread *was = cur;
+    cur = t;
+    make_slot(tc_alloc(4096));
+    cur = was;
+    t->mc.g = &t->frame.r.g;
+    t->mc.stack_lo = (Addr)st;
+    t->mc.stack_hi = (Addr)st + STACK_SIZE;
+    return t;
+}
+
+static void *thread_main(void *arg) {
+    struct zv_thread *t = arg;
+    zv_acquire(t);
+    if (schedtrace) zv_eprintf("zvex: [%p] starts\n", (void *)cur);
+    unsigned long blocks;
+    long v = run_desc(t->start, t->arg, 0, &blocks);
+    if (schedtrace) zv_eprintf("zvex: [%p] ends (%ld)\n", (void *)cur, v);
+    zv_release();
+    return (void *)v;
+}
+
+/*
+ * LE's pthread synchronisation runs natively, replaced as malloc is:
+ * translated, its waits (SVC 137, POST and WAIT on its own ECBs) do not
+ * wake. Each is called with the big lock released, since it may wait.
+ * The objects it works on are the guest's memory; of what it writes,
+ * only pthread_join's value matters to memcheck, and zvex says so.
+ */
+enum { S_LOCK, S_UNLOCK, S_TRYLOCK, S_WAIT, S_TIMEDWAIT, S_SIGNAL, S_BROADCAST, S_JOIN, S_N };
+extern void *const zv_pthread_base[S_N];   /* pthr.c: the base versions */
+static Addr ent_sync[2][S_N];               /* [0] base, [1] UNIX03 (zvex.c's own names) */
+
+static void sync_entries(void) {
+    void *const mine[S_N] = { (void *)pthread_mutex_lock,  (void *)pthread_mutex_unlock, (void *)pthread_mutex_trylock,
+                              (void *)pthread_cond_wait,   (void *)pthread_cond_timedwait,
+                              (void *)pthread_cond_signal, (void *)pthread_cond_broadcast, (void *)pthread_join };
+    for (int i = 0; i < S_N; i++) {
+        ent_sync[0][i] = ((const ULong *)zv_pthread_base[i])[1];
+        ent_sync[1][i] = ((const ULong *)mine[i])[1];
+    }
+}
+
+static int pthread_sync(Addr ia) {
+    int which = -1;
+    for (int i = 0; i < S_N && which < 0; i++)
+        if (ia == ent_sync[0][i] || ia == ent_sync[1][i]) which = i;
+    if (which < 0) return 0;
+    ULong a1 = R.g.guest_r1, a2 = R.g.guest_r2, a3 = R.g.guest_r3;
+    if (schedtrace) zv_eprintf("zvex: [%p] pthread sync %d (0x%lx)\n", (void *)cur, which, (unsigned long)a1);
+    void *me = zv_release();
+    long rc = 0;
+    switch (which) {
+        case S_LOCK: rc = pthread_mutex_lock((pthread_mutex_t *)a1); break;
+        case S_UNLOCK: rc = pthread_mutex_unlock((pthread_mutex_t *)a1); break;
+        case S_TRYLOCK: rc = pthread_mutex_trylock((pthread_mutex_t *)a1); break;
+        case S_WAIT: rc = pthread_cond_wait((pthread_cond_t *)a1, (pthread_mutex_t *)a2); break;
+        case S_TIMEDWAIT:
+            rc = pthread_cond_timedwait((pthread_cond_t *)a1, (pthread_mutex_t *)a2, (const struct timespec *)a3);
+            break;
+        case S_SIGNAL: rc = pthread_cond_signal((pthread_cond_t *)a1); break;
+        case S_BROADCAST: rc = pthread_cond_broadcast((pthread_cond_t *)a1); break;
+        case S_JOIN: {   /* (pthread_t, void **): the thread is passed by value */
+            pthread_t t;
+            memcpy(&t, &a1, sizeof(t) <= sizeof(a1) ? sizeof(t) : sizeof(a1));
+            rc = pthread_join(t, (void **)a2);
+            break;
+        }
+    }
+    zv_acquire(me);
+    if (schedtrace) zv_eprintf("zvex: [%p] pthread sync %d back (%ld)\n", (void *)cur, which, rc);
+    if (memcheck && which == S_JOIN && a2) mc_defined(a2, sizeof(void *));   /* (the thread's value) */
+    set_ret((ULong)rc);
+    return 1;
+}
+
+static int threads(void) {
+    Addr ia = R.g.guest_IA;
+    if (ia && pthread_sync(ia)) return 1;
+    if (ia && ia == ent_pthread_create) {   /* (tid, attr, start, arg): arg is at 2200(R4) */
+        struct zv_thread *t = new_thread();
+        t->start = (const ULong *)R.g.guest_r3;
+        t->arg = *(const ULong *)(R.g.guest_r4 + 2200);
+        pthread_t *tid = (pthread_t *)R.g.guest_r1;
+        pthread_attr_t *attr = (pthread_attr_t *)R.g.guest_r2;   /* (z/OS's takes it non-const) */
+        void *me = zv_release();
+        int rc = pthread_create(tid, attr, thread_main, t);
+        zv_acquire(me);
+        if (memcheck) mc_defined((Addr)tid, sizeof(*tid));
+        set_ret((ULong)(long)rc);
+        nthreads++;
+        return 1;
+    }
+    if (ia && ia == ent_pthread_exit) {
+        R.g.guest_r3 = R.g.guest_r1;
+        cur->done = 1;
+        return 1;
+    }
+    return 0;
 }
 
 /* guest.c */
@@ -740,9 +1003,9 @@ static void probe_services(void) {
         if (fd >= 0) run_guest(pr[i].fn, fd, &blocks);
         if (fd >= 0) close(fd);
         if (probed && systrace)
-            fprintf(stderr, "zvex: %s calls the service at 0x%lx\n", pr[i].name, (unsigned long)probed);
+            zv_eprintf("zvex: %s calls the service at 0x%lx\n", pr[i].name, (unsigned long)probed);
         if (probed) mc_set_service(pr[i].name, probed);
-        else fprintf(stderr, "zvex: did not see the service %s calls\n", pr[i].name);
+        else zv_eprintf("zvex: did not see the service %s calls\n", pr[i].name);
     }
     nservices = 0;
 }
@@ -785,14 +1048,14 @@ static Addr main_env(Addr load, ULong len, Addr entry, Addr wsa, SizeT *wsa_len)
         if ((q[0] >> 56) == 0x04 && (q[0] & 0xFFFFFFFF) == 0 && q[1] == entry &&
             (*wsa_len ? q[3] < *wsa_len : q[3] < (1UL << 28))) {
             if (!*wsa_len) *wsa_len = q[3] + 65536;   /* (not known: at least this; the leak search's reads are guarded) */
-            if (systrace) fprintf(stderr, "zvex: CELQMAIN at 0x%lx: R(main) 0x%lx\n", (unsigned long)a, (unsigned long)q[3]);
+            if (systrace) zv_eprintf("zvex: CELQMAIN at 0x%lx: R(main) 0x%lx\n", (unsigned long)a, (unsigned long)q[3]);
             return wsa + q[3];
         }
     }
     if (systrace)
         for (Addr a = (load + 7) & ~(Addr)7; a + 24 <= load + len; a += 8)
             if (*(const ULong *)a == entry)
-                fprintf(stderr, "zvex: A(main) at 0x%lx: %lx %lx %lx %lx %lx\n", (unsigned long)a,
+                zv_eprintf("zvex: A(main) at 0x%lx: %lx %lx %lx %lx %lx\n", (unsigned long)a,
                         (unsigned long)((const ULong *)a)[-1], (unsigned long)((const ULong *)a)[0],
                         (unsigned long)((const ULong *)a)[1], (unsigned long)((const ULong *)a)[2],
                         (unsigned long)((const ULong *)a)[3]);
@@ -802,8 +1065,8 @@ static Addr main_env(Addr load, ULong len, Addr entry, Addr wsa, SizeT *wsa_len)
 static int run_program(int argc, char **argv) {
     static const UChar dllhadll[8] = { 0xC4, 0xD3, 0xD3, 0xC8, 0xC1, 0xC4, 0xD3, 0xD3 };
     const ULong *h = dlopen(argv[0], RTLD_NOW);
-    if (!h) { fprintf(stderr, "zvex: %s: %s\n", argv[0], dlerror()); return 2; }
-    if (memcmp(h, dllhadll, 8)) { fprintf(stderr, "zvex: %s: LE's handle is not as expected\n", argv[0]); return 2; }
+    if (!h) { zv_eprintf("zvex: %s: %s\n", argv[0], dlerror()); return 2; }
+    if (memcmp(h, dllhadll, 8)) { zv_eprintf("zvex: %s: LE's handle is not as expected\n", argv[0]); return 2; }
     const ULong *b1 = (const ULong *)h[1], *b2 = (const ULong *)h[2];
     Addr load = b2[1];
     ULong len = *(const UInt *)((const UChar *)b2 + 24);
@@ -817,36 +1080,36 @@ static int run_program(int argc, char **argv) {
     if (!wsa_len && le_element(wsa, &wsa_len) != wsa) wsa_len = 0;
 
     Addr entry = xpl_find_function(load, load + len, "main");
-    if (!entry) { fprintf(stderr, "zvex: %s: no main in it\n", argv[0]); return 2; }
+    if (!entry) { zv_eprintf("zvex: %s: no main in it\n", argv[0]); return 2; }
     const ULong *desc = NULL;
     for (Addr a = wsa; a + 8 <= wsa + wsa_len; a += 8)
         if (*(const ULong *)a == entry && a >= wsa + 8) { desc = (const ULong *)(a - 8); break; }
     if (systrace) {
-        fprintf(stderr, "zvex: load 0x%lx len %lu wsa 0x%lx len %lu main 0x%lx; b1:", (unsigned long)load,
+        zv_eprintf("zvex: load 0x%lx len %lu wsa 0x%lx len %lu main 0x%lx; b1:", (unsigned long)load,
                 (unsigned long)len, (unsigned long)wsa, (unsigned long)wsa_len, (unsigned long)entry);
-        for (int i = 0; i < 32; i++) fprintf(stderr, "%s%lx", i % 8 ? " " : "\n  ", (unsigned long)b1[i]);
-        fprintf(stderr, "\n wsa:");
-        for (int i = 0; i < 24; i++) fprintf(stderr, "%s%lx", i % 8 ? " " : "\n  ", (unsigned long)((const ULong *)wsa)[i]);
-        fprintf(stderr, "\n");
+        for (int i = 0; i < 32; i++) zv_eprintf("%s%lx", i % 8 ? " " : "\n  ", (unsigned long)b1[i]);
+        zv_eprintf("\n wsa:");
+        for (int i = 0; i < 24; i++) zv_eprintf("%s%lx", i % 8 ? " " : "\n  ", (unsigned long)((const ULong *)wsa)[i]);
+        zv_eprintf("\n");
     }
     static ULong made[2];
     if (!desc) {
         made[0] = main_env(load, len, entry, wsa, &wsa_len);
         made[1] = entry;
-        if (!made[0]) { fprintf(stderr, "zvex: %s: main's environment not found\n", argv[0]); return 2; }
+        if (!made[0]) { zv_eprintf("zvex: %s: main's environment not found\n", argv[0]); return 2; }
         desc = made;
-        if (systrace) fprintf(stderr, "zvex: main's environment worked out as 0x%lx\n", (unsigned long)made[0]);
+        if (systrace) zv_eprintf("zvex: main's environment worked out as 0x%lx\n", (unsigned long)made[0]);
     }
     if (systrace)
-        fprintf(stderr, "zvex: %s at 0x%lx (%lu bytes), static area 0x%lx (%lu bytes), main 0x%lx\n", argv[0],
+        zv_eprintf("zvex: %s at 0x%lx (%lu bytes), static area 0x%lx (%lu bytes), main 0x%lx\n", argv[0],
                 (unsigned long)load, (unsigned long)len, (unsigned long)wsa, (unsigned long)wsa_len,
                 (unsigned long)entry);
     if (memcheck) mc_add_root_area(wsa, wsa_len);
     unsigned long blocks;
     long st = run_desc(desc, (ULong)argc, (ULong)argv, &blocks);
     fflush(stdout);
-    fprintf(stderr, "zvex: %s exited %ld (%u translations, %lu blocks run, %lu services, %lu system instructions)\n",
-            argv[0], st, ntrans, blocks, nservices, nsysinsns);
+    zv_eprintf("zvex: %s exited %ld (%u translations, %lu blocks run, %lu services, %lu system instructions, "
+               "%lu threads)\n", argv[0], st, ntrans, blocks, nservices, nsysinsns, nthreads + 1);
     if (memcheck) mc_fini();
     return (int)st;
 }
@@ -854,21 +1117,33 @@ static int run_program(int argc, char **argv) {
 int main(int argc, char **argv) {
     const char *only = NULL;
     setvbuf(stderr, NULL, _IONBF, 0);   /* (LE buffers a redirected stderr; zvex may be killed) */
+    zv_log_init();
+    size_t arena_mb = getenv("ZVEX_ARENA_MB") ? strtoul(getenv("ZVEX_ARENA_MB"), NULL, 0) : 1024;
+    if (zv_arena_init(arena_mb << 20)) {
+        zv_eprintf("zvex: no storage for its arena (%lu MB; ZVEX_ARENA_MB sets it)\n", (unsigned long)arena_mb);
+        return 2;
+    }
     systrace = getenv("ZVEX_SYSTRACE") ? atoi(getenv("ZVEX_SYSTRACE")) : 0;
+    schedtrace = getenv("ZVEX_SCHEDTRACE") != NULL;
     if (getenv("ZVEX_TRACE_AFTER")) trace_after = strtoul(getenv("ZVEX_TRACE_AFTER"), NULL, 0);
     if (argc >= 2 && !strcmp(argv[1], "-m")) {
         memcheck = 1;
-        /* LE's own suppressions, le.supp beside zvex */
-        char supp[1100];
+        /* the default suppressions beside zvex: LE's own (le.supp) and
+         * zoslib's known bugs (zoslib.supp) */
+        static const char *const defaults[] = { "le.supp", "zoslib.supp" };
         const char *slash = strrchr(argv[0], '/');
-        snprintf(supp, sizeof(supp), "--suppressions=%.*sle.supp", slash ? (int)(slash - argv[0] + 1) : 0, argv[0]);
-        if (access(supp + 15, R_OK) == 0) mc_option(supp);
+        for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+            char supp[1100];
+            snprintf(supp, sizeof(supp), "--suppressions=%.*s%s", slash ? (int)(slash - argv[0] + 1) : 0, argv[0],
+                     defaults[i]);
+            if (access(supp + 15, R_OK) == 0) mc_option(supp);
+        }
         argv[1] = argv[0];
         argv++;
         argc--;
         while (argc >= 2 && !strncmp(argv[1], "--", 2) && strcmp(argv[1], "--dll") && strncmp(argv[1], "--probe", 7)) {
             if (!mc_option(argv[1])) {
-                fprintf(stderr, "zvex: memcheck does not take %s\n", argv[1]);
+                zv_eprintf("zvex: memcheck does not take %s\n", argv[1]);
                 return 2;
             }
             argv[1] = argv[0];
@@ -889,11 +1164,16 @@ int main(int argc, char **argv) {
         perror("zvex: no storage for translations");
         return 2;
     }
+    main_thread.is_main = 1;
     stack = malloc(STACK_SIZE);
     make_slot(tc);
     ent_exit = ((const ULong *)(void *)exit)[1];
     ent__exit = ((const ULong *)(void *)_exit)[1];
+    ent_pthread_create = ((const ULong *)(void *)pthread_create)[1];
+    ent_pthread_exit = ((const ULong *)(void *)pthread_exit)[1];
+    sync_entries();
     tc_next = tc + 4096;
+    zv_acquire(&main_thread);   /* the main thread holds the big lock */
     ZVADDRS(cp);
     find_stubs();
     s390_host_zos_helper_thunk = (ULong)cp[5];
@@ -906,7 +1186,10 @@ int main(int argc, char **argv) {
     archinfo.hwcaps = VEX_S390X_MODEL_Z14 | host_hwcaps();
     LibVEX_default_VexAbiInfo(&abiinfo);
     if (memcheck) {
-        mc_init(&R.g, (Addr)stop_here + 2, (Addr)stack, STACK_SIZE);
+        main_thread.mc.g = &R.g;
+        main_thread.mc.stack_lo = (Addr)stack;
+        main_thread.mc.stack_hi = (Addr)stack + STACK_SIZE;
+        mc_init(&main_thread.mc, (Addr)stop_here + 2);
         probe_services();
     }
 
@@ -920,15 +1203,15 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strchr(argv[1], '/') && access(argv[1], X_OK) == 0) return run_program(argc - 1, argv + 1);
     if (argc >= 3 && !strcmp(argv[1], "--dll")) {
         void *h = dlopen(argv[2], RTLD_NOW);
-        if (!h) { fprintf(stderr, "zvex: %s: %s\n", argv[2], dlerror()); return 2; }
+        if (!h) { zv_eprintf("zvex: %s: %s\n", argv[2], dlerror()); return 2; }
         void *m = dlsym(h, "zvex_main");
-        if (!m) { fprintf(stderr, "zvex: %s exports no zvex_main\n", argv[2]); return 2; }
+        if (!m) { zv_eprintf("zvex: %s exports no zvex_main\n", argv[2]); return 2; }
         unsigned long blocks;
         if (memcheck) mc_add_roots(((const ULong *)m)[0]);
         long st = run_desc((const ULong *)m, (ULong)(argc - 2), (ULong)(argv + 2), &blocks);
         fflush(stdout);
-        fprintf(stderr, "zvex: %s exited %ld (%u translations, %lu blocks run, %lu services, %lu system instructions)\n",
-                argv[2], st, ntrans, blocks, nservices, nsysinsns);
+        zv_eprintf("zvex: %s exited %ld (%u translations, %lu blocks run, %lu services, %lu system instructions)\n",
+                   argv[2], st, ntrans, blocks, nservices, nsysinsns);
         if (memcheck) mc_fini();
         return (int)st;
     }

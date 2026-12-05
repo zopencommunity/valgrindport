@@ -29,3 +29,15 @@
    fun:malloc
    fun:i754type
 }
+{
+   LE: getpwuid keeps the struct passwd it returns, for the next call
+   Memcheck:Leak
+   fun:calloc
+   fun:getpw*
+}
+{
+   LE: getgrgid and getgrnam keep the struct group they return
+   Memcheck:Leak
+   fun:calloc
+   fun:getgr*
+}

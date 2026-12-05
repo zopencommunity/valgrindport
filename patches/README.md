@@ -195,11 +195,86 @@ VEX exits zvex now handles:
 - Fatal stops end with `_exit()`, because LE's `exit()` can hang on a
   latch the guest holds.
 
+## Programs as they are built
+
+`zvex [-m] PROGRAM ARGS` runs an ordinary z/OS executable, unmodified:
+1. LE's `dlopen` loads it. `dlopen` takes an executable too, and sets up
+   its writable static area.
+2. zvex finds `main` by its PPA1 name in the module. LE's handle (with
+   the eyecatcher `DLLHADLL`) gives the module's load point and length,
+   and the static area.
+3. zvex finds main's environment in the program's `CELQMAIN` section:
+   `XL4'04nnnnnn'`, `A(main)`, `A(CELQINPL)`, then `R(main)`, the
+   environment's offset in the static area.
+4. `main(argc, argv)` runs translated, in zvex's LE environment. The
+   program's own LE start-up isn't run, so its `#pragma runopts` aren't
+   used.
+
+zopen's jq 1.8, gzip 1.14, xz 5.8 and sqlite3 3.48 produce correct
+output this way. gzip's and xz's output decompress to the input.
+
+What real programs needed:
+- Instructions VEX can't decode run natively. This covers hexadecimal
+  floating point, `IPK`, `PC`, `SVC` and VEX's "extensions" (`STFLE`,
+  the CPACF crypto family, `DFLTCC`, `PRNO`, `NNPA`). zvex's code slot
+  loads and stores the guest's 16 GPRs, 32 vector registers (with the
+  FPRs) and FPC around the guest's own instruction. It sets the guest's
+  condition code first (`SPM`) and reads it back after (`IPM`), so an
+  instruction that sets no condition code leaves the guest's as it was.
+- `STFLE`'s facility list is cut to what VEX translates, using
+  valgrind's own list. VEX is told the machine's facilities by `STFLE`,
+  as coregrind's `m_machine.c` does. gzip uses the deflate-conversion
+  facility.
+- `VEX-guest_s390_toIR.c.patch`, `VEX-guest_s390_helpers.c.patch`: the
+  packed-decimal instructions VEX lacks (`PACK`, `UNPK`, `MVO`, `ZAP`,
+  `AP`, `SP`, `MP`, `DP`, `CP`, `SRP`, `ED`). Each runs natively in a
+  helper, `EX`ecuted from a template on the guest's operands. LE's
+  `dlopen` uses `UNPK`.
+- Instructions that would leave translation if run natively are
+  emulated:
+  - the linkage stack: `BAKR`, `PR`, `EREG`, `EREGG`;
+  - `SAM24`, `SAM31`, `SAM64`, `BSM`, `BASSM`: zvex stays in 64-bit
+    mode, which 31-bit code below the bar tolerates;
+  - `SAC` 0 and 512, both run as primary mode.
+- VEX's YIELD, EMWARN and EMFAIL exits; EMFAIL is reported with VEX's
+  note.
+
+## Memcheck, more
+
+- `--track-origins=yes`: memcheck's level 3. Each 4-byte word has an
+  origin tag. Heap blocks are tagged with their allocation stack, and
+  frames with their function. An error then ends "Uninitialised value
+  was created by a heap/stack allocation" and where.
+- `--suppressions=FILE` in valgrind's format: `fun:` patterns with `*`,
+  `?` and `...`; `obj:` matches any frame. `--gen-suppressions=yes`
+  prints a block after each error.
+- `le.supp`, beside zvex, is loaded by default. It suppresses LE doing
+  correct things memcheck can't tell from bugs:
+  - `EDCSE2A` converts eight bytes at a time past a string's end;
+  - `realpath` tests the converted buffer past its result;
+  - `pthread_mutex_init` and `pthread_cond_init` look at the object
+    before initialising it;
+  - `fpclassify` (`i754type`) keeps its table for the program's life.
+- Pointers only LE keeps are roots of the leak search:
+  `pthread_setspecific` values, `putenv` strings, `setvbuf` buffers.
+- Stack frames are made only in XPLINK prologues: R4 written in a
+  function's entry block. Other code uses R4 as a pointer into the
+  stack, and taking that for frames made live data undefined. The
+  marker step then overwrote it, which crashed gzip.
+- A `PC`'s R1 is followed as a parameter list, as a callable service's
+  is.
+
+Under memcheck:
+- gzip: 0 errors, every block freed.
+- jq: 3 leaks, which are a real zoslib bug. `__realpath_extended(path,
+  NULL)` mallocs a buffer and loses it when `realpath` fails
+  (zoslib `src/zos-bpx.cc`). jq's `find_lib` probes three library paths
+  that don't exist.
+- sqlite3: 1 leak record (72 bytes), not yet looked at.
+- xz: hangs. It is multithreaded, and zvex translates only the thread
+  it started on: `pthread_create`'s threads run natively.
+
 Next:
-- Programs as they are built, not as DLLs. That means running LE's
-  start-up translated, in its own enclave, which needs AMODE 31 code in
-  VEX and coregrind's loader.
-- origin tracking;
-- suppressions;
-- coregrind's z/OS layer, so memcheck runs as valgrind does and not
-  inside zvex.
+- Threads: each translated, with a scheduler as coregrind has.
+- coregrind's z/OS layer, so this is `valgrind --tool=memcheck`: the
+  address-space manager, signals, and valgrind's own C library.

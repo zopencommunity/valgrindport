@@ -18,8 +18,15 @@
  *                             its exit() or _exit() ends the run. A program
  *                             builds as one with -Dmain=zvex_main -shared
  *                             -fvisibility=default (build.sh's sqltest, ztest)
- *   -m: memcheck (mc.c): memcheck's instrumentation on every block, its
- *       malloc and free, its errors and heap summary
+ *   zvex [-m] PROGRAM ARGS... run an ordinary z/OS program, as it was built:
+ *                             LE loads it (dlopen takes an executable),
+ *                             zvex finds its main by name, and runs
+ *                             main(argc, argv) translated, in zvex's own
+ *                             LE environment (the program's own LE start-up
+ *                             is not run: its #pragma runopts are not used)
+ *   -m [--suppressions=FILE]... [--gen-suppressions=yes] [--track-origins=yes]
+ *       memcheck (mc.c): memcheck's instrumentation on every block, its
+ *       malloc and free, its errors, heap summary and leak search
  *
  *   ZVEX_SYSTRACE=1     each callable service and system instruction
  *   ZVEX_TRACE_AFTER=N  each block (and VEX's front end) after the Nth
@@ -40,6 +47,7 @@
 #include "libvex.h"
 #include "libvex_guest_s390x.h"
 #include "libvex_trc_values.h"
+#include "libvex_emnote.h"
 #include "mc.h"
 
 extern void ZVRUN(ULong *two, void *gst, void *host);
@@ -76,6 +84,28 @@ static struct { UChar below[256]; struct zv_run r; } __attribute__((aligned(16))
 #define R (frame.r)
 static void *cp[6];          /* ZVADDRS: slow, fast, xindir, xassisted, evcheck, thunk */
 static int trace, memcheck, systrace;
+
+/* What the machine has, by STFLE, as coregrind's m_machine.c maps it
+ * for VEX (facility bit, capability) */
+static UInt host_hwcaps(void) {
+    static const struct { int bit; UInt cap; } fac[] = {
+        { 129, VEX_HWCAPS_S390X_VX },    { 57, VEX_HWCAPS_S390X_MSA5 },   { 58, VEX_HWCAPS_S390X_MI2 },
+        { 53, VEX_HWCAPS_S390X_LSC2 },   { 135, VEX_HWCAPS_S390X_VXE },   { 151, VEX_HWCAPS_S390X_DFLT },
+        { 165, VEX_HWCAPS_S390X_NNPA },  { 148, VEX_HWCAPS_S390X_VXE2 },  { 134, VEX_HWCAPS_S390X_VXD },
+        { 146, VEX_HWCAPS_S390X_MSA8 },  { 155, VEX_HWCAPS_S390X_MSA9 },  { 61, VEX_HWCAPS_S390X_MI3 },
+        { 198, VEX_HWCAPS_S390X_VXE3 },  { 86, VEX_HWCAPS_S390X_MSA12 },
+    };
+    ULong fl[4] = { 0 }, n = 3;
+    __asm__ volatile(" LGR 0,%[n]\n"
+                     " STFLE %[out]\n"
+                     : [out] "=Q"(fl)
+                     : [n] "r"(n)
+                     : "r0", "cc", "memory");
+    UInt caps = 0;
+    for (size_t i = 0; i < sizeof(fac) / sizeof(fac[0]); i++)
+        if (fl[fac[i].bit / 64] >> (63 - fac[i].bit % 64) & 1) caps |= fac[i].cap;
+    return caps;
+}
 
 /* Stop at once: LE's exit() can wait for a latch the guest holds */
 static __attribute__((noreturn)) void die(int status) {
@@ -238,6 +268,14 @@ static void native_service(void) {
         fprintf(stderr, "zvex: service 0x%lx R1 0x%lx:", (unsigned long)R.g.guest_IA, (unsigned long)regs[1]);
         if (regs[1]) for (int k = 0; k < 7; k++) fprintf(stderr, " %lx", (unsigned long)((ULong *)regs[1])[k]);
         fprintf(stderr, "\n");
+        if (regs[1] && systrace > 1)
+            for (int k = 0; k < 9; k++) {
+                const UChar *q = (const UChar *)((ULong *)regs[1])[k];
+                if (!q || (ULong)q < 4096) break;
+                fprintf(stderr, "    [%d] ->", k);
+                for (int i = 0; i < 16; i++) fprintf(stderr, "%s%02x", i % 4 ? "" : " ", q[i]);
+                fprintf(stderr, "\n");
+            }
     }
     if (memcheck) mc_service_pre(R.g.guest_IA, regs);
     ULong before[16];
@@ -257,25 +295,35 @@ static void native_service(void) {
 }
 
 /*
- * System instructions in the guest's code that VEX does not translate:
- * a Program Call (PC, how LE gets storage from z/OS and enters other
- * system services) and SVC. Each runs natively, in a slot of code
- * zvex writes into executable storage: load the guest's sixteen
- * registers, the guest's own instruction (its operands name its
- * registers), store the sixteen back. LGRL and STGRL address the
- * slot's data relative to the instruction, so no register is needed
- * for it. The slot is an XPLINK function to C.
+ * Instructions in the guest's code that VEX does not translate (a
+ * Program Call, how LE enters system services; SVC; hexadecimal
+ * floating point; instructions VEX leaves to valgrind's core) run
+ * natively, in a slot of code zvex writes into executable storage:
+ *   save the caller's R4-R15, vector registers and FPC;
+ *   load the guest's vector registers (the FPRs are their left halves)
+ *   and FPC, its condition code (SPM), and its sixteen registers;
+ *   the guest's own instruction (its operands name its registers);
+ *   store the sixteen registers, the condition code (IPM), the vector
+ *   registers and FPC back into the guest state; restore the caller's.
+ * LGRL, STGRL and LARL address the slot's data relative to the
+ * instruction, so no register is needed for it. The slot is an XPLINK
+ * function to C. Setting the condition code first means an instruction
+ * that does not set one leaves the guest's as it was.
  */
 static UChar *slot;          /* the code */
-static UChar *slot_insn;     /* where the guest's instruction goes (4 bytes) */
+static UChar *slot_insn;     /* where the guest's instruction goes (6 bytes) */
 static ULong *slot_regs;     /* the guest's R0-R15 */
 static ULong *slot_save;     /* the caller's R4-R15 */
+static ULong *slot_cc;       /* the condition code after it (IPM's) */
+static ULong *slot_ccword;   /* the guest's condition code, for SPM */
+static ULong *slot_gvr;      /* -> the guest's vector registers */
+static UChar *slot_vsave;    /* the caller's vector registers, FPC */
 static ULong slot_desc[2];   /* the slot as a function descriptor */
 static void (*volatile slot_fn)(void);   /* (volatile: clang would call slot_desc as code) */
 
-static UChar *ril(UChar *p, UChar op2, int r, const void *target) {
+static UChar *ril(UChar *p, UChar op1, UChar op2, int r, const void *target) {
     long off = ((const UChar *)target - p) / 2;
-    p[0] = 0xC4;
+    p[0] = op1;
     p[1] = (UChar)(r << 4 | op2);
     p[2] = (UChar)(off >> 24);
     p[3] = (UChar)(off >> 16);
@@ -284,34 +332,205 @@ static UChar *ril(UChar *p, UChar op2, int r, const void *target) {
     return p + 6;
 }
 
+static UChar *put(UChar *p, const UChar *b, int n) {
+    memcpy(p, b, (size_t)n);
+    return p + n;
+}
+
+/* VLM/VSTM V0,V15,d(R1) and V16,V31,d+256(R1); LFPC/STFPC d2(R1) */
+static UChar *vregs(UChar *p, int store, unsigned d, unsigned dfpc) {
+    UChar op = store ? 0x3E : 0x36;
+    UChar a[6] = { 0xE7, 0x0F, (UChar)(0x10 | (d >> 8)), (UChar)d, 0x00, op };
+    UChar b[6] = { 0xE7, 0x0F, (UChar)(0x10 | ((d + 256) >> 8)), (UChar)(d + 256), 0x0C, op };
+    UChar f[4] = { 0xB2, (UChar)(store ? 0x9C : 0x9D), (UChar)(0x10 | (dfpc >> 8)), (UChar)dfpc };
+    p = put(p, a, 6);
+    p = put(p, b, 6);
+    return put(p, f, 4);
+}
+
 static void make_slot(UChar *at) {
     enum { LGRL = 0x8, STGRL = 0xB };
+    static const UChar spm1[2] = { 0x04, 0x10 }, ipm0[4] = { 0xB2, 0x22, 0x00, 0x00 };
+    static const UChar ret[4] = { 0x47, 0xF0, 0x70, 0x02 };   /* B 2(,R7) */
     slot = at;
     slot_regs = (ULong *)(at + 1024);
     slot_save = slot_regs + 16;
+    slot_cc = slot_save + 12;
+    slot_ccword = slot_cc + 1;
+    slot_gvr = slot_ccword + 1;
+    slot_vsave = at + 1536;                     /* 512 bytes, then the FPC */
+    *slot_gvr = (ULong)&R.g.guest_v0;
+    const unsigned gfpc = offsetof(VexGuestS390XState, guest_fpc) - offsetof(VexGuestS390XState, guest_v0);
     UChar *p = at;
-    for (int r = 4; r <= 15; r++) p = ril(p, STGRL, r, &slot_save[r - 4]);
-    for (int r = 0; r <= 15; r++) p = ril(p, LGRL, r, &slot_regs[r]);
+    for (int r = 4; r <= 15; r++) p = ril(p, 0xC4, STGRL, r, &slot_save[r - 4]);
+    p = ril(p, 0xC0, 0x0, 1, slot_vsave);           /* LARL R1 */
+    p = vregs(p, 1, 0, 512);
+    p = ril(p, 0xC4, LGRL, 1, slot_gvr);
+    p = vregs(p, 0, 0, gfpc);
+    p = ril(p, 0xC4, LGRL, 1, slot_ccword);
+    p = put(p, spm1, 2);
+    for (int r = 0; r <= 15; r++) p = ril(p, 0xC4, LGRL, r, &slot_regs[r]);
     slot_insn = p;
-    p += 4;
-    for (int r = 0; r <= 15; r++) p = ril(p, STGRL, r, &slot_regs[r]);
-    for (int r = 4; r <= 15; r++) p = ril(p, LGRL, r, &slot_save[r - 4]);
-    p[0] = 0x47; p[1] = 0xF0; p[2] = 0x70; p[3] = 0x02;   /* B 2(,R7) */
+    p += 6;
+    for (int r = 0; r <= 15; r++) p = ril(p, 0xC4, STGRL, r, &slot_regs[r]);
+    p = put(p, ipm0, 4);
+    p = ril(p, 0xC4, STGRL, 0, slot_cc);
+    p = ril(p, 0xC4, LGRL, 1, slot_gvr);
+    p = vregs(p, 1, 0, gfpc);
+    p = ril(p, 0xC0, 0x0, 1, slot_vsave);
+    p = vregs(p, 0, 0, 512);
+    for (int r = 4; r <= 15; r++) p = ril(p, 0xC4, LGRL, r, &slot_save[r - 4]);
+    put(p, ret, 4);
     slot_desc[0] = 0;
     slot_desc[1] = (ULong)slot;
     void *d = slot_desc;   /* (a function pointer is a descriptor's address) */
     slot_fn = (void (*)(void))d;
 }
 
+static unsigned long nsysinsns;
 
-/* Run the guest's instruction (len bytes at insn) natively */
-static void native_insn(const UChar *insn, int len) {
+/* The length of the instruction at p (its first two bits) */
+static int insn_len(const UChar *p) { return p[0] < 0x40 ? 2 : p[0] < 0xC0 ? 4 : 6; }
+
+/* Instructions that must not run natively, because natively they
+ * would leave translation: the linkage stack's branches (BAKR stacks a
+ * return address, PR and PT branch to one), traps, and loading a PSW */
+static const char *never_native(const UChar *p) {
+    if (p[0] == 0x01 && p[1] == 0x01) return "PR";
+    if (p[0] == 0x01 && p[1] == 0xFF) return "TRAP2";
+    if (p[0] == 0x82) return "LPSW";
+    if (p[0] == 0xB2)
+        switch (p[1]) {
+            case 0x28: return "PT";
+            case 0x40: return "BAKR";
+            case 0xB2: return "LPSWE";
+            case 0xFF: return "TRAP4";
+        }
+    return NULL;
+}
+
+/* SAC and SACF (set address space control): zvex runs the guest in
+ * primary mode, and keeps it there. Access-register mode is taken as
+ * primary too: LE enters it around accesses whose access registers
+ * name the primary space. Secondary and home mode would need the
+ * system's other address spaces: stop. */
+static int sac(const UChar *p) {
+    if (!(p[0] == 0xB2 && (p[1] == 0x19 || p[1] == 0x79))) return 0;
+    unsigned b2 = p[2] >> 4, d2 = (p[2] & 0xF) << 8 | p[3];
+    ULong a = d2 + (b2 ? (&R.g.guest_r0)[b2] : 0);
+    unsigned mode = (unsigned)(a >> 8) & 0xF;
+    if (mode != 0 && mode != 2) {
+        fprintf(stderr, "zvex: SAC to mode %u (secondary or home space) at 0x%lx\n", mode, (unsigned long)p);
+        die(3);
+    }
+    if (systrace) fprintf(stderr, "zvex: SAC %u at 0x%lx (zvex stays in primary mode)\n", mode, (unsigned long)p);
+    return 1;
+}
+
+extern UInt s390_calculate_cc(ULong cc_op, ULong cc_dep1, ULong cc_dep2, ULong cc_ndep);
+static void set_cc(int cc);
+
+/*
+ * Addressing-mode changes. zvex runs everything in 64-bit mode: the
+ * 31-bit code z/OS and LE still have works on addresses below the bar,
+ * whose high halves are 0. So SAM24, SAM31 and SAM64 do nothing, and
+ * BSM and BASSM are plain branches (BASSM's link address marked 64-bit,
+ * as it would be from 64-bit mode); a branch address's mode bits are
+ * taken off.
+ */
+static Addr strip_mode(ULong a) {
+    if (a & 1) return a & ~1UL;                                  /* 64-bit */
+    if ((a >> 32) == 0 && (a & 0x80000000UL)) return a & 0x7FFFFFFFUL;   /* 31-bit */
+    return a;   /* (zvex's own link addresses carry no mode bits) */
+}
+
+/*
+ * The linkage stack, for translated code. BAKR stacks the registers and
+ * a return address, PR unstacks them and returns there, EREG and EREGG
+ * read the registers back: natively, PR would return into the guest's
+ * code outside translation, so zvex keeps the guest's entries itself.
+ * (A PC, run natively, stacks and unstacks its own, natively.)
+ */
+#define LS_MAX 256
+static struct { ULong gpr[16]; UInt ar[16]; Addr ret; int cc; } lstack[LS_MAX];
+static int n_lstack;
+
+static int linkage_stack(void) {
+    const UChar *p = (const UChar *)R.g.guest_IA;
+    ULong *g = &R.g.guest_r0;
+    UInt *ar = &R.g.guest_a0;
+    if (p[0] == 0xB2 && p[1] == 0x40) {   /* BAKR R1,R2 */
+        unsigned r1 = p[3] >> 4, r2 = p[3] & 0xF;
+        if (n_lstack == LS_MAX) { fprintf(stderr, "zvex: the guest's linkage stack is full\n"); die(3); }
+        memcpy(lstack[n_lstack].gpr, g, sizeof(lstack[0].gpr));
+        memcpy(lstack[n_lstack].ar, ar, sizeof(lstack[0].ar));
+        lstack[n_lstack].ret = r1 ? strip_mode(g[r1]) : R.g.guest_IA + 4;
+        lstack[n_lstack].cc = (int)s390_calculate_cc(R.g.guest_CC_OP, R.g.guest_CC_DEP1, R.g.guest_CC_DEP2,
+                                                     R.g.guest_CC_NDEP);
+        n_lstack++;
+        R.g.guest_IA = r2 ? strip_mode(g[r2]) : R.g.guest_IA + 4;
+        return 1;
+    }
+    if (p[0] == 0x01 && p[1] == 0x01) {   /* PR */
+        if (!n_lstack) { fprintf(stderr, "zvex: PR at 0x%lx with no entry of the guest's\n", (unsigned long)p); die(3); }
+        n_lstack--;
+        for (int r = 2; r <= 14; r++) { g[r] = lstack[n_lstack].gpr[r]; ar[r] = lstack[n_lstack].ar[r]; }
+        if (memcheck) mc_reg_defined(offsetof(VexGuestS390XState, guest_r2), 13 * 8);
+        set_cc(lstack[n_lstack].cc);
+        R.g.guest_IA = lstack[n_lstack].ret;
+        return 1;
+    }
+    if ((p[0] == 0xB2 && p[1] == 0x49) || (p[0] == 0xB9 && p[1] == 0x0E)) {   /* EREG, EREGG R1,R2 */
+        if (!n_lstack) return 0;   /* (not the guest's: natively) */
+        unsigned r1 = p[3] >> 4, r2 = p[3] & 0xF;
+        for (unsigned r = r1;; r = (r + 1) & 15) {
+            ULong v = lstack[n_lstack - 1].gpr[r];
+            g[r] = p[0] == 0xB9 ? v : (g[r] & 0xFFFFFFFF00000000UL) | (v & 0xFFFFFFFFUL);
+            ar[r] = lstack[n_lstack - 1].ar[r];
+            if (r == r2) break;
+        }
+        if (memcheck) mc_reg_defined(offsetof(VexGuestS390XState, guest_r0), 16 * 8);
+        R.g.guest_IA += 4;
+        return 1;
+    }
+    return 0;
+}
+
+static int mode_switch(void) {
+    const UChar *p = (const UChar *)R.g.guest_IA;
+    if (p[0] == 0x01 && (p[1] == 0x0C || p[1] == 0x0D || p[1] == 0x0E)) {   /* SAM24, SAM31, SAM64 */
+        if (systrace) fprintf(stderr, "zvex: SAM%s at 0x%lx (zvex stays in 64-bit mode)\n",
+                              p[1] == 0x0C ? "24" : p[1] == 0x0D ? "31" : "64", (unsigned long)p);
+        R.g.guest_IA += 2;
+        return 1;
+    }
+    if (p[0] == 0x0B || p[0] == 0x0C) {   /* BSM R1,R2 / BASSM R1,R2 */
+        unsigned r1 = p[1] >> 4, r2 = p[1] & 0xF;
+        ULong *g = &R.g.guest_r0;
+        ULong target = g[r2];
+        if (p[0] == 0x0C) g[r1] = (R.g.guest_IA + 2) | 1;          /* BASSM: link */
+        else if (r1) g[r1] |= 1;                                   /* BSM: the mode bit */
+        if (memcheck && r1) mc_reg_defined(offsetof(VexGuestS390XState, guest_r0) + 8 * r1, 8);
+        R.g.guest_IA = r2 ? strip_mode(target) : R.g.guest_IA + 2;
+        return 1;
+    }
+    return 0;
+}
+
+/* Run the guest's instruction (len bytes at insn) natively; the
+ * condition code it leaves becomes the guest's, which is also returned */
+static int native_insn(const UChar *insn, int len) {
+    static const UChar nopr[6] = { 0x07, 0x00, 0x07, 0x00, 0x07, 0x00 };
+    memcpy(slot_insn, nopr, 6);
     memcpy(slot_insn, insn, (size_t)len);
-    if (len == 2) { slot_insn[2] = 0x07; slot_insn[3] = 0x00; }   /* NOPR */
     memcpy(slot_regs, &R.g.guest_r0, 16 * sizeof(ULong));
+    ULong mask;
+    __asm__ volatile(" IPM %0\n" : "=r"(mask));   /* (SPM also sets the program mask: keep ours) */
+    UInt gcc = s390_calculate_cc(R.g.guest_CC_OP, R.g.guest_CC_DEP1, R.g.guest_CC_DEP2, R.g.guest_CC_NDEP);
+    *slot_ccword = (mask & 0x0F000000UL) | ((ULong)gcc << 28);
     if (systrace) {
-        fprintf(stderr, "zvex: native %02x%02x%02x%02x at 0x%lx R0-R15:", slot_insn[0], slot_insn[1], slot_insn[2],
-                slot_insn[3], (unsigned long)insn);
+        fprintf(stderr, "zvex: native %02x%02x%02x%02x%02x%02x at 0x%lx R0-R15:", slot_insn[0], slot_insn[1],
+                slot_insn[2], slot_insn[3], slot_insn[4], slot_insn[5], (unsigned long)insn);
         for (int i = 0; i < 16; i++) fprintf(stderr, " %lx", (unsigned long)slot_regs[i]);
         fprintf(stderr, "\n");
     }
@@ -321,11 +540,67 @@ static void native_insn(const UChar *insn, int len) {
     if (systrace) {
         fprintf(stderr, "        after R0-R15:");
         for (int i = 0; i < 16; i++) fprintf(stderr, " %lx", (unsigned long)slot_regs[i]);
-        fprintf(stderr, "\n");
+        fprintf(stderr, "  cc %d\n", (int)(*slot_cc >> 28) & 3);
     }
     memcpy(&R.g.guest_r0, slot_regs, 16 * sizeof(ULong));
-    if (memcheck) mc_reg_defined(offsetof(VexGuestS390XState, guest_r0), 16 * 8);
+    if (memcheck) {
+        mc_reg_defined(offsetof(VexGuestS390XState, guest_r0), 16 * 8);
+        mc_reg_defined(offsetof(VexGuestS390XState, guest_v0), 32 * 16);
+        mc_reg_defined(offsetof(VexGuestS390XState, guest_fpc), 4);
+    }
     nsysinsns++;
+    int cc = (int)(*slot_cc >> 28) & 3;
+    set_cc(cc);
+    return cc;
+}
+
+/* The guest's condition code, set (VEX's S390_CC_OP_SET) */
+static void set_cc(int cc) {
+    R.g.guest_CC_OP = 35;
+    R.g.guest_CC_DEP1 = (ULong)cc;
+    R.g.guest_CC_DEP2 = 0;
+    R.g.guest_CC_NDEP = 0;
+    if (memcheck) {
+        mc_reg_defined(offsetof(VexGuestS390XState, guest_CC_OP), 8);
+        mc_reg_defined(offsetof(VexGuestS390XState, guest_CC_DEP1), 8);
+        mc_reg_defined(offsetof(VexGuestS390XState, guest_CC_DEP2), 8);
+        mc_reg_defined(offsetof(VexGuestS390XState, guest_CC_NDEP), 8);
+    }
+}
+
+/* The facilities STFLE may report: those VEX can translate (valgrind's
+ * own list, coregrind/m_extension/extension-s390x.c) */
+#define FBITS(w, a, b) ((~0UL >> ((a) - 64 * (w))) & (~0UL << (63 - ((b) - 64 * (w)))))
+static const ULong stfle_ok[4] = {
+    FBITS(0, 0, 19) | FBITS(0, 21, 22) | FBITS(0, 24, 25) | FBITS(0, 27, 28) | FBITS(0, 30, 30) |
+        FBITS(0, 32, 41) | FBITS(0, 45, 47) | FBITS(0, 49, 49) | FBITS(0, 51, 55) | FBITS(0, 57, 63),
+    FBITS(1, 64, 72) | FBITS(1, 74, 78) | FBITS(1, 82, 82) | FBITS(1, 84, 84) | FBITS(1, 86, 86),
+    FBITS(2, 128, 131) | FBITS(2, 134, 135) | FBITS(2, 138, 142) | FBITS(2, 144, 149) | FBITS(2, 151, 151) |
+        FBITS(2, 155, 156) | FBITS(2, 165, 165) | FBITS(2, 168, 168),
+    FBITS(3, 193, 194) | FBITS(3, 196, 198),
+};
+
+/*
+ * VEX leaves some instructions to valgrind's core ("extensions"): the
+ * CPACF crypto ones (KM, KMC, KIMD, KLMD, KMAC, PCC, KMCTR, KMO, KMF,
+ * KMA, KDSA), PRNO, DFLTCC, NNPA and STFLE. zvex runs each natively,
+ * as coregrind's extension-s390x.c does, from the guest's registers;
+ * STFLE's list is then cut to what VEX translates. All are 4 bytes,
+ * before guest_IA.
+ */
+static void extension(void) {
+    const UChar *insn = (const UChar *)R.g.guest_IA - 4;
+    unsigned id = (unsigned)(R.g.guest_SYSNO & 0xFFFF);
+    ULong r0_before = R.g.guest_r0;
+    int cc = native_insn(insn, 4);
+    if (id == 4) {   /* S390_EXT_STFLE */
+        unsigned b2 = insn[2] >> 4, d2 = (insn[2] & 0xF) << 8 | insn[3];
+        ULong *list = (ULong *)(d2 + (b2 ? (&R.g.guest_r0)[b2] : 0));
+        ULong n = (r0_before & 0xFF) + 1;
+        if (n > (R.g.guest_r0 & 0xFF) + 1) n = (R.g.guest_r0 & 0xFF) + 1;
+        for (ULong i = 0; i < n; i++) list[i] &= i < 4 ? stfle_ok[i] : 0;
+    }
+    set_cc(cc);
 }
 
 static ULong host_r12(void) {
@@ -401,6 +676,9 @@ static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *block
             case VEX_TRC_JMP_INVALICACHE:   /* after an EXECUTE */
                 discard(R.g.guest_CMSTART, R.g.guest_CMLEN);
                 break;
+            case VEX_TRC_JMP_EXTENSION:
+                extension();
+                break;
             case VEX_TRC_JMP_SYS_SYSCALL: {   /* SVC: guest_IA is after it */
                 const UChar *svc = (const UChar *)R.g.guest_IA - 2;
                 if (svc[0] != 0x0A) {
@@ -411,15 +689,30 @@ static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *block
                 break;
             }
             case VEX_TRC_JMP_NODECODE:
-                if (((UChar *)R.g.guest_IA)[0] == 0xB2 && ((UChar *)R.g.guest_IA)[1] == 0x18) {   /* PC */
-                    native_insn((const UChar *)R.g.guest_IA, 4);
+                if (mode_switch() || linkage_stack()) break;
+                if (sac((const UChar *)R.g.guest_IA)) {
                     R.g.guest_IA += 4;
                     break;
                 }
+                if (!never_native((const UChar *)R.g.guest_IA)) {   /* anything else: natively */
+                    int n = insn_len((const UChar *)R.g.guest_IA);
+                    native_insn((const UChar *)R.g.guest_IA, n);
+                    R.g.guest_IA += n;
+                    break;
+                }
+                fprintf(stderr, "zvex: %s at 0x%lx cannot run natively (it would leave translation)\n",
+                        never_native((const UChar *)R.g.guest_IA), (unsigned long)R.g.guest_IA);
                 fprintf(stderr, "zvex: VEX cannot decode the instruction at 0x%lx: %02x%02x%02x%02x%02x%02x\n",
                         (unsigned long)R.g.guest_IA, ((UChar *)R.g.guest_IA)[0], ((UChar *)R.g.guest_IA)[1],
                         ((UChar *)R.g.guest_IA)[2], ((UChar *)R.g.guest_IA)[3], ((UChar *)R.g.guest_IA)[4],
                         ((UChar *)R.g.guest_IA)[5]);
+                if (memcheck) mc_backtrace();
+                die(3);
+            case VEX_TRC_JMP_EMFAIL:
+                fprintf(stderr, "zvex: VEX cannot emulate the instruction at 0x%lx (%02x%02x%02x%02x%02x%02x): %s\n",
+                        (unsigned long)R.g.guest_IA, ((UChar *)R.g.guest_IA)[0], ((UChar *)R.g.guest_IA)[1],
+                        ((UChar *)R.g.guest_IA)[2], ((UChar *)R.g.guest_IA)[3], ((UChar *)R.g.guest_IA)[4],
+                        ((UChar *)R.g.guest_IA)[5], LibVEX_EmNote_string((VexEmNote)R.g.guest_EMNOTE));
                 if (memcheck) mc_backtrace();
                 die(3);
             default:
@@ -433,7 +726,7 @@ static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *block
 
 /* guest.c */
 long g_fib(long), g_sumsq(long), g_via_ptr(long), g_harmonic(long), g_sort(long), g_divs(long),
-     g_strings(long), g_printf(long), g_write(long), g_hello(long), g_probe_read(long), g_probe_write(long);
+     g_strings(long), g_printf(long), g_write(long), g_hello(long), g_probe_read(long), g_probe_write(long), g_probe_dlopen(long);
 
 /* Which stubs LE's read and write call: run each translated once, on
  * /dev/null, and see */
@@ -467,16 +760,121 @@ static const struct { const char *name; long (*fn)(long); long arg; } tests[] = 
     { "hello", g_hello, 1 },
 };
 
+/*
+ * An executable, through LE's dlopen. LE's handle for it (undocumented,
+ * checked by its eyecatcher "DLLHADLL") points to two blocks: the
+ * second has the module's load point and length (at +8 and +24), the
+ * first the writable static area LE made for it (address at +40). main is found by name in the
+ * module, and its descriptor (environment, entry) in the static area.
+ */
+/* Is a an XPLINK function's entry (its entry point marker before it)? */
+static int is_entry(ULong a) {
+    static const UChar epm[8] = { 0x00, 0xC3, 0x00, 0xC5, 0x00, 0xC5, 0x00, 0xF1 };
+    return a > 16 && !(a & 1) && a < (1UL << 31) && !memcmp((const void *)(a - 16), epm, 8);
+}
+
+/*
+ * main's environment (what R5 holds in it), when no descriptor of main
+ * is in the static area: the program's CELQMAIN section, which LE's
+ * start-up reads, is XL4'04nnnnnn', XL4'0', A(main), A(CELQINPL) and
+ * R(main), the offset of main's environment in the static area.
+ */
+static Addr main_env(Addr load, ULong len, Addr entry, Addr wsa, SizeT *wsa_len) {
+    for (Addr a = (load + 7) & ~(Addr)7; a + 24 <= load + len; a += 8) {
+        const ULong *q = (const ULong *)a;
+        if ((q[0] >> 56) == 0x04 && (q[0] & 0xFFFFFFFF) == 0 && q[1] == entry &&
+            (*wsa_len ? q[3] < *wsa_len : q[3] < (1UL << 28))) {
+            if (!*wsa_len) *wsa_len = q[3] + 65536;   /* (not known: at least this; the leak search's reads are guarded) */
+            if (systrace) fprintf(stderr, "zvex: CELQMAIN at 0x%lx: R(main) 0x%lx\n", (unsigned long)a, (unsigned long)q[3]);
+            return wsa + q[3];
+        }
+    }
+    if (systrace)
+        for (Addr a = (load + 7) & ~(Addr)7; a + 24 <= load + len; a += 8)
+            if (*(const ULong *)a == entry)
+                fprintf(stderr, "zvex: A(main) at 0x%lx: %lx %lx %lx %lx %lx\n", (unsigned long)a,
+                        (unsigned long)((const ULong *)a)[-1], (unsigned long)((const ULong *)a)[0],
+                        (unsigned long)((const ULong *)a)[1], (unsigned long)((const ULong *)a)[2],
+                        (unsigned long)((const ULong *)a)[3]);
+    return 0;
+}
+
+static int run_program(int argc, char **argv) {
+    static const UChar dllhadll[8] = { 0xC4, 0xD3, 0xD3, 0xC8, 0xC1, 0xC4, 0xD3, 0xD3 };
+    const ULong *h = dlopen(argv[0], RTLD_NOW);
+    if (!h) { fprintf(stderr, "zvex: %s: %s\n", argv[0], dlerror()); return 2; }
+    if (memcmp(h, dllhadll, 8)) { fprintf(stderr, "zvex: %s: LE's handle is not as expected\n", argv[0]); return 2; }
+    const ULong *b1 = (const ULong *)h[1], *b2 = (const ULong *)h[2];
+    Addr load = b2[1];
+    ULong len = *(const UInt *)((const UChar *)b2 + 24);
+    Addr wsa = b1[5];
+    /* its length: LE's block has the address again with the length
+     * after it, past the program's path name (so not at a fixed
+     * place); else LE's heap header before it */
+    SizeT wsa_len = 0;
+    for (int i = 6; i < 96 && !wsa_len; i++)
+        if (b1[i] == wsa && b1[i + 1] && b1[i + 1] < (1UL << 28) && !(b1[i + 1] & 7)) wsa_len = b1[i + 1];
+    if (!wsa_len && le_element(wsa, &wsa_len) != wsa) wsa_len = 0;
+
+    Addr entry = xpl_find_function(load, load + len, "main");
+    if (!entry) { fprintf(stderr, "zvex: %s: no main in it\n", argv[0]); return 2; }
+    const ULong *desc = NULL;
+    for (Addr a = wsa; a + 8 <= wsa + wsa_len; a += 8)
+        if (*(const ULong *)a == entry && a >= wsa + 8) { desc = (const ULong *)(a - 8); break; }
+    if (systrace) {
+        fprintf(stderr, "zvex: load 0x%lx len %lu wsa 0x%lx len %lu main 0x%lx; b1:", (unsigned long)load,
+                (unsigned long)len, (unsigned long)wsa, (unsigned long)wsa_len, (unsigned long)entry);
+        for (int i = 0; i < 32; i++) fprintf(stderr, "%s%lx", i % 8 ? " " : "\n  ", (unsigned long)b1[i]);
+        fprintf(stderr, "\n wsa:");
+        for (int i = 0; i < 24; i++) fprintf(stderr, "%s%lx", i % 8 ? " " : "\n  ", (unsigned long)((const ULong *)wsa)[i]);
+        fprintf(stderr, "\n");
+    }
+    static ULong made[2];
+    if (!desc) {
+        made[0] = main_env(load, len, entry, wsa, &wsa_len);
+        made[1] = entry;
+        if (!made[0]) { fprintf(stderr, "zvex: %s: main's environment not found\n", argv[0]); return 2; }
+        desc = made;
+        if (systrace) fprintf(stderr, "zvex: main's environment worked out as 0x%lx\n", (unsigned long)made[0]);
+    }
+    if (systrace)
+        fprintf(stderr, "zvex: %s at 0x%lx (%lu bytes), static area 0x%lx (%lu bytes), main 0x%lx\n", argv[0],
+                (unsigned long)load, (unsigned long)len, (unsigned long)wsa, (unsigned long)wsa_len,
+                (unsigned long)entry);
+    if (memcheck) mc_add_root_area(wsa, wsa_len);
+    unsigned long blocks;
+    long st = run_desc(desc, (ULong)argc, (ULong)argv, &blocks);
+    fflush(stdout);
+    fprintf(stderr, "zvex: %s exited %ld (%u translations, %lu blocks run, %lu services, %lu system instructions)\n",
+            argv[0], st, ntrans, blocks, nservices, nsysinsns);
+    if (memcheck) mc_fini();
+    return (int)st;
+}
+
 int main(int argc, char **argv) {
     const char *only = NULL;
     setvbuf(stderr, NULL, _IONBF, 0);   /* (LE buffers a redirected stderr; zvex may be killed) */
-    systrace = getenv("ZVEX_SYSTRACE") != NULL;
+    systrace = getenv("ZVEX_SYSTRACE") ? atoi(getenv("ZVEX_SYSTRACE")) : 0;
     if (getenv("ZVEX_TRACE_AFTER")) trace_after = strtoul(getenv("ZVEX_TRACE_AFTER"), NULL, 0);
     if (argc >= 2 && !strcmp(argv[1], "-m")) {
         memcheck = 1;
+        /* LE's own suppressions, le.supp beside zvex */
+        char supp[1100];
+        const char *slash = strrchr(argv[0], '/');
+        snprintf(supp, sizeof(supp), "--suppressions=%.*sle.supp", slash ? (int)(slash - argv[0] + 1) : 0, argv[0]);
+        if (access(supp + 15, R_OK) == 0) mc_option(supp);
         argv[1] = argv[0];
         argv++;
         argc--;
+        while (argc >= 2 && !strncmp(argv[1], "--", 2) && strcmp(argv[1], "--dll") && strncmp(argv[1], "--probe", 7)) {
+            if (!mc_option(argv[1])) {
+                fprintf(stderr, "zvex: memcheck does not take %s\n", argv[1]);
+                return 2;
+            }
+            argv[1] = argv[0];
+            argv++;
+            argc--;
+        }
     }
     int dll = argc >= 3 && !strcmp(argv[1], "--dll");
     for (int i = 1; i < argc && !dll; i++) {
@@ -505,14 +903,21 @@ int main(int argc, char **argv) {
     LibVEX_Init(vex_failed, vex_log, 0, &vcon);
     LibVEX_default_VexArchInfo(&archinfo);
     archinfo.endness = VexEndnessBE;
-    archinfo.hwcaps = VEX_S390X_MODEL_Z14 | VEX_HWCAPS_S390X_VX | VEX_HWCAPS_S390X_MSA5 |
-                      VEX_HWCAPS_S390X_MI2 | VEX_HWCAPS_S390X_LSC2 | VEX_HWCAPS_S390X_VXE;
+    archinfo.hwcaps = VEX_S390X_MODEL_Z14 | host_hwcaps();
     LibVEX_default_VexAbiInfo(&abiinfo);
     if (memcheck) {
         mc_init(&R.g, (Addr)stop_here + 2, (Addr)stack, STACK_SIZE);
         probe_services();
     }
 
+    if (argc >= 3 && !strcmp(argv[1], "--probe-dlopen")) {   /* (finding BPX4LOD) */
+        unsigned long blocks;
+        if (!systrace) systrace = 2;
+        long h = run_guest(g_probe_dlopen, (long)argv[2], &blocks);
+        printf("dlopen %s: %lx\n", argv[2], (unsigned long)h);
+        return 0;
+    }
+    if (argc >= 2 && strchr(argv[1], '/') && access(argv[1], X_OK) == 0) return run_program(argc - 1, argv + 1);
     if (argc >= 3 && !strcmp(argv[1], "--dll")) {
         void *h = dlopen(argv[2], RTLD_NOW);
         if (!h) { fprintf(stderr, "zvex: %s: %s\n", argv[2], dlerror()); return 2; }

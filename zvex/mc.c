@@ -34,6 +34,7 @@
 #include <unistd.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <pthread.h>
 
 #include "pub_tool_basics.h"
 #include "pub_tool_poolalloc.h"
@@ -219,6 +220,18 @@ static const char *name_of(Addr entry, char *buf, size_t sz) {
     return NULL;
 }
 
+/* The function named name in [lo, hi), by its entry point marker and
+ * PPA1, or 0 */
+Addr xpl_find_function(Addr lo, Addr hi, const char *name) {
+    char nm[132];
+    for (Addr m = (lo + 1) & ~(Addr)1; m + 16 < hi; m += 2)
+        if (!memcmp((const void *)m, epm, 8)) {
+            const char *s = name_of(m + 16, nm, sizeof(nm));
+            if (s && !strcmp(s, name)) return m + 16;
+        }
+    return 0;
+}
+
 /* Has the function at entry set up its frame by pc? (STMG of R4's
  * save area first, then R4 moved down) */
 static int frame_made(Addr entry, Addr pc) {
@@ -295,6 +308,16 @@ static const char *name_at(Addr pc, Addr *entry, char *nm, size_t sz) {
 }
 
 static Addr ent_malloc, ent_calloc, ent_realloc, ent_free;
+static Addr ent_setspecific, ent_putenv, ent_setvbuf;
+
+static const char *frame_name(Addr pc, char *buf, size_t sz) {
+    Addr e;
+    if (pc == ent_malloc) return "malloc";
+    if (pc == ent_calloc) return "calloc";
+    if (pc == ent_realloc) return "realloc";
+    if (pc == ent_free) return "free";
+    return name_at(pc, &e, buf, sz);
+}
 
 static void print_stack(const Addr *st, int n) {
     for (int i = 0; i < n; i++) {
@@ -402,6 +425,9 @@ static void blk_unhash(Blk *b) {
     *pp = b->next;
 }
 
+static UInt ecu_of(const Addr *st, int sn);
+static void otag_range(Addr a, SizeT n, UInt t);
+
 static Addr do_malloc(SizeT n, int zero, const Addr *st, int sn) {
     UChar *base = malloc(n + RZ);
     if (!base) return 0;
@@ -409,8 +435,10 @@ static Addr do_malloc(SizeT n, int zero, const Addr *st, int sn) {
     if (zero) {
         memset((void *)p, 0, n);
         set_state(p, n, ST_DEFINED);
-    } else
+    } else {
         set_state(p, n, ST_UNDEFINED);
+        if (MC_(clo_mc_level) == 3) otag_range(p, n, ecu_of(st, sn) | MC_OKIND_HEAP);
+    }
     set_state(p + n, RZ, ST_NOACCESS);
     Blk *b = calloc(1, sizeof(Blk));
     b->p = p;
@@ -472,8 +500,45 @@ static void set_result(ULong r3) {
     G->guest_IA = G->guest_r7 + 2;   /* XPLINK return */
 }
 
+/*
+ * Pointers only LE keeps: pthread_setspecific's values, putenv's
+ * strings, setvbuf's buffers. They are roots of the leak search (LE's
+ * own storage is not searched). The calls run natively, in zvex's own
+ * LE environment (the guest's, too).
+ */
+#define MAX_KEPT 1024
+static struct { ULong key; Addr p; } kept[MAX_KEPT];
+static int n_kept;
+
+static void keep_pointer(ULong key, Addr p) {
+    for (int i = 0; i < n_kept; i++)
+        if (key && kept[i].key == key) { kept[i].p = p; return; }
+    if (n_kept < MAX_KEPT) { kept[n_kept].key = key; kept[n_kept].p = p; n_kept++; }
+}
+
+static int le_keeps(Addr ia) {
+    ULong a1 = G->guest_r1, a2 = G->guest_r2, a3 = G->guest_r3;
+    if (ia == ent_setspecific) {
+        pthread_key_t k;
+        memset(&k, 0, sizeof(k));
+        memcpy(&k, &a1, sizeof(k) < sizeof(a1) ? sizeof(k) : sizeof(a1));
+        set_result((ULong)(long)pthread_setspecific(k, (void *)a2));
+        keep_pointer(a1 + 1, a2);
+    } else if (ia == ent_putenv) {
+        set_result((ULong)(long)putenv((char *)a1));
+        keep_pointer(0, a1);
+    } else if (ia == ent_setvbuf) {
+        ULong a4 = *(const ULong *)(G->guest_r4 + 2200);   /* XPLINK: the 4th argument */
+        set_result((ULong)(long)setvbuf((FILE *)a1, (char *)a2, (int)a3, (size_t)a4));
+        if (a2) keep_pointer(0, a2);
+    } else
+        return 0;
+    return 1;
+}
+
 int mc_intercept(void) {
     Addr ia = G->guest_IA;
+    if (le_keeps(ia)) return 1;
     if (ia != ent_malloc && ia != ent_free && ia != ent_calloc && ia != ent_realloc) return 0;
     Addr st[MAX_STACK];
     int sn = stack_walk(ia, G->guest_r4, G->guest_r7, 1, st);
@@ -521,8 +586,165 @@ static struct { const char *what; Addr where; unsigned long count; } errs[ERR_MA
 static unsigned n_errs;
 static unsigned long n_err_total;
 
+/* ------------------------------------------------------------------ */
+/* Suppressions                                                        */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Valgrind's format:
+ *   {
+ *      name
+ *      Memcheck:KIND          Cond, Value1..16, Addr1..16, Param, Free, Leak
+ *      PARAM                  (Param only: as "write(buf)")
+ *      fun:PATTERN | obj:PATTERN | ...
+ *   }
+ * A pattern has * and ? wildcards; "..." stands for any number of
+ * frames. zvex knows no object names, so obj: matches any frame.
+ */
+#define MAX_SUPP 512
+#define MAX_SUPP_FR 24
+static struct supp {
+    char *name, *kind, *param;
+    int n;
+    char *fr[MAX_SUPP_FR];   /* "fun:..", "obj:..", "..." */
+    unsigned long count;
+} supps[MAX_SUPP];
+static int n_supps, gen_supps;
+static unsigned long n_suppressed;
+
+static int wild(const char *p, const char *s) {
+    if (!*p) return !*s;
+    if (*p == '*') return wild(p + 1, s) || (*s && wild(p, s + 1));
+    if (*s && (*p == '?' || *p == *s)) return wild(p + 1, s + 1);
+    return 0;
+}
+
+static char *trim(char *l) {
+    while (*l == ' ' || *l == '\t') l++;
+    char *e = l + strlen(l);
+    while (e > l && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+    return l;
+}
+
+static int read_suppressions(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "zvex memcheck: cannot read suppressions %s\n", path); return -1; }
+    char line[512];
+    struct supp *cur = NULL;
+    int state = 0;   /* 0 outside, 1 name, 2 kind, 3 frames */
+    while (fgets(line, sizeof(line), f)) {
+        char *l = trim(line);
+        if (!*l || *l == '#') continue;
+        if (!strcmp(l, "{")) {
+            if (n_supps == MAX_SUPP) break;
+            cur = &supps[n_supps];
+            memset(cur, 0, sizeof(*cur));
+            state = 1;
+        } else if (!strcmp(l, "}")) {
+            if (cur && cur->kind) n_supps++;
+            cur = NULL;
+            state = 0;
+        } else if (cur && state == 1) {
+            cur->name = strdup(l);
+            state = 2;
+        } else if (cur && state == 2) {
+            if (strncmp(l, "Memcheck:", 9)) { cur = NULL; state = 0; continue; }   /* another tool's */
+            cur->kind = strdup(l + 9);
+            state = 3;
+        } else if (cur && state == 3) {
+            if (!strcmp(cur->kind, "Param") && !cur->param && strncmp(l, "fun:", 4) && strncmp(l, "obj:", 4) && strcmp(l, "..."))
+                cur->param = strdup(l);
+            else if (strncmp(l, "match-leak-kinds:", 17) && cur->n < MAX_SUPP_FR)
+                cur->fr[cur->n++] = strdup(l);
+        }
+    }
+    fclose(f);
+    return 0;
+}
+
+static const char *frame_name(Addr pc, char *buf, size_t sz);
+
+static int frames_match(char *const *fr, int nf, const Addr *st, int sn) {
+    if (!nf) return 1;
+    if (!strcmp(fr[0], "...")) {
+        for (int k = 0; k <= sn; k++)
+            if (frames_match(fr + 1, nf - 1, st + k, sn - k)) return 1;
+        return 0;
+    }
+    if (!sn) return 0;
+    if (!strncmp(fr[0], "obj:", 4)) return frames_match(fr + 1, nf - 1, st + 1, sn - 1);
+    char nm[132];
+    const char *name = frame_name(st[0], nm, sizeof(nm));
+    if (strncmp(fr[0], "fun:", 4) || !wild(fr[0] + 4, name ? name : "???")) return 0;
+    return frames_match(fr + 1, nf - 1, st + 1, sn - 1);
+}
+
+/* The suppression kind of an error, from what it says ("Addr4", ...),
+ * and for a Param error its parameter */
+static void kind_of_error(const char *what, char *kind, size_t ksz, char *param, size_t psz) {
+    int n = 0;
+    const char *sz = strstr(what, "of size ");
+    if (sz) n = atoi(sz + 8);
+    *param = 0;
+    if (!strncmp(what, "Invalid read", 12) || !strncmp(what, "Invalid write", 13)) snprintf(kind, ksz, "Addr%d", n);
+    else if (!strncmp(what, "Conditional jump", 16)) snprintf(kind, ksz, "Cond");
+    else if (!strncmp(what, "Use of uninitialised value", 26)) {
+        if (n) snprintf(kind, ksz, "Value%d", n); else snprintf(kind, ksz, "Value8");
+    } else if (!strncmp(what, "Syscall param ", 14)) {
+        snprintf(kind, ksz, "Param");
+        const char *e = strstr(what, " points");
+        snprintf(param, psz, "%.*s", (int)(e ? e - (what + 14) : 0), what + 14);
+    } else if (!strncmp(what, "Invalid free", 12)) snprintf(kind, ksz, "Free");
+    else snprintf(kind, ksz, "Leak");
+}
+
+static struct supp *suppressed(const char *kind, const char *param, const Addr *st, int sn) {
+    for (int i = 0; i < n_supps; i++) {
+        struct supp *u = &supps[i];
+        if (strcmp(u->kind, kind)) continue;
+        if (u->param && strcmp(u->param, param)) continue;
+        if (frames_match(u->fr, u->n, st, sn)) return u;
+    }
+    return NULL;
+}
+
+static void print_suppression(const char *kind, const char *param, const Addr *st, int sn) {
+    fprintf(stderr, "{\n   <insert_a_suppression_name_here>\n   Memcheck:%s\n", kind);
+    if (*param) fprintf(stderr, "   %s\n", param);
+    for (int i = 0; i < sn; i++) {
+        char nm[132];
+        const char *name = frame_name(st[i], nm, sizeof(nm));
+        if (name) fprintf(stderr, "   fun:%s\n", name); else fprintf(stderr, "   obj:*\n");
+    }
+    fprintf(stderr, "}\n");
+}
+
+/* An error at st: is it suppressed? (counted if so) */
+static int error_suppressed(const char *what, const Addr *st, int sn) {
+    char kind[32], param[96];
+    kind_of_error(what, kind, sizeof(kind), param, sizeof(param));
+    struct supp *u = suppressed(kind, param, st, sn);
+    if (!u) return 0;
+    u->count++;
+    n_suppressed++;
+    return 1;
+}
+
+int mc_option(const char *arg) {
+    if (!strncmp(arg, "--suppressions=", 15)) return read_suppressions(arg + 15) == 0;
+    if (!strcmp(arg, "--gen-suppressions=yes") || !strcmp(arg, "--gen-suppressions=all")) return gen_supps = 1;
+    if (!strcmp(arg, "--gen-suppressions=no")) return !(gen_supps = 0);
+    if (!strcmp(arg, "--track-origins=yes")) return MC_(clo_mc_level) = 3;
+    if (!strcmp(arg, "--track-origins=no")) return (MC_(clo_mc_level) = 2) != 0;
+    return 0;
+}
+
 /* One error: shown the first time it happens at a place, counted after */
 static void error_start(const char *what, const Addr *st, int sn, int *show) {
+    if (error_suppressed(what, st, sn)) {
+        *show = 0;
+        return;
+    }
     n_err_total++;
     for (unsigned i = 0; i < n_errs; i++)
         if (errs[i].what == what && errs[i].where == st[0]) {
@@ -539,6 +761,11 @@ static void error_start(const char *what, const Addr *st, int sn, int *show) {
     *show = 1;
     fprintf(stderr, "==%d== %s\n", pid, what);
     print_stack(st, sn);
+    if (gen_supps) {
+        char kind[32], param[96];
+        kind_of_error(what, kind, sizeof(kind), param, sizeof(param));
+        print_suppression(kind, param, st, sn);
+    }
 }
 
 static void describe(Addr a) {
@@ -584,13 +811,20 @@ static void addr_error(int write, Addr a, int n) {
     if (show) describe(first_noaccess(a, n) ? first_noaccess(a, n) : a);
 }
 
-static void value_error(const char *what) {
+static void describe_origin(UWord otag);
+
+static void value_error_o(const char *what, UWord otag) {
     Addr st[MAX_STACK];
     int sn, show;
     here(st, &sn);
     error_start(what, st, sn, &show);
-    if (show) fprintf(stderr, "==%d==\n", pid);
+    if (show) {
+        if (MC_(clo_mc_level) == 3) describe_origin(otag);
+        fprintf(stderr, "==%d==\n", pid);
+    }
 }
+
+static void value_error(const char *what) { value_error_o(what, 0); }
 
 /* ------------------------------------------------------------------ */
 /* The helpers the instrumentation calls                               */
@@ -692,34 +926,97 @@ void MC_(helperc_value_check1_fail_no_o)(void) { value_error(e_val1); }
 void MC_(helperc_value_check4_fail_no_o)(void) { value_error(e_val4); }
 void MC_(helperc_value_check8_fail_no_o)(void) { value_error(e_val8); }
 void MC_(helperc_value_checkN_fail_no_o)(HWord sz) { (void)sz; value_error(e_valn); }
-void MC_(helperc_value_check0_fail_w_o)(UWord o) { (void)o; value_error(e_cond); }
-void MC_(helperc_value_check1_fail_w_o)(UWord o) { (void)o; value_error(e_val1); }
-void MC_(helperc_value_check4_fail_w_o)(UWord o) { (void)o; value_error(e_val4); }
-void MC_(helperc_value_check8_fail_w_o)(UWord o) { (void)o; value_error(e_val8); }
-void MC_(helperc_value_checkN_fail_w_o)(HWord sz, UWord o) { (void)sz; (void)o; value_error(e_valn); }
+void MC_(helperc_value_check0_fail_w_o)(UWord o) { value_error_o(e_cond, o); }
+void MC_(helperc_value_check1_fail_w_o)(UWord o) { value_error_o(e_val1, o); }
+void MC_(helperc_value_check4_fail_w_o)(UWord o) { value_error_o(e_val4, o); }
+void MC_(helperc_value_check8_fail_w_o)(UWord o) { value_error_o(e_val8, o); }
+void MC_(helperc_value_checkN_fail_w_o)(HWord sz, UWord o) { (void)sz; value_error_o(e_valn, o); }
 
 /* s390 has no stack redzone: these are not called */
 void MC_(helperc_MAKE_STACK_UNINIT_w_o)(Addr base, UWord len, Addr nia) { (void)base; (void)len; (void)nia; }
 void MC_(helperc_MAKE_STACK_UNINIT_no_o)(Addr base, UWord len) { (void)base; (void)len; }
 void MC_(helperc_MAKE_STACK_UNINIT_128_no_o)(Addr base) { (void)base; }
 
-/* Origin tracking (level 3) is not done */
-#define NO_ORIGINS(name) void MC_(name)(Addr a, UWord d) { (void)a; (void)d; VG_(tool_panic)("origin tracking"); }
-NO_ORIGINS(helperc_b_store1)
-NO_ORIGINS(helperc_b_store2)
-NO_ORIGINS(helperc_b_store4)
-NO_ORIGINS(helperc_b_store8)
-NO_ORIGINS(helperc_b_store16)
-NO_ORIGINS(helperc_b_store32)
-#define NO_ORIGINS_L(name) UWord MC_(name)(Addr a) { (void)a; VG_(tool_panic)("origin tracking"); return 0; }
-NO_ORIGINS_L(helperc_b_load1)
-NO_ORIGINS_L(helperc_b_load2)
-NO_ORIGINS_L(helperc_b_load4)
-NO_ORIGINS_L(helperc_b_load8)
-NO_ORIGINS_L(helperc_b_load16)
-NO_ORIGINS_L(helperc_b_load32)
+/*
+ * Origin tracking (--track-origins=yes: memcheck's level 3). Each
+ * 4-byte word of memory has an origin tag: an ECU (a number for a
+ * stack trace, a multiple of 4) and a kind (heap or stack). The
+ * instrumentation carries tags along with undefined values, and an
+ * error says where its undefined value was made.
+ */
+typedef struct { Addr base; UInt o[SM_BYTES / 4]; } OSM;
+#define OSMT_SIZE (1u << 15)
+static OSM *osmt[OSMT_SIZE];
+static OSM *osm_last;
 
-Int MC_(clo_mc_level) = 2;
+static OSM *osm_get(Addr a, int make) {
+    Addr b = a & ~(SM_BYTES - 1);
+    if (osm_last && osm_last->base == b) return osm_last;
+    unsigned i = sm_hash(b) & (OSMT_SIZE - 1);
+    for (; osmt[i]; i = (i + 1) & (OSMT_SIZE - 1))
+        if (osmt[i]->base == b) return osm_last = osmt[i];
+    if (!make) return NULL;
+    OSM *o = calloc(1, sizeof(OSM));
+    if (!o) VG_(tool_panic)("no storage for origins");
+    o->base = b;
+    osmt[i] = o;
+    return osm_last = o;
+}
+
+static UInt otag_get(Addr a) {
+    OSM *o = osm_get(a, 0);
+    return o ? o->o[sm_off(a) >> 2] : 0;
+}
+
+static void otag_set(Addr a, UInt t) {
+    OSM *o = osm_get(a, t != 0);
+    if (o) o->o[sm_off(a) >> 2] = t;
+}
+
+static void otag_range(Addr a, SizeT n, UInt t) {
+    for (Addr w = a & ~(Addr)3; w < a + n; w += 4) otag_set(w, t);
+}
+
+static UInt omax(UInt x, UInt y) { return x > y ? x : y; }   /* (memcheck's merge_origins) */
+
+UWord MC_(helperc_b_load1)(Addr a) { return otag_get(a); }
+UWord MC_(helperc_b_load2)(Addr a) { return omax(otag_get(a), otag_get(a + 1)); }
+UWord MC_(helperc_b_load4)(Addr a) { return omax(otag_get(a), otag_get(a + 3)); }
+UWord MC_(helperc_b_load8)(Addr a) { return omax(MC_(helperc_b_load4)(a), MC_(helperc_b_load4)(a + 4)); }
+UWord MC_(helperc_b_load16)(Addr a) { return omax(MC_(helperc_b_load8)(a), MC_(helperc_b_load8)(a + 8)); }
+UWord MC_(helperc_b_load32)(Addr a) { return omax(MC_(helperc_b_load16)(a), MC_(helperc_b_load16)(a + 16)); }
+void MC_(helperc_b_store1)(Addr a, UWord d) { otag_set(a, (UInt)d); }
+void MC_(helperc_b_store2)(Addr a, UWord d) { otag_range(a, 2, (UInt)d); }
+void MC_(helperc_b_store4)(Addr a, UWord d) { otag_range(a, 4, (UInt)d); }
+void MC_(helperc_b_store8)(Addr a, UWord d) { otag_range(a, 8, (UInt)d); }
+void MC_(helperc_b_store16)(Addr a, UWord d) { otag_range(a, 16, (UInt)d); }
+void MC_(helperc_b_store32)(Addr a, UWord d) { otag_range(a, 32, (UInt)d); }
+
+/* ECUs: stack traces by number */
+#define ECU_MAX 65536
+static struct { int n; Addr st[MAX_STACK]; } ecus[ECU_MAX];
+static unsigned n_ecus;
+
+static UInt ecu_of(const Addr *st, int sn) {
+    for (unsigned i = n_ecus; i-- > 0 && n_ecus - i < 4096;)   /* (the recent ones) */
+        if (ecus[i].n == sn && !memcmp(ecus[i].st, st, sn * sizeof(Addr))) return (i + 1) << 2;
+    if (n_ecus == ECU_MAX) return 0;
+    ecus[n_ecus].n = sn;
+    memcpy(ecus[n_ecus].st, st, sn * sizeof(Addr));
+    n_ecus++;
+    return n_ecus << 2;
+}
+
+static void describe_origin(UWord otag) {
+    UInt ecu = (UInt)otag >> 2;
+    if (!ecu || ecu > n_ecus) return;
+    UInt kind = (UInt)otag & 3;
+    fprintf(stderr, "==%d==  Uninitialised value was created by a %s\n", pid,
+            kind == MC_OKIND_HEAP ? "heap allocation" : kind == MC_OKIND_STACK ? "stack allocation" : "client request");
+    print_stack(ecus[ecu - 1].st, ecus[ecu - 1].n);
+}
+
+Int MC_(clo_mc_level) = 2;   /* 3: --track-origins=yes */
 ExpensiveDefinednessChecks MC_(clo_expensive_definedness_checks) = EdcAUTO;
 
 /* ------------------------------------------------------------------ */
@@ -786,25 +1083,38 @@ void mc_service_post(Addr stub, const ULong *regs) {
 
 /*
  * XPLINK's stack pointer is R4, biased by 2048: a function's frame is
- * [R4+2048, its caller's R4+2048). When R4 moves down, the new frame is
- * undefined, as coregrind's SP tracking does for Linux's R15, except
- * its first 128 bytes: the register save area (and the words after),
- * which the prologue's STMG wrote before it moved R4. Only moves within
- * the guest's stack count: LE's own code uses R4 for other things.
+ * [R4+2048, its caller's R4+2048). When a function's prologue moves R4
+ * down, the new frame is undefined (as coregrind's SP tracking does
+ * for Linux's R15), except its first 128 bytes: the register save area
+ * (and the words after), which the prologue's STMG wrote before it
+ * moved R4. Only prologues count, R4 written in a function's entry
+ * block (just after its entry point marker), and only moves within the
+ * guest's stack: other code uses R4 for other things, as a pointer into
+ * the stack among them, and taking its moves for frames would make live
+ * frames undefined.
  */
 #define XPL_BIAS 2048
 #define XPL_SAVED 128
 
-static void sp_change(ULong newsp, ULong oldsp) {
+static ULong last_sp;   /* the last frame made: the stack, when R4 is not it */
+
+static void sp_change(ULong newsp, ULong oldsp, ULong fn) {
+    if (newsp + XPL_BIAS >= stack_lo && newsp + XPL_BIAS < stack_hi) last_sp = newsp;
     if (newsp >= oldsp || oldsp - newsp > (stack_hi - stack_lo)) return;
     if (newsp + XPL_BIAS < stack_lo || oldsp + XPL_BIAS > stack_hi) return;
     Addr lo = newsp + XPL_BIAS + XPL_SAVED, hi = oldsp + XPL_BIAS;
-    if (lo < hi) set_state(lo, hi - lo, ST_UNDEFINED);
+    if (lo < hi) {
+        set_state(lo, hi - lo, ST_UNDEFINED);
+        if (MC_(clo_mc_level) == 3) {
+            Addr st[1] = { fn };
+            otag_range(lo, hi - lo, ecu_of(st, 1) | MC_OKIND_STACK);
+        }
+    }
 }
 
 /* After memcheck's instrumentation: call sp_change before each write
  * of R4 */
-static IRSB *sp_pass(IRSB *in) {
+static IRSB *sp_pass(IRSB *in, Addr fn) {
     const Int off = offsetof(VexGuestS390XState, guest_r4);
     IRSB *out = deepCopyIRSBExceptStmts(in);
     for (Int i = 0; i < in->stmts_used; i++) {
@@ -813,7 +1123,7 @@ static IRSB *sp_pass(IRSB *in) {
             IRTemp old = newIRTemp(out->tyenv, Ity_I64);
             addStmtToIRSB(out, IRStmt_WrTmp(old, IRExpr_Get(off, Ity_I64)));
             IRDirty *d = unsafeIRDirty_0_N(0, "sp_change", (void *)sp_change,
-                                           mkIRExprVec_2(st->Ist.Put.data, IRExpr_RdTmp(old)));
+                                           mkIRExprVec_3(st->Ist.Put.data, IRExpr_RdTmp(old), IRExpr_Const(IRConst_U64(fn))));
             addStmtToIRSB(out, IRStmt_Dirty(d));
         }
         addStmtToIRSB(out, st);
@@ -876,6 +1186,7 @@ static int peek(Addr a, ULong *out) {
 static void native_pre(const ULong *regs, Addr plist) {
     n_marked = 0;
     ULong sp = regs[4];
+    if (!(sp + XPL_BIAS >= stack_lo && sp + XPL_BIAS < stack_hi)) sp = last_sp;
     if (sp + XPL_BIAS >= stack_lo && sp + XPL_BIAS < stack_hi) mark_range(sp + XPL_BIAS, stack_hi - (sp + XPL_BIAS));
     for (int r = 0; r < 16; r++) mark_pointee(regs[r]);
     if (plist && !(plist & 7))
@@ -900,7 +1211,7 @@ static void native_post(void) {
     n_marked = 0;
 }
 
-void mc_native_pre(const ULong *regs) { native_pre(regs, 0); }
+void mc_native_pre(const ULong *regs) { native_pre(regs, regs[1]); }   /* (R1: a parameter list, often) */
 void mc_native_post(void) { native_post(); }
 
 /* ------------------------------------------------------------------ */
@@ -921,6 +1232,9 @@ void mc_init(VexGuestS390XState *g, Addr stop, Addr stack, SizeT stack_size) {
     ent_calloc = ((const Addr *)(void *)calloc)[1];
     ent_realloc = ((const Addr *)(void *)realloc)[1];
     ent_free = ((const Addr *)(void *)free)[1];
+    ent_setspecific = ((const Addr *)(void *)pthread_setspecific)[1];
+    ent_putenv = ((const Addr *)(void *)putenv)[1];
+    ent_setvbuf = ((const Addr *)(void *)setvbuf)[1];
     MC_(do_instrumentation_startup_checks)();
     fprintf(stderr, "==%d== Memcheck, a memory error detector (zvex: VEX and memcheck's instrumentation on z/OS)\n", pid);
     fprintf(stderr, "==%d==\n", pid);
@@ -932,7 +1246,12 @@ static IRSB *instrument(void *closure, IRSB *sb, const VexGuestLayout *l, const 
     c.nraddr = c.readdr = e->base[0];
     c.tid = 1;
     (void)closure;
-    return sp_pass(MC_(instrument)(&c, sb, l, e, ai, gw, hw));
+    sb = MC_(instrument)(&c, sb, l, e, ai, gw, hw);
+    ULong m0, m1;   /* a function's entry block: its entry point marker before it */
+    Addr b = e->base[0];
+    if (b > 16 && peek(b - 16, &m0) && peek(b - 8, &m1) && !memcmp(&m0, epm, 8)) sb = sp_pass(sb, b);
+    (void)m1;
+    return sb;
 }
 
 void *mc_instrument_fn(void) { return (void *)instrument; }
@@ -990,6 +1309,27 @@ static void scan(Addr a, SizeT n, int lost_pass) {
     }
 }
 
+/* A root whose end is a guess: a fault ends it */
+static void scan_guarded(Addr a, SizeT n) {
+    static volatile Addr at;
+    struct sigaction sa, o_segv;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = walk_fault;
+    sigaction(SIGSEGV, &sa, &o_segv);
+    at = a;
+    while (at < a + n) {
+        if (sigsetjmp(walk_jb, 1)) {   /* a fault: go on at the next page */
+            at = (at + 4096) & ~(Addr)4095;
+            continue;
+        }
+        Addr end = (at + 4096) & ~(Addr)4095;
+        if (end > a + n) end = a + n;
+        scan(at, end - at, 0);
+        at = end;
+    }
+    sigaction(SIGSEGV, &o_segv, NULL);
+}
+
 static void drain(int lost_pass) {
     while (n_wl) {
         Blk *b = wl[--n_wl];
@@ -997,18 +1337,35 @@ static void drain(int lost_pass) {
     }
 }
 
-void mc_add_roots(Addr env) {
-    /* LE's heap header: 16 bytes, the segment's address then the
-     * element's length (header included), just before the area */
-    for (Addr h = (env & ~(Addr)15) - 16; h + 4096 > env && n_roots < 16; h -= 16) {
-        ULong seg, len;
-        if (!peek(h, &seg) || !peek(h + 8, &len)) break;
-        if (seg && seg <= h && len >= 32 && len < (1UL << 30) && !(len & 15) && h + len > env) {
-            roots[n_roots].a = h + 16;
-            roots[n_roots].n = len - 16;
-            n_roots++;
-            return;
+void mc_add_root_area(Addr a, SizeT n) {
+    if (n_roots == 16) return;
+    roots[n_roots].a = a;
+    roots[n_roots].n = n;
+    n_roots++;
+}
+
+/* The LE heap element that holds p: LE's heap header is 16 bytes, the
+ * segment's address then the element's length (header included), just
+ * before the element's storage. Returns its storage's start (and
+ * length in *len), or 0 */
+Addr le_element(Addr p, SizeT *len) {
+    for (Addr h = (p & ~(Addr)15) - 16; h + 4096 > p; h -= 16) {
+        ULong seg, n;
+        if (!peek(h, &seg) || !peek(h + 8, &n)) break;
+        if (seg && seg <= h && n >= 32 && n < (1UL << 30) && !(n & 15) && h + n > p) {
+            *len = n - 16;
+            return h + 16;
         }
+    }
+    return 0;
+}
+
+void mc_add_roots(Addr env) {
+    SizeT n;
+    Addr a = le_element(env, &n);
+    if (a) {
+        mc_add_root_area(a, n);
+        return;
     }
     roots[n_roots].a = env;   /* not found: what is near */
     roots[n_roots].n = 4096;
@@ -1025,7 +1382,8 @@ static int kind_of(const Blk *b) {
 
 static unsigned long leak_check(void) {
     for (size_t i = 0; i < n_live; i++) live[i]->reach = live[i]->indirect = live[i]->reported = 0;
-    for (int r = 0; r < n_roots; r++) scan(roots[r].a, roots[r].n, 0);
+    for (int r = 0; r < n_roots; r++) scan_guarded(roots[r].a, roots[r].n);
+    for (int i = 0; i < n_kept; i++) reach(kept[i].p, 0);
     drain(0);
     for (size_t i = 0; i < n_live; i++) {
         Blk *b = live[i];
@@ -1060,9 +1418,14 @@ static unsigned long leak_check(void) {
             }
         }
         records++;
+        if ((k == 0 || k == 2) && suppressed("Leak", "", b->astk, b->an)) {
+            n_suppressed++;
+            continue;
+        }
         if (k == 0 || k == 2) {
             fprintf(stderr, "==%d== %lu bytes in %lu blocks are %s\n", pid, (unsigned long)rb, rn, kind_name[k]);
             print_stack(b->astk, b->an);
+            if (gen_supps) print_suppression("Leak", "", b->astk, b->an);
             fprintf(stderr, "==%d==\n", pid);
             n_errs++;
             n_err_total++;
@@ -1094,7 +1457,13 @@ unsigned long mc_fini(void) {
         fprintf(stderr, "==%d==\n", pid);
     } else
         fprintf(stderr, "==%d== All heap blocks were freed -- no leaks are possible\n==%d==\n", pid, pid);
-    fprintf(stderr, "==%d== ERROR SUMMARY: %lu errors from %u contexts\n", pid, n_err_total, n_errs);
+    if (n_supps) {
+        fprintf(stderr, "==%d== used suppressions:\n", pid);
+        for (int i = 0; i < n_supps; i++)
+            if (supps[i].count) fprintf(stderr, "==%d== %6lu %s\n", pid, supps[i].count, supps[i].name);
+    }
+    fprintf(stderr, "==%d== ERROR SUMMARY: %lu errors from %u contexts (suppressed: %lu)\n", pid, n_err_total, n_errs,
+            n_suppressed);
     return n_err_total;
 }
 

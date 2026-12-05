@@ -1,5 +1,5 @@
 diff --git a/VEX/priv/guest_s390_toIR.c b/VEX/priv/guest_s390_toIR.c
-index 8ad8358..2194603 100644
+index 8ad8358..279c90e 100644
 --- a/VEX/priv/guest_s390_toIR.c
 +++ b/VEX/priv/guest_s390_toIR.c
 @@ -49,6 +49,7 @@
@@ -10,7 +10,54 @@ index 8ad8358..2194603 100644
  
  /*------------------------------------------------------------*/
  /*--- Globals                                              ---*/
-@@ -11404,6 +11405,11 @@ s390_irgen_EX(UChar r1, IRTemp addr2)
+@@ -3043,6 +3044,46 @@ s390_format_SSa(void (*irgen)(UChar, IRTemp, IRTemp), ULong ovl)
+    irgen(l, op1addr, op2addr);
+ }
+ 
++/* z/OS: a decimal instruction run natively (s390x_dirtyhelper_SS_native).
++   What it does to the first operand: SS_W writes it, SS_M reads and
++   writes it, SS_R only reads it; SS_CC: it sets the condition code.
++   Only the first operand is declared, so memcheck checks the first
++   operand's definedness but not the second's. */
++#if defined(VGO_zos)
++enum { SS_W = 1, SS_M = 2, SS_R = 4, SS_CC = 8, SS_WHOLE_L = 16 };
++
++static void
++s390_format_SS_native(ULong ovl, UInt how)
++{
++   UChar  op      = (ovl >> 56) & 0xff;
++   UChar  len     = SSa_l(ovl);
++   UChar  b1      = SSa_b1(ovl);
++   UShort d1      = SSa_d1(ovl);
++   UChar  b2      = SSa_b2(ovl);
++   UShort d2      = SSa_d2(ovl);
++   IRTemp op1addr = newTemp(Ity_I64);
++   IRTemp op2addr = newTemp(Ity_I64);
++   IRTemp cc      = newTemp(Ity_I64);
++
++   assign(op1addr, binop(Iop_Add64, mkU64(d1), b1 != 0 ? get_gpr_dw0(b1) :
++          mkU64(0)));
++   assign(op2addr, binop(Iop_Add64, mkU64(d2), b2 != 0 ? get_gpr_dw0(b2) :
++          mkU64(0)));
++
++   IRDirty *d = unsafeIRDirty_1_N(cc, 0, "s390x_dirtyhelper_SS_native",
++                                  &s390x_dirtyhelper_SS_native,
++                                  mkIRExprVec_4(mkU64(op), mkU64(len),
++                                                mkexpr(op1addr),
++                                                mkexpr(op2addr)));
++   d->mFx   = (how & SS_W) ? Ifx_Write : (how & SS_R) ? Ifx_Read : Ifx_Modify;
++   d->mAddr = mkexpr(op1addr);
++   d->mSize = (how & SS_WHOLE_L) ? len + 1 : (len >> 4) + 1;
++   stmt(IRStmt_Dirty(d));
++   if (how & SS_CC)
++      s390_cc_set(cc);
++}
++#endif
++
+ static void
+ s390_format_SSE(void (*irgen)(IRTemp, IRTemp), ULong ovl)
+ {
+@@ -11404,6 +11445,11 @@ s390_irgen_EX(UChar r1, IRTemp addr2)
        s390_irgen_EX_SS(r1, addr2, unmodified_insn, s390_irgen_TR_EX, 64);
        return;
  
@@ -22,7 +69,7 @@ index 8ad8358..2194603 100644
     case 0xe800000000000000ULL:
        /* special case MVCIN */
        s390_irgen_EX_SS(r1, addr2, unmodified_insn, s390_irgen_MVCIN_EX, 64);
-@@ -13192,6 +13198,31 @@ s390_irgen_CVB(UChar r1, IRTemp op2addr)
+@@ -13192,6 +13238,31 @@ s390_irgen_CVB(UChar r1, IRTemp op2addr)
     put_gpr_w1(r1, s390_call_cvb(load(Ity_I64, mkexpr(op2addr))));
  }
  
@@ -54,7 +101,7 @@ index 8ad8358..2194603 100644
  static void
  s390_irgen_CVBY(UChar r1, IRTemp op2addr)
  {
-@@ -13616,6 +13647,47 @@ s390_irgen_TRTT(UChar m3, UChar r1, UChar r2)
+@@ -13616,6 +13687,47 @@ s390_irgen_TRTT(UChar m3, UChar r1, UChar r2)
     iterate();
  }
  
@@ -102,7 +149,7 @@ index 8ad8358..2194603 100644
  static void
  s390_irgen_TR(UChar length, IRTemp start1, IRTemp start2)
  {
-@@ -18274,7 +18346,14 @@ s390_decode_2byte_and_irgen(const UChar *bytes)
+@@ -18274,7 +18386,14 @@ s390_decode_2byte_and_irgen(const UChar *bytes)
  
     switch ((ovl & 0xff00) >> 8) {
     case 0x04: /* SPM */ goto unimplemented;
@@ -117,7 +164,7 @@ index 8ad8358..2194603 100644
     case 0x06: s390_irgen_BCTR(RR_r1(ovl), RR_r2(ovl));
                goto ok;
     case 0x07: s390_irgen_BCR(RR_r1(ovl), RR_r2(ovl));
-@@ -19417,7 +19496,7 @@ s390_decode_6byte_and_irgen(const UChar *bytes)
+@@ -19417,7 +19536,7 @@ s390_decode_6byte_and_irgen(const UChar *bytes)
                             goto ok;
     case 0xe3000000000dULL: s390_format_RXY(s390_irgen_DSG, ovl);
                             goto ok;
@@ -126,13 +173,17 @@ index 8ad8358..2194603 100644
     case 0xe3000000000fULL: s390_format_RXY(s390_irgen_LRVG, ovl);
                             goto ok;
     case 0xe30000000012ULL: s390_format_RXY(s390_irgen_LT, ovl);
-@@ -20507,14 +20586,14 @@ s390_decode_6byte_and_irgen(const UChar *bytes)
+@@ -20507,27 +20626,71 @@ s390_decode_6byte_and_irgen(const UChar *bytes)
     case 0xdbULL: /* MVCS */ goto unimplemented;
     case 0xdcULL: s390_format_SSa(s390_irgen_TR, ovl);
                   goto ok;
 -   case 0xddULL: /* TRT */ goto unimplemented;
 +   case 0xddULL: s390_format_SSa(s390_irgen_TRT, ovl); goto ok;
++#if defined(VGO_zos)
++   case 0xdeULL: /* ED */ s390_format_SS_native(ovl, SS_M | SS_CC | SS_WHOLE_L); goto ok;
++#else
     case 0xdeULL: /* ED */ goto unimplemented;
++#endif
     case 0xdfULL: /* EDMK */ goto unimplemented;
     case 0xe1ULL: /* PKU */ goto unimplemented;
     case 0xe2ULL: /* UNPKU */ goto unimplemented;
@@ -143,3 +194,56 @@ index 8ad8358..2194603 100644
     case 0xeaULL: /* UNPKA */ goto unimplemented;
     case 0xeeULL: /* PLO */ goto unimplemented;
     case 0xefULL: /* LMD */ goto unimplemented;
++#if defined(VGO_zos)
++   case 0xf0ULL: /* SRP */ s390_format_SS_native(ovl, SS_M | SS_CC); goto ok;
++#else
+    case 0xf0ULL: /* SRP */ goto unimplemented;
++#endif
++#if defined(VGO_zos)
++   case 0xf1ULL: /* MVO */ s390_format_SS_native(ovl, SS_M); goto ok;
++#else
+    case 0xf1ULL: /* MVO */ goto unimplemented;
++#endif
++#if defined(VGO_zos)
++   case 0xf2ULL: /* PACK */ s390_format_SS_native(ovl, SS_W); goto ok;
++#else
+    case 0xf2ULL: /* PACK */ goto unimplemented;
++#endif
++#if defined(VGO_zos)
++   case 0xf3ULL: /* UNPK */ s390_format_SS_native(ovl, SS_W); goto ok;
++#else
+    case 0xf3ULL: /* UNPK */ goto unimplemented;
++#endif
++#if defined(VGO_zos)
++   case 0xf8ULL: /* ZAP */ s390_format_SS_native(ovl, SS_W | SS_CC); goto ok;
++#else
+    case 0xf8ULL: /* ZAP */ goto unimplemented;
++#endif
++#if defined(VGO_zos)
++   case 0xf9ULL: /* CP */ s390_format_SS_native(ovl, SS_R | SS_CC); goto ok;
++#else
+    case 0xf9ULL: /* CP */ goto unimplemented;
++#endif
++#if defined(VGO_zos)
++   case 0xfaULL: /* AP */ s390_format_SS_native(ovl, SS_M | SS_CC); goto ok;
++#else
+    case 0xfaULL: /* AP */ goto unimplemented;
++#endif
++#if defined(VGO_zos)
++   case 0xfbULL: /* SP */ s390_format_SS_native(ovl, SS_M | SS_CC); goto ok;
++#else
+    case 0xfbULL: /* SP */ goto unimplemented;
++#endif
++#if defined(VGO_zos)
++   case 0xfcULL: /* MP */ s390_format_SS_native(ovl, SS_M); goto ok;
++#else
+    case 0xfcULL: /* MP */ goto unimplemented;
++#endif
++#if defined(VGO_zos)
++   case 0xfdULL: /* DP */ s390_format_SS_native(ovl, SS_M); goto ok;
++#else
+    case 0xfdULL: /* DP */ goto unimplemented;
++#endif
+    }
+ 
+    switch (((ovl >> 16) & 0xffff00000000ULL) >> 32) {

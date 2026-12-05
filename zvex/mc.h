@@ -39,6 +39,17 @@ void mc_backtrace(void);
 /* The client's static data, for the leak search: env is a function
  * descriptor's environment */
 void mc_add_roots(Addr env);
+void mc_add_root_area(Addr a, SizeT n);
+
+/* The LE heap element holding p: its start, its length in *len; or 0 */
+Addr le_element(Addr p, SizeT *len);
+
+/* The XPLINK function named name in [lo, hi): its entry, or 0 */
+Addr xpl_find_function(Addr lo, Addr hi, const char *name);
+
+/* A memcheck option (--suppressions=FILE, --gen-suppressions=yes):
+ * 1 if taken */
+int mc_option(const char *arg);
 
 /* The heap summary, the leak search and the error summary; returns the
  * number of errors */

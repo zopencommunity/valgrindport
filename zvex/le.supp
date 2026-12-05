@@ -1,0 +1,31 @@
+# le.supp - suppressions for z/OS Language Environment's own code, which
+# zvex -m loads by default (from zvex's directory). Each is LE doing
+# something correct that memcheck cannot tell from a bug, as glibc's
+# default suppressions do for Linux.
+
+{
+   LE: EDCSE2A converts EBCDIC to ASCII eight bytes at a time, past the string's end
+   Memcheck:Value8
+   fun:EDCSE2A
+}
+{
+   LE: realpath tests the converted buffer past the result
+   Memcheck:Cond
+   fun:__realpath_a
+}
+{
+   LE: pthread_mutex_init looks at the mutex before initialising it
+   Memcheck:Cond
+   fun:CEEOPMI
+}
+{
+   LE: pthread_cond_init looks at the condition before initialising it
+   Memcheck:Cond
+   fun:CEEOPCI
+}
+{
+   LE: i754type (fpclassify) keeps its table for the life of the program
+   Memcheck:Leak
+   fun:malloc
+   fun:i754type
+}

@@ -5,10 +5,13 @@
  * division, the C library's string functions and, last, printf, which
  * goes into LE and down to z/OS's own services.
  */
+#define _ALL_SOURCE 1
+#define _UNIX03_SOURCE 1
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <dlfcn.h>
 
 #define NOINLINE __attribute__((noinline))
 
@@ -86,3 +89,7 @@ NOINLINE long g_probe_read(long fd) {
 }
 
 NOINLINE long g_probe_write(long fd) { return (long)write((int)fd, "x", 1); }
+
+/* zvex runs this to find the service that loads a program by path
+ * name (BPX4LOD): LE's dlopen calls it */
+NOINLINE long g_probe_dlopen(long path) { return (long)dlopen((const char *)path, RTLD_NOW); }

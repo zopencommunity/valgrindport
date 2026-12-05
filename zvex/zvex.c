@@ -9,7 +9,11 @@
  * functions are in guest.c; each is run natively and translated, and
  * the results compared.
  *
- *   zvex [-t] [NAME]   -t: VEX's front-end trace of each block
+ *   zvex [-t] [NAME]          -t: VEX's front-end trace of each block
+ *   zvex --dll LIB.so ARGS... run LIB's exported zvex_main(argc, argv) (z/OS
+ *                             does not export a DLL's main) translated,
+ *                             in zvex's own LE environment (LE's start-up is
+ *                             not translated), and exit with its status
  */
 
 #define _ALL_SOURCE 1
@@ -18,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
+#include <dlfcn.h>
 
 #include "libvex_basictypes.h"
 #include "libvex.h"
@@ -210,13 +215,20 @@ static ULong host_r12(void) {
  * this address is never translated */
 static const unsigned short stop_here[4];
 
+static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *blocks);
+
 static long run_guest(long (*fn)(long), long arg, unsigned long *blocks) {
+    return run_desc((const ULong *)(void *)fn, (ULong)arg, 0, blocks);
+}
+
+static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *blocks) {
     static UChar *stack;
     if (!stack) stack = malloc(1 << 20);
-    const ULong *desc = (const ULong *)(void *)fn;   /* environment, entry */
+    /* desc: the function's descriptor (environment, entry) */
     memset(&R.g, 0, sizeof(R.g));
     LibVEX_GuestS390X_initialise(&R.g);
-    R.g.guest_r1 = (ULong)arg;
+    R.g.guest_r1 = r1;
+    R.g.guest_r2 = r2;
     R.g.guest_r4 = (ULong)(stack + (1 << 20) - 8192);   /* (biased by 2048) */
     R.g.guest_r5 = desc[0];
     R.g.guest_r6 = desc[1];
@@ -279,7 +291,8 @@ static const struct { const char *name; long (*fn)(long); long arg; } tests[] = 
 
 int main(int argc, char **argv) {
     const char *only = NULL;
-    for (int i = 1; i < argc; i++) {
+    int dll = argc >= 3 && !strcmp(argv[1], "--dll");
+    for (int i = 1; i < argc && !dll; i++) {
         if (!strcmp(argv[i], "-t")) trace = 1;
         else only = argv[i];
     }
@@ -304,6 +317,19 @@ int main(int argc, char **argv) {
     archinfo.hwcaps = VEX_S390X_MODEL_Z14 | VEX_HWCAPS_S390X_VX | VEX_HWCAPS_S390X_MSA5 |
                       VEX_HWCAPS_S390X_MI2 | VEX_HWCAPS_S390X_LSC2 | VEX_HWCAPS_S390X_VXE;
     LibVEX_default_VexAbiInfo(&abiinfo);
+
+    if (argc >= 3 && !strcmp(argv[1], "--dll")) {
+        void *h = dlopen(argv[2], RTLD_NOW);
+        if (!h) { fprintf(stderr, "zvex: %s: %s\n", argv[2], dlerror()); return 2; }
+        void *m = dlsym(h, "zvex_main");
+        if (!m) { fprintf(stderr, "zvex: %s exports no zvex_main\n", argv[2]); return 2; }
+        unsigned long blocks;
+        long st = run_desc((const ULong *)m, (ULong)(argc - 2), (ULong)(argv + 2), &blocks);
+        fflush(stdout);
+        fprintf(stderr, "zvex: %s exited %ld (%u translations, %lu blocks run, %lu services)\n",
+                argv[2], st, ntrans, blocks, nservices);
+        return (int)st;
+    }
 
     int fails = 0;
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {

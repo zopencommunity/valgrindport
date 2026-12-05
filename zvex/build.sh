@@ -12,3 +12,6 @@ clang $CF -I"$V/VEX/pub" -c zvex.c -o zvex.o
 clang $CF -c guest.c -o guest.o
 clang -m64 -o zvex zvex.o guest.o zvexdisp.o "$V/VEX/libvex-s390x-zos.a"
 echo built zvex
+# the --dll test client: a DLL that exports main
+clang $CF -fvisibility=default -shared -o client.so client.c
+echo built client.so

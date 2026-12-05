@@ -1,8 +1,108 @@
 diff --git a/VEX/priv/guest_s390_toIR.c b/VEX/priv/guest_s390_toIR.c
-index 8ad8358..8aab2bc 100644
+index 8ad8358..2194603 100644
 --- a/VEX/priv/guest_s390_toIR.c
 +++ b/VEX/priv/guest_s390_toIR.c
-@@ -18274,7 +18274,14 @@ s390_decode_2byte_and_irgen(const UChar *bytes)
+@@ -49,6 +49,7 @@
+ static UInt s390_decode_and_irgen(const UChar *, UInt, DisResult *);
+ static void s390_irgen_xonc(IROp, IRTemp, IRTemp, IRTemp);
+ static void s390_irgen_CLC_EX(IRTemp, IRTemp, IRTemp);
++static void s390_irgen_TRT_EX(IRTemp, IRTemp, IRTemp);
+ 
+ /*------------------------------------------------------------*/
+ /*--- Globals                                              ---*/
+@@ -11404,6 +11405,11 @@ s390_irgen_EX(UChar r1, IRTemp addr2)
+       s390_irgen_EX_SS(r1, addr2, unmodified_insn, s390_irgen_TR_EX, 64);
+       return;
+ 
++   case 0xdd00000000000000ULL:
++      /* special case TRT */
++      s390_irgen_EX_SS(r1, addr2, unmodified_insn, s390_irgen_TRT_EX, 64);
++      return;
++
+    case 0xe800000000000000ULL:
+       /* special case MVCIN */
+       s390_irgen_EX_SS(r1, addr2, unmodified_insn, s390_irgen_MVCIN_EX, 64);
+@@ -13192,6 +13198,31 @@ s390_irgen_CVB(UChar r1, IRTemp op2addr)
+    put_gpr_w1(r1, s390_call_cvb(load(Ity_I64, mkexpr(op2addr))));
+ }
+ 
++static void
++s390_irgen_CVBG(UChar r1, IRTemp op2addr)
++{
++   IRExpr **args = mkIRExprVec_2(load(Ity_I64, mkexpr(op2addr)),
++                                 load(Ity_I64, binop(Iop_Add64, mkexpr(op2addr),
++                                                     mkU64(8))));
++   IRExpr *call = mkIRExprCCall(Ity_I64, 0 /*regparm*/, "s390_do_cvbg",
++                                &s390_do_cvbg, args);
++   call->Iex.CCall.cee->mcx_mask = 0;
++   put_gpr_dw0(r1, call);
++}
++
++static void
++s390_irgen_PKA(UChar l2, IRTemp start1, IRTemp start2)
++{
++   IRDirty *d = unsafeIRDirty_0_N(0, "s390x_dirtyhelper_PKA",
++                                  &s390x_dirtyhelper_PKA,
++                                  mkIRExprVec_3(mkexpr(start1), mkexpr(start2),
++                                                mkU64(l2)));
++   d->mFx   = Ifx_Write;   /* (it reads l2+1 bytes at start2 too) */
++   d->mAddr = mkexpr(start1);
++   d->mSize = 16;
++   stmt(IRStmt_Dirty(d));
++}
++
+ static void
+ s390_irgen_CVBY(UChar r1, IRTemp op2addr)
+ {
+@@ -13616,6 +13647,47 @@ s390_irgen_TRTT(UChar m3, UChar r1, UChar r2)
+    iterate();
+ }
+ 
++/* TRANSLATE AND TEST: the first byte of operand 1 whose function byte
++   (operand 2 indexed by it) is nonzero sets R1 to its address and R2's
++   last byte to the function byte, cc 1 (2 if it is the last byte);
++   none sets cc 0 and leaves R1 and R2. (z/OS's C library uses it.) */
++static void
++s390_irgen_TRT_EX(IRTemp length, IRTemp start1, IRTemp start2)
++{
++   IRTemp counter = newTemp(Ity_I64);
++   IRTemp addr = newTemp(Ity_I64);
++   IRTemp fbyte = newTemp(Ity_I8);
++   IRTemp found = newTemp(Ity_I1);
++   IRTemp cc = newTemp(Ity_I64);
++
++   assign(counter, get_counter_dw0());
++   assign(addr, binop(Iop_Add64, mkexpr(start1), mkexpr(counter)));
++   assign(fbyte, load(Ity_I8, binop(Iop_Add64, mkexpr(start2),
++                                    unop(Iop_8Uto64, load(Ity_I8, mkexpr(addr))))));
++   assign(found, binop(Iop_CmpNE8, mkexpr(fbyte), mkU8(0)));
++   assign(cc, mkite(mkexpr(found),
++                    mkite(binop(Iop_CmpEQ64, mkexpr(counter), mkexpr(length)),
++                          mkU64(2), mkU64(1)),
++                    mkU64(0)));
++   put_gpr_dw0(1, mkite(mkexpr(found), mkexpr(addr), get_gpr_dw0(1)));
++   put_gpr_b7(2, mkite(mkexpr(found), mkexpr(fbyte), get_gpr_b7(2)));
++   s390_cc_set(cc);
++   put_counter_dw0(mkite(mkexpr(found), mkU64(0),
++                         binop(Iop_Add64, mkexpr(counter), mkU64(1))));
++   next_insn_if(mkexpr(found));
++   iterate_if(binop(Iop_CmpNE64, mkexpr(counter), mkexpr(length)));
++   put_counter_dw0(mkU64(0));
++}
++
++static void
++s390_irgen_TRT(UChar length, IRTemp start1, IRTemp start2)
++{
++   IRTemp len = newTemp(Ity_I64);
++
++   assign(len, mkU64(length));
++   s390_irgen_TRT_EX(len, start1, start2);
++}
++
+ static void
+ s390_irgen_TR(UChar length, IRTemp start1, IRTemp start2)
+ {
+@@ -18274,7 +18346,14 @@ s390_decode_2byte_and_irgen(const UChar *bytes)
  
     switch ((ovl & 0xff00) >> 8) {
     case 0x04: /* SPM */ goto unimplemented;
@@ -17,3 +117,29 @@ index 8ad8358..8aab2bc 100644
     case 0x06: s390_irgen_BCTR(RR_r1(ovl), RR_r2(ovl));
                goto ok;
     case 0x07: s390_irgen_BCR(RR_r1(ovl), RR_r2(ovl));
+@@ -19417,7 +19496,7 @@ s390_decode_6byte_and_irgen(const UChar *bytes)
+                            goto ok;
+    case 0xe3000000000dULL: s390_format_RXY(s390_irgen_DSG, ovl);
+                            goto ok;
+-   case 0xe3000000000eULL: /* CVBG */ goto unimplemented;
++   case 0xe3000000000eULL: s390_format_RXY(s390_irgen_CVBG, ovl); goto ok;
+    case 0xe3000000000fULL: s390_format_RXY(s390_irgen_LRVG, ovl);
+                            goto ok;
+    case 0xe30000000012ULL: s390_format_RXY(s390_irgen_LT, ovl);
+@@ -20507,14 +20586,14 @@ s390_decode_6byte_and_irgen(const UChar *bytes)
+    case 0xdbULL: /* MVCS */ goto unimplemented;
+    case 0xdcULL: s390_format_SSa(s390_irgen_TR, ovl);
+                  goto ok;
+-   case 0xddULL: /* TRT */ goto unimplemented;
++   case 0xddULL: s390_format_SSa(s390_irgen_TRT, ovl); goto ok;
+    case 0xdeULL: /* ED */ goto unimplemented;
+    case 0xdfULL: /* EDMK */ goto unimplemented;
+    case 0xe1ULL: /* PKU */ goto unimplemented;
+    case 0xe2ULL: /* UNPKU */ goto unimplemented;
+    case 0xe8ULL: s390_format_SSa(s390_irgen_MVCIN, ovl);
+                  goto ok;
+-   case 0xe9ULL: /* PKA */ goto unimplemented;
++   case 0xe9ULL: s390_format_SSa(s390_irgen_PKA, ovl); goto ok;
+    case 0xeaULL: /* UNPKA */ goto unimplemented;
+    case 0xeeULL: /* PLO */ goto unimplemented;
+    case 0xefULL: /* LMD */ goto unimplemented;

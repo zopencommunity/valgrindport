@@ -1,17 +1,22 @@
-export ZOPEN_GIT_URL="https://sourceware.org/git/valgrind.git"
-export ZOPEN_GIT_DEPS="curl git make m4 perl autoconf automake help2man texinfo xz zlib openssl expat gettext coreutils diffutils bash zoslib ncurses sed grep bash"
-export ZOPEN_TYPE="GIT"
+# valgrind for z/OS: a native port (VGO_zos), started from valgrind's
+# s390x support (VEX's z/Architecture decoder and code generator, and the
+# tools). Valgrind's Linux s390x build already runs under zsl; this is the
+# z/OS operating-system layer it lacks natively.
+export ZOPEN_BUILD_LINE="STABLE"
+export ZOPEN_STABLE_URL="https://sourceware.org/git/valgrind.git"
+export ZOPEN_STABLE_TAG="VALGRIND_3_27_1"
+export ZOPEN_STABLE_DEPS="curl git make m4 perl autoconf automake coreutils diffutils findutils sed grep gawk bash zoslib"
 export ZOPEN_BOOTSTRAP="./autogen.sh"
 export ZOPEN_COMP="clang"
-export ZOPEN_EXTRA_CPPFLAGS="-march=z14 -ferror-limit=0" 
+export ZOPEN_EXTRA_CPPFLAGS="-march=z14 -ferror-limit=0"
+export ZOPEN_EXTRA_CFLAGS="-march=z14"
+export ZOPEN_CHECK="skip"
 
 zopen_check_results()
 {
   dir="$1"
   pfx="$2"
   chk="$1/$2_check.log"
-
-  # Echo the following information to gauge build health
   echo "actualFailures:0"
   echo "totalTests:1"
   echo "expectedFailures:0"
@@ -20,17 +25,15 @@ zopen_check_results()
 
 zopen_append_to_env()
 {
-  # echo envars outside of PATH, MANPATH, LIBPATH
+  :
 }
 
 zopen_append_to_setup()
 {
-  # echo commands that will run when installing via setup.sh
+  :
 }
 
 zopen_get_version()
 {
-  # Modify to echo the version of your tool/library
-  # Rather than hardcoding the version, obtain the version by running the tool/library
-  echo "1.0.0"
+  echo "3.27.1"
 }

@@ -1,0 +1,105 @@
+diff --git a/configure.ac b/configure.ac
+index 54f9d31..16f0449 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -302,7 +302,8 @@ case "${host_cpu}" in
+         ARCH_MAX="ppc32"
+         ;;
+ 
+-     s390x)
++     s390x|i370)
++        # (i370: what config.guess says for z/OS, which is 64-bit z/Architecture)
+         AC_MSG_RESULT([ok (${host_cpu})])
+         ARCH_MAX="s390x"
+         ;;
+@@ -435,6 +436,12 @@ case "${host_os}" in
+ 
+         ;;
+ 
++     *openedition*|*zos*)
++        # z/OS UNIX System Services (config.guess: i370-ibm-openedition)
++        AC_MSG_RESULT([ok (${host_os})])
++        VGCONF_OS="zos"
++        ;;
++
+      *freebsd*)
+         AC_MSG_RESULT([ok (${host_os})])
+         VGCONF_OS="freebsd"
+@@ -1000,6 +1007,18 @@ case "$ARCH_MAX-$VGCONF_OS" in
+         fi
+         AC_MSG_RESULT([ok (${ARCH_MAX}-${VGCONF_OS})])
+         ;;
++     s390x-zos)
++        VGCONF_ARCH_PRI="s390x"
++        VGCONF_ARCH_SEC=""
++        VGCONF_PLATFORM_PRI_CAPS="S390X_ZOS"
++        VGCONF_PLATFORM_SEC_CAPS=""
++        # (z/OS chooses where storage goes: these are not used as on Linux)
++        valt_load_address_pri_norml="0x800000000"
++        valt_load_address_pri_inner="0x810000000"
++        valt_load_address_sec_norml="0xUNSET"
++        valt_load_address_sec_inner="0xUNSET"
++        AC_MSG_RESULT([ok (${ARCH_MAX}-${VGCONF_OS})])
++        ;;
+      s390x-linux)
+         VGCONF_ARCH_PRI="s390x"
+         VGCONF_ARCH_SEC=""
+@@ -1160,7 +1179,8 @@ AM_CONDITIONAL(VGCONF_ARCHS_INCLUDE_ARM64,
+                test x$VGCONF_PLATFORM_PRI_CAPS = xARM64_LINUX \
+                -o x$VGCONF_PLATFORM_PRI_CAPS = xARM64_FREEBSD )
+ AM_CONDITIONAL(VGCONF_ARCHS_INCLUDE_S390X,
+-               test x$VGCONF_PLATFORM_PRI_CAPS = xS390X_LINUX )
++               test x$VGCONF_PLATFORM_PRI_CAPS = xS390X_LINUX \
++                 -o x$VGCONF_PLATFORM_PRI_CAPS = xS390X_ZOS )
+ AM_CONDITIONAL(VGCONF_ARCHS_INCLUDE_MIPS32,
+                test x$VGCONF_PLATFORM_PRI_CAPS = xMIPS32_LINUX \
+                  -o x$VGCONF_PLATFORM_SEC_CAPS = xMIPS32_LINUX )
+@@ -1193,6 +1213,8 @@ AM_CONDITIONAL(VGCONF_PLATFORMS_INCLUDE_ARM64_LINUX,
+ AM_CONDITIONAL(VGCONF_PLATFORMS_INCLUDE_S390X_LINUX,
+                test x$VGCONF_PLATFORM_PRI_CAPS = xS390X_LINUX \
+                  -o x$VGCONF_PLATFORM_SEC_CAPS = xS390X_LINUX)
++AM_CONDITIONAL(VGCONF_PLATFORMS_INCLUDE_S390X_ZOS,
++               test x$VGCONF_PLATFORM_PRI_CAPS = xS390X_ZOS)
+ AM_CONDITIONAL(VGCONF_PLATFORMS_INCLUDE_MIPS32_LINUX,
+                test x$VGCONF_PLATFORM_PRI_CAPS = xMIPS32_LINUX \
+                  -o x$VGCONF_PLATFORM_SEC_CAPS = xMIPS32_LINUX)
+@@ -1244,6 +1266,8 @@ AM_CONDITIONAL(VGCONF_OS_IS_FREEBSD,
+ AM_CONDITIONAL(VGCONF_OS_IS_DARWIN,
+                test x$VGCONF_PLATFORM_PRI_CAPS = xX86_DARWIN \
+                  -o x$VGCONF_PLATFORM_PRI_CAPS = xAMD64_DARWIN)
++AM_CONDITIONAL(VGCONF_OS_IS_ZOS,
++               test x$VGCONF_PLATFORM_PRI_CAPS = xS390X_ZOS)
+ AM_CONDITIONAL(VGCONF_OS_IS_SOLARIS,
+                test x$VGCONF_PLATFORM_PRI_CAPS = xX86_SOLARIS \
+                  -o x$VGCONF_PLATFORM_PRI_CAPS = xAMD64_SOLARIS)
+@@ -1372,6 +1396,11 @@ if test x$VGCONF_PLATFORM_PRI_CAPS = xX86_SOLARIS \
+     GLIBC_VERSION="solaris"
+ fi
+ 
++# z/OS: Language Environment's C library
++if test x$VGCONF_PLATFORM_PRI_CAPS = xS390X_ZOS; then
++    GLIBC_VERSION="zos"
++fi
++
+ # GLIBC_VERSION is empty if a musl libc is used, so use the toolchain tuple
+ # in this case.
+ if test x$GLIBC_VERSION = x; then
+@@ -1464,6 +1493,10 @@ case "${GLIBC_VERSION}" in
+ 	# DEFAULT_SUPP set in host_os switch-case above.
+ 	# No other suppression file is used.
+ 	;;
++     zos)
++	AC_MSG_RESULT(z/OS Language Environment)
++	AC_DEFINE([ZOS_LE_LIBC], 1, [Define to 1 if you're using z/OS's LE C library])
++	;;
+      musl)
+ 	AC_MSG_RESULT(Musl)
+ 	AC_DEFINE([MUSL_LIBC], 1, [Define to 1 if you're using Musl libc])
+@@ -5462,6 +5495,7 @@ elif test x$VGCONF_PLATFORM_PRI_CAPS = xAMD64_LINUX \
+        -o x$VGCONF_PLATFORM_PRI_CAPS = xARM64_FREEBSD \
+        -o x$VGCONF_PLATFORM_PRI_CAPS = xMIPS64_LINUX \
+        -o x$VGCONF_PLATFORM_PRI_CAPS = xS390X_LINUX \
++       -o x$VGCONF_PLATFORM_PRI_CAPS = xS390X_ZOS \
+        -o x$VGCONF_PLATFORM_PRI_CAPS = xRISCV64_LINUX ; then
+   mflag_primary=$FLAG_M64
+ elif test x$VGCONF_PLATFORM_PRI_CAPS = xX86_DARWIN ; then

@@ -1,0 +1,7 @@
+
+# Ignore source directories created by zopen-build
+valgrind-*/
+valgrind/
+log.STABLE/
+log.DEV/
+install/

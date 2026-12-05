@@ -1,0 +1,577 @@
+diff --git a/VEX/priv/guest_s390_helpers.c b/VEX/priv/guest_s390_helpers.c
+index f5e8267..b91c289 100644
+--- a/VEX/priv/guest_s390_helpers.c
++++ b/VEX/priv/guest_s390_helpers.c
+@@ -157,9 +157,9 @@ s390x_dirtyhelper_STCK(ULong *addr)
+ {
+    UInt cc;
+ 
+-   asm volatile("stck %0\n"
+-                "ipm %1\n"
+-                "srl %1,28\n"
++   asm volatile(" stck %0\n"
++                " ipm %1\n"
++                " srl %1,28\n"
+                 : "+Q" (*addr), "=d" (cc) : : "cc");
+    return cc;
+ }
+@@ -169,9 +169,9 @@ s390x_dirtyhelper_STCKE(ULong *addr)
+ {
+    UInt cc;
+ 
+-   asm volatile("stcke %0\n"
+-                "ipm %1\n"
+-                "srl %1,28\n"
++   asm volatile(" stcke %0\n"
++                " ipm %1\n"
++                " srl %1,28\n"
+                 : "+Q" (*addr), "=d" (cc) : : "cc");
+    return cc;
+ }
+@@ -180,9 +180,9 @@ ULong s390x_dirtyhelper_STCKF(ULong *addr)
+ {
+    UInt cc;
+ 
+-   asm volatile(".insn s,0xb27c0000,%0\n"
+-                "ipm %1\n"
+-                "srl %1,28\n"
++   asm volatile(" stckf %0\n"
++                " ipm %1\n"
++                " srl %1,28\n"
+                 : "+Q" (*addr), "=d" (cc) : : "cc");
+    return cc;
+ }
+@@ -678,7 +678,7 @@ s390_do_cvb(ULong decimal)
+    UInt binary;
+ 
+    __asm__ volatile (
+-        "cvb %[result],%[input]\n\t"
++        " cvb %[result],%[input]\n\t"
+           : [result] "=d"(binary)
+           : [input] "R"(decimal)
+    );
+@@ -702,7 +702,7 @@ s390_do_cvd(ULong binary_in)
+    ULong decimal;
+ 
+    __asm__ volatile (
+-        "cvd %[input],%[result]\n\t"
++        " cvd %[input],%[result]\n\t"
+           : [result] "=m"(decimal)
+           : [input] "d"(binary)
+    );
+@@ -723,7 +723,7 @@ s390_do_ecag(ULong op2addr)
+ {
+    ULong result;
+ 
+-   __asm__ volatile(".insn rsy,0xEB000000004C,%[out],0,0(%[in])\n\t"
++   __asm__ volatile(" ecag %[out],0,0(%[in])\n\t"
+                     : [out] "=d"(result)
+                     : [in] "d"(op2addr));
+    return result;
+@@ -794,8 +794,8 @@ decode_bfp_rounding_mode(UInt irrm)
+ #define S390_CC_FOR_BINARY(opcode,cc_dep1,cc_dep2) \
+ ({ \
+    __asm__ volatile ( \
+-        opcode " %[op1],%[op2]\n\t" \
+-        "ipm %[psw]\n\t"           : [psw] "=d"(psw), [op1] "+d"(cc_dep1) \
++        " " opcode " %[op1],%[op2]\n\t" \
++        " ipm %[psw]\n\t"           : [psw] "=d"(psw), [op1] "+d"(cc_dep1) \
+                                    : [op2] "d"(cc_dep2) \
+                                    : "cc");\
+    psw >> 28;   /* cc */ \
+@@ -804,8 +804,8 @@ decode_bfp_rounding_mode(UInt irrm)
+ #define S390_CC_FOR_TERNARY(opcode,cc_dep1,cc_dep2) \
+ ({ \
+    __asm__ volatile ( \
+-        opcode ",%[op1],%[op1],%[op2],0\n\t" \
+-        "ipm %[psw]\n\t"           : [psw] "=d"(psw), [op1] "+d"(cc_dep1) \
++        " " opcode " %[op1],%[op1],%[op2]\n\t" \
++        " ipm %[psw]\n\t"           : [psw] "=d"(psw), [op1] "+d"(cc_dep1) \
+                                    : [op2] "d"(cc_dep2) \
+                                    : "cc");\
+    psw >> 28;   /* cc */ \
+@@ -818,9 +818,9 @@ decode_bfp_rounding_mode(UInt irrm)
+    cc_dep2 = cc_dep2 ^ cc_ndep; \
+    ULong tmp = 1; \
+    __asm__ volatile ( \
+-        "sr %[tmp],%[op3]\n\t" /* borrow to cc */ \
+-        opcode " %[op1],%[op2]\n\t" /* then redo the op */\
+-        "ipm %[psw]\n\t"           : [psw] "=d"(psw), [op1] "+&d"(cc_dep1), \
++        " sr %[tmp],%[op3]\n\t" /* borrow to cc */ \
++        " " opcode " %[op1],%[op2]\n\t" /* then redo the op */\
++        " ipm %[psw]\n\t"           : [psw] "=d"(psw), [op1] "+&d"(cc_dep1), \
+                                      [tmp] "+&d"(tmp) \
+                                    : [op2] "d"(cc_dep2), [op3] "d"(cc_ndep) \
+                                    : "cc");\
+@@ -834,10 +834,10 @@ decode_bfp_rounding_mode(UInt irrm)
+    cc_dep2 = cc_dep2 ^ cc_ndep; \
+    ULong tmp; \
+    __asm__ volatile ( \
+-        "lgfr %[tmp],%[op3]\n\t" /* first load cc_ndep */ \
+-        "aghi %[tmp],0\n\t" /* and convert it into a cc */ \
+-        opcode " %[op1],%[op2]\n\t" /* then redo the op */\
+-        "ipm %[psw]\n\t"           : [psw] "=d"(psw), [op1] "+&d"(cc_dep1), \
++        " lgfr %[tmp],%[op3]\n\t" /* first load cc_ndep */ \
++        " aghi %[tmp],0\n\t" /* and convert it into a cc */ \
++        " " opcode " %[op1],%[op2]\n\t" /* then redo the op */\
++        " ipm %[psw]\n\t"           : [psw] "=d"(psw), [op1] "+&d"(cc_dep1), \
+                                      [tmp] "=&d"(tmp) \
+                                    : [op2] "d"(cc_dep2), [op3] "d"(cc_ndep) \
+                                    : "cc");\
+@@ -850,8 +850,8 @@ decode_bfp_rounding_mode(UInt irrm)
+    union s390x_F64 op = { .i = cc_dep1 }; \
+    Double tmp; \
+    __asm__ volatile ( \
+-        opcode " %[tmp],%[op]\n\t" \
+-        "ipm %[psw]\n\t"           : [psw] "=d"(psw), [tmp] "=f"(tmp) \
++        " " opcode " %[tmp],%[op]\n\t" \
++        " ipm %[psw]\n\t"           : [psw] "=d"(psw), [tmp] "=f"(tmp) \
+                                    : [op]  "f"(op.f) \
+                                    : "cc");\
+    psw >> 28;   /* cc */ \
+@@ -862,8 +862,8 @@ decode_bfp_rounding_mode(UInt irrm)
+    union s390x_F128 op = { .i = { hi, lo } }; \
+    Float128 tmp; \
+    __asm__ volatile ( \
+-        "ltxbr %[tmp],%[op]\n\t" \
+-        "ipm %[psw]\n\t"           : [psw] "=d"(psw), [tmp] "=f"(tmp) \
++        " ltxbr %[tmp],%[op]\n\t" \
++        " ipm %[psw]\n\t"           : [psw] "=d"(psw), [tmp] "=f"(tmp) \
+                                    : [op]  "f"(op.f) \
+                                    : "cc");\
+    psw >> 28;   /* cc */ \
+@@ -874,8 +874,8 @@ decode_bfp_rounding_mode(UInt irrm)
+    union s390x_F64 op = { .i = cc_dep1 }; \
+    ULong tmp; \
+    __asm__ volatile ( \
+-        opcode " %[tmp]," #rounding_mode ",%[op]\n\t" \
+-        "ipm %[psw]\n\t"           : [psw] "=d"(psw), [tmp] "=d"(tmp) \
++        " " opcode " %[tmp]," #rounding_mode ",%[op]\n\t" \
++        " ipm %[psw]\n\t"           : [psw] "=d"(psw), [tmp] "=d"(tmp) \
+                                    : [op]  "f"(op.f) \
+                                    : "cc");\
+    psw >> 28;   /* cc */ \
+@@ -914,8 +914,8 @@ decode_bfp_rounding_mode(UInt irrm)
+    union s390x_F64 op = { .i = cc_dep1 }; \
+    ULong tmp; \
+    __asm__ volatile ( \
+-        opcode ",%[tmp],%[op]," #rounding_mode ",0\n\t" \
+-        "ipm %[psw]\n\t"           : [psw] "=d"(psw), [tmp] "=d"(tmp) \
++        " " opcode " %[tmp]," #rounding_mode ",%[op],0\n\t" \
++        " ipm %[psw]\n\t"           : [psw] "=d"(psw), [tmp] "=d"(tmp) \
+                                    : [op]  "f"(op.f) \
+                                    : "cc");\
+    psw >> 28;   /* cc */ \
+@@ -954,8 +954,8 @@ decode_bfp_rounding_mode(UInt irrm)
+    union s390x_F128 op = { .i = { hi, lo } }; \
+    ULong tmp; \
+    __asm__ volatile ( \
+-        opcode " %[tmp]," #rounding_mode ",%[op]\n\t" \
+-        "ipm %[psw]\n\t"           : [psw] "=d"(psw), [tmp] "=d"(tmp) \
++        " " opcode " %[tmp]," #rounding_mode ",%[op]\n\t" \
++        " ipm %[psw]\n\t"           : [psw] "=d"(psw), [tmp] "=d"(tmp) \
+                                    : [op] "f"(op.f) \
+                                    : "cc");\
+    psw >> 28;   /* cc */ \
+@@ -997,8 +997,8 @@ decode_bfp_rounding_mode(UInt irrm)
+    union s390x_F128 op = { .i = { hi, lo } }; \
+    ULong tmp; \
+    __asm__ volatile ( \
+-        opcode ",%[tmp],%[op]," #rounding_mode ",0\n\t" \
+-        "ipm %[psw]\n\t"           : [psw] "=d"(psw), [tmp] "=d"(tmp) \
++        " " opcode " %[tmp]," #rounding_mode ",%[op],0\n\t" \
++        " ipm %[psw]\n\t"           : [psw] "=d"(psw), [tmp] "=d"(tmp) \
+                                    : [op] "f"(op.f) \
+                                    : "cc");\
+    psw >> 28;   /* cc */ \
+@@ -1039,8 +1039,8 @@ decode_bfp_rounding_mode(UInt irrm)
+ ({ \
+    union s390x_F64 val = { .i = cc_dep1 }; \
+    __asm__ volatile ( \
+-        opcode " %[value],0(%[class])\n\t" \
+-        "ipm %[psw]\n\t"           : [psw] "=d"(psw) \
++        " " opcode " %[value],0(%[class])\n\t" \
++        " ipm %[psw]\n\t"           : [psw] "=d"(psw) \
+                                    : [value] "f"(val.f), \
+                                      [class] "a"(cc_dep2)  \
+                                    : "cc");\
+@@ -1054,8 +1054,8 @@ decode_bfp_rounding_mode(UInt irrm)
+    cc_dep2 = cc_dep2 ^ cc_ndep; \
+    union s390x_F128 val = { .i = { cc_dep1, cc_dep2 } }; \
+    __asm__ volatile ( \
+-        "tcxb %[value],0(%[class])\n\t" \
+-        "ipm  %[psw]\n\t"          : [psw] "=d"(psw) \
++        " tcxb %[value],0(%[class])\n\t" \
++        " ipm  %[psw]\n\t"          : [psw] "=d"(psw) \
+                                    : [value] "f"(val.f), [class] "a"(cc_ndep) \
+                                    : "cc");\
+    psw >> 28;   /* cc */ \
+@@ -1091,8 +1091,8 @@ decode_dfp_rounding_mode(UInt irrm)
+    union s390x_F64 op = { .i = cc_dep1 }; \
+    Double tmp; \
+    __asm__ volatile ( \
+-        ".insn rre, 0xb3d60000,%[tmp],%[op]\n\t"            /* LTDTR */ \
+-        "ipm %[psw]\n\t"           : [psw] "=d"(psw), [tmp] "=f"(tmp) \
++        " ltdtr %[tmp],%[op]\n\t"            /* LTDTR */ \
++        " ipm %[psw]\n\t"           : [psw] "=d"(psw), [tmp] "=f"(tmp) \
+                                    : [op]  "f"(op.f) \
+                                    : "cc");\
+    psw >> 28;   /* cc */ \
+@@ -1103,8 +1103,8 @@ decode_dfp_rounding_mode(UInt irrm)
+    union s390x_F128 op = { .i = { hi, lo } }; \
+    Float128 tmp; \
+    __asm__ volatile ( \
+-        ".insn rre, 0xb3de0000,%[tmp],%[op]\n\t"           /* LTXTR */  \
+-        "ipm %[psw]\n\t"           : [psw] "=d"(psw), [tmp] "=f"(tmp)   \
++        " ltxtr %[tmp],%[op]\n\t"           /* LTXTR */  \
++        " ipm %[psw]\n\t"           : [psw] "=d"(psw), [tmp] "=f"(tmp)   \
+                                    : [op] "f"(op.f)                     \
+                                    : "cc");                             \
+    psw >> 28;   /* cc */                                                \
+@@ -1114,8 +1114,8 @@ decode_dfp_rounding_mode(UInt irrm)
+ ({                                                                      \
+    union s390x_F64 val = { .i = cc_dep1 };                              \
+    __asm__ volatile (                                                   \
+-        opcode ",%[value],0(%[class])\n\t"                              \
+-        "ipm %[psw]\n\t"           : [psw] "=d"(psw)                    \
++        " " opcode " %[value],0(%[class])\n\t"                              \
++        " ipm %[psw]\n\t"           : [psw] "=d"(psw)                    \
+                                    : [value] "f"(val.f),                \
+                                      [class] "a"(cc_dep2)               \
+                                    : "cc");                             \
+@@ -1129,8 +1129,8 @@ decode_dfp_rounding_mode(UInt irrm)
+    cc_dep2 = cc_dep2 ^ cc_ndep;                                         \
+    union s390x_F128 val = { .i = { cc_dep1, cc_dep2 } };                \
+    __asm__ volatile (                                                   \
+-        opcode ",%[value],0(%[class])\n\t"                              \
+-        "ipm  %[psw]\n\t"          : [psw] "=d"(psw)                    \
++        " " opcode " %[value],0(%[class])\n\t"                              \
++        " ipm  %[psw]\n\t"          : [psw] "=d"(psw)                    \
+                                    : [value] "f"(val.f),                \
+                                      [class] "a"(cc_ndep)               \
+                                    : "cc");                             \
+@@ -1142,8 +1142,8 @@ decode_dfp_rounding_mode(UInt irrm)
+       union s390x_F64 op = { .i = cc_dep1 };                            \
+       Double tmp;                                                       \
+       __asm__ volatile (                                                \
+-         opcode ",%[tmp],%[op]," #rounding_mode ",0\n\t"                \
+-         "ipm %[psw]\n\t"          : [psw] "=d"(psw), [tmp] "=f"(tmp)   \
++         " " opcode " %[tmp]," #rounding_mode ",%[op],0\n\t"                \
++         " ipm %[psw]\n\t"          : [psw] "=d"(psw), [tmp] "=f"(tmp)   \
+                                    : [op] "f"(op.f)                     \
+          : "cc");                                                       \
+       psw >> 28;   /* cc */                                             \
+@@ -1194,8 +1194,8 @@ decode_dfp_rounding_mode(UInt irrm)
+       union s390x_F64 op = { .i = cc_dep1 };                            \
+       Double tmp;                                                       \
+       __asm__ volatile (                                                \
+-         opcode ",%[tmp],%[op]," #rounding_mode ",0\n\t"                \
+-         "ipm %[psw]\n\t"          : [psw] "=d"(psw), [tmp] "=f"(tmp)   \
++         " " opcode " %[tmp]," #rounding_mode ",%[op],0\n\t"                \
++         " ipm %[psw]\n\t"          : [psw] "=d"(psw), [tmp] "=f"(tmp)   \
+                                    : [op] "f"(op.f)                     \
+                                    : "cc");                             \
+       psw >> 28;   /* cc */                                             \
+@@ -1246,8 +1246,8 @@ decode_dfp_rounding_mode(UInt irrm)
+       union s390x_F128 op = { .i = { hi, lo } };                        \
+       Double tmp;                                                       \
+       __asm__ volatile (                                                \
+-         opcode ",%[tmp],%[op]," #rounding_mode ",0\n\t"                \
+-         "ipm %[psw]\n\t"          : [psw] "=d"(psw), [tmp] "=f"(tmp)   \
++         " " opcode " %[tmp]," #rounding_mode ",%[op],0\n\t"                \
++         " ipm %[psw]\n\t"          : [psw] "=d"(psw), [tmp] "=f"(tmp)   \
+                                    : [op] "f"(op.f)                     \
+                                    : "cc");                             \
+       psw >> 28;   /* cc */                                             \
+@@ -1301,8 +1301,8 @@ decode_dfp_rounding_mode(UInt irrm)
+       union s390x_F128 op = { .i = { hi, lo } };                        \
+       Double tmp;                                                       \
+       __asm__ volatile (                                                \
+-         opcode ",%[tmp],%[op]," #rounding_mode ",0\n\t"                \
+-         "ipm %[psw]\n\t"          : [psw] "=d"(psw), [tmp] "=f"(tmp)   \
++         " " opcode " %[tmp]," #rounding_mode ",%[op],0\n\t"                \
++         " ipm %[psw]\n\t"          : [psw] "=d"(psw), [tmp] "=f"(tmp)   \
+                                    : [op] "f"(op.f)                     \
+                                    : "cc");                             \
+       psw >> 28;   /* cc */                                             \
+@@ -1418,16 +1418,16 @@ s390_calculate_cc(ULong cc_op, ULong cc_dep1, ULong cc_dep2, ULong cc_ndep)
+ 
+    case S390_CC_OP_LOAD_POSITIVE_32:
+       __asm__ volatile (
+-           "lpr  %[result],%[op]\n\t"
+-           "ipm  %[psw]\n\t"         : [psw] "=d"(psw), [result] "=d"(cc_dep1)
++           " lpr  %[result],%[op]\n\t"
++           " ipm  %[psw]\n\t"         : [psw] "=d"(psw), [result] "=d"(cc_dep1)
+                                      : [op] "d"(cc_dep1)
+                                      : "cc");
+       return psw >> 28;   /* cc */
+ 
+    case S390_CC_OP_LOAD_POSITIVE_64:
+       __asm__ volatile (
+-           "lpgr %[result],%[op]\n\t"
+-           "ipm  %[psw]\n\t"         : [psw] "=d"(psw), [result] "=d"(cc_dep1)
++           " lpgr %[result],%[op]\n\t"
++           " ipm  %[psw]\n\t"         : [psw] "=d"(psw), [result] "=d"(cc_dep1)
+                                      : [op] "d"(cc_dep1)
+                                      : "cc");
+       return psw >> 28;   /* cc */
+@@ -1438,10 +1438,16 @@ s390_calculate_cc(ULong cc_op, ULong cc_dep1, ULong cc_dep2, ULong cc_ndep)
+       ULong pc;
+ 
+       __asm__ volatile (
+-           "bras %[pc],1f\n\t"            /* pc = address of next insn */
+-           "tm %[value],0\n\t"            /* this is skipped, then EXecuted */
+-           "1: ex %[mask],0(%[pc])\n\t"   /* EXecute TM after modifying mask */
+-           "ipm %[psw]\n\t"             : [psw] "=d"(psw), [pc] "=&a"(pc)
++#if defined(VGO_zos)   /* (a label in column 1, no numeric labels) */
++           " bras %[pc],TM%=\n\t"          /* pc = address of next insn */
++           " tm %[value],0\n"              /* this is skipped, then EXecuted */
++           "TM%= ex %[mask],0(%[pc])\n\t"  /* EXecute TM after modifying mask */
++#else
++           " bras %[pc],1f\n\t"            /* pc = address of next insn */
++           " tm %[value],0\n\t"            /* this is skipped, then EXecuted */
++           " 1: ex %[mask],0(%[pc])\n\t"   /* EXecute TM after modifying mask */
++#endif
++           " ipm %[psw]\n\t"             : [psw] "=d"(psw), [pc] "=&a"(pc)
+                                         : [value] "Q"(value), [mask] "a"(mask)
+                                         : "cc");
+       return psw >> 28;   /* cc */
+@@ -1453,10 +1459,10 @@ s390_calculate_cc(ULong cc_op, ULong cc_dep1, ULong cc_dep2, ULong cc_ndep)
+       UInt value = cc_dep1;
+ 
+       __asm__ volatile (
+-           "lr   1,%[value]\n\t"
+-           "lhi  2,0x10\n\t"
+-           "ex   2,%[insn]\n\t"
+-           "ipm  %[psw]\n\t"       : [psw] "=d"(psw)
++           " lr   1,%[value]\n\t"
++           " lhi  2,16\n\t"
++           " ex   2,%[insn]\n\t"
++           " ipm  %[psw]\n\t"       : [psw] "=d"(psw)
+                                    : [value] "d"(value), [insn] "R"(insn)
+                                    : "r1", "r2", "cc");
+       return psw >> 28;   /* cc */
+@@ -1464,8 +1470,8 @@ s390_calculate_cc(ULong cc_op, ULong cc_dep1, ULong cc_dep2, ULong cc_ndep)
+ 
+    case S390_CC_OP_SHIFT_LEFT_32:
+       __asm__ volatile (
+-           "sla  %[op],0(%[amount])\n\t"
+-           "ipm  %[psw]\n\t"            : [psw] "=d"(psw), [op] "+d"(cc_dep1)
++           " sla  %[op],0(%[amount])\n\t"
++           " ipm  %[psw]\n\t"            : [psw] "=d"(psw), [op] "+d"(cc_dep1)
+                                         : [amount] "a"(cc_dep2)
+                                         : "cc");
+       return psw >> 28;   /* cc */
+@@ -1475,10 +1481,10 @@ s390_calculate_cc(ULong cc_op, ULong cc_dep1, ULong cc_dep2, ULong cc_ndep)
+       Int low  = (Int)(cc_dep1 & 0xFFFFFFFF);
+ 
+       __asm__ volatile (
+-           "lr   2,%[high]\n\t"
+-           "lr   3,%[low]\n\t"
+-           "slda 2,0(%[amount])\n\t"
+-           "ipm %[psw]\n\t"             : [psw] "=d"(psw), [high] "+d"(high),
++           " lr   2,%[high]\n\t"
++           " lr   3,%[low]\n\t"
++           " slda 2,0(%[amount])\n\t"
++           " ipm %[psw]\n\t"             : [psw] "=d"(psw), [high] "+d"(high),
+                                           [low] "+d"(low)
+                                         : [amount] "a"(cc_dep2)
+                                         : "cc", "r2", "r3");
+@@ -1553,23 +1559,23 @@ s390_calculate_cc(ULong cc_op, ULong cc_dep1, ULong cc_dep2, ULong cc_ndep)
+       return cc_dep1;
+ 
+    case S390_CC_OP_BFP_32_TO_UINT_32:
+-      return S390_CC_FOR_BFP_UCONVERT(".insn rrf,0xb39c0000", cc_dep1, cc_dep2);
++      return S390_CC_FOR_BFP_UCONVERT("clfebr", cc_dep1, cc_dep2);
+ 
+    case S390_CC_OP_BFP_64_TO_UINT_32:
+-      return S390_CC_FOR_BFP_UCONVERT(".insn rrf,0xb39d0000", cc_dep1, cc_dep2);
++      return S390_CC_FOR_BFP_UCONVERT("clfdbr", cc_dep1, cc_dep2);
+ 
+    case S390_CC_OP_BFP_128_TO_UINT_32:
+-      return S390_CC_FOR_BFP128_UCONVERT(".insn rrf,0xb39e0000", cc_dep1,
++      return S390_CC_FOR_BFP128_UCONVERT("clfxbr", cc_dep1,
+                                          cc_dep2, cc_ndep);
+ 
+    case S390_CC_OP_BFP_32_TO_UINT_64:
+-      return S390_CC_FOR_BFP_UCONVERT(".insn rrf,0xb3ac0000", cc_dep1, cc_dep2);
++      return S390_CC_FOR_BFP_UCONVERT("clgebr", cc_dep1, cc_dep2);
+ 
+    case S390_CC_OP_BFP_64_TO_UINT_64:
+-      return S390_CC_FOR_BFP_UCONVERT(".insn rrf,0xb3ad0000", cc_dep1, cc_dep2);
++      return S390_CC_FOR_BFP_UCONVERT("clgdbr", cc_dep1, cc_dep2);
+ 
+    case S390_CC_OP_BFP_128_TO_UINT_64:
+-      return S390_CC_FOR_BFP128_UCONVERT(".insn rrf,0xb3ae0000", cc_dep1,
++      return S390_CC_FOR_BFP128_UCONVERT("clgxbr", cc_dep1,
+                                          cc_dep2, cc_ndep);
+ 
+    case S390_CC_OP_DFP_RESULT_64:
+@@ -1579,59 +1585,59 @@ s390_calculate_cc(ULong cc_op, ULong cc_dep1, ULong cc_dep2, ULong cc_ndep)
+       return S390_CC_FOR_DFP128_RESULT(cc_dep1, cc_dep2);
+ 
+    case S390_CC_OP_DFP_TDC_32:  /* TDCET */
+-      return S390_CC_FOR_DFP_TD(".insn rxe, 0xed0000000050", cc_dep1, cc_dep2);
++      return S390_CC_FOR_DFP_TD("tdcet", cc_dep1, cc_dep2);
+ 
+    case S390_CC_OP_DFP_TDC_64:  /* TDCDT */
+-      return S390_CC_FOR_DFP_TD(".insn rxe, 0xed0000000054", cc_dep1, cc_dep2);
++      return S390_CC_FOR_DFP_TD("tdcdt", cc_dep1, cc_dep2);
+ 
+    case S390_CC_OP_DFP_TDC_128: /* TDCXT */
+-      return S390_CC_FOR_DFP128_TD(".insn rxe, 0xed0000000058", cc_dep1,
++      return S390_CC_FOR_DFP128_TD("tdcxt", cc_dep1,
+                                    cc_dep2, cc_ndep);
+ 
+    case S390_CC_OP_DFP_TDG_32:  /* TDGET */
+-      return S390_CC_FOR_DFP_TD(".insn rxe, 0xed0000000051", cc_dep1, cc_dep2);
++      return S390_CC_FOR_DFP_TD("tdget", cc_dep1, cc_dep2);
+ 
+    case S390_CC_OP_DFP_TDG_64:  /* TDGDT */
+-      return S390_CC_FOR_DFP_TD(".insn rxe, 0xed0000000055", cc_dep1, cc_dep2);
++      return S390_CC_FOR_DFP_TD("tdgdt", cc_dep1, cc_dep2);
+ 
+    case S390_CC_OP_DFP_TDG_128: /* TDGXT */
+-      return S390_CC_FOR_DFP128_TD(".insn rxe, 0xed0000000059", cc_dep1,
++      return S390_CC_FOR_DFP128_TD("tdgxt", cc_dep1,
+                                    cc_dep2, cc_ndep);
+ 
+    case S390_CC_OP_DFP_64_TO_INT_32: /* CFDTR */
+-      return S390_CC_FOR_DFP_CONVERT(".insn rrf,0xb9410000", cc_dep1, cc_dep2);
++      return S390_CC_FOR_DFP_CONVERT("cfdtr", cc_dep1, cc_dep2);
+ 
+    case S390_CC_OP_DFP_128_TO_INT_32: /* CFXTR */
+-      return S390_CC_FOR_DFP128_CONVERT(".insn rrf,0xb9490000", cc_dep1,
++      return S390_CC_FOR_DFP128_CONVERT("cfxtr", cc_dep1,
+                                         cc_dep2, cc_ndep);
+ 
+    case S390_CC_OP_DFP_64_TO_INT_64: /* CGDTR */
+-      return S390_CC_FOR_DFP_CONVERT(".insn rrf,0xb3e10000", cc_dep1, cc_dep2);
++      return S390_CC_FOR_DFP_CONVERT("cgdtra", cc_dep1, cc_dep2);
+ 
+    case S390_CC_OP_DFP_128_TO_INT_64: /* CGXTR */
+-      return S390_CC_FOR_DFP128_CONVERT(".insn rrf,0xb3e90000", cc_dep1,
++      return S390_CC_FOR_DFP128_CONVERT("cgxtra", cc_dep1,
+                                         cc_dep2, cc_ndep);
+ 
+    case S390_CC_OP_DFP_64_TO_UINT_32: /* CLFDTR */
+-      return S390_CC_FOR_DFP_UCONVERT(".insn rrf,0xb9430000", cc_dep1, cc_dep2);
++      return S390_CC_FOR_DFP_UCONVERT("clfdtr", cc_dep1, cc_dep2);
+ 
+    case S390_CC_OP_DFP_128_TO_UINT_32: /* CLFXTR */
+-      return S390_CC_FOR_DFP128_UCONVERT(".insn rrf,0xb94b0000", cc_dep1,
++      return S390_CC_FOR_DFP128_UCONVERT("clfxtr", cc_dep1,
+                                          cc_dep2, cc_ndep);
+ 
+    case S390_CC_OP_DFP_64_TO_UINT_64: /* CLGDTR */
+-      return S390_CC_FOR_DFP_UCONVERT(".insn rrf,0xb9420000", cc_dep1, cc_dep2);
++      return S390_CC_FOR_DFP_UCONVERT("clgdtr", cc_dep1, cc_dep2);
+ 
+    case S390_CC_OP_DFP_128_TO_UINT_64: /* CLGXTR */
+-      return S390_CC_FOR_DFP128_UCONVERT(".insn rrf,0xb94a0000", cc_dep1,
++      return S390_CC_FOR_DFP128_UCONVERT("clgxtr", cc_dep1,
+                                          cc_dep2, cc_ndep);
+ 
+    case S390_CC_OP_PFPO_32: {
+       __asm__ volatile(
+-           "ldgr 4, %[cc_dep1]\n\t"     /* Load FR from GR */
+-           "lr   0, %[cc_dep2]\n\t"     /* 32 bit GR move */
+-           ".insn e,0x010a\n\t"         /* PFPO */
+-           "ipm  %[psw]\n\t"            : [psw] "=d"(psw)
++           " ldgr 4,%[cc_dep1]\n\t"     /* Load FR from GR */
++           " lr   0,%[cc_dep2]\n\t"     /* 32 bit GR move */
++           " pfpo\n\t"         /* PFPO */
++           " ipm  %[psw]\n\t"            : [psw] "=d"(psw)
+                                         : [cc_dep1] "d"(cc_dep1),
+                                           [cc_dep2] "d"(cc_dep2)
+                                         : "r0", "r1", "f4");
+@@ -1640,10 +1646,10 @@ s390_calculate_cc(ULong cc_op, ULong cc_dep1, ULong cc_dep2, ULong cc_ndep)
+ 
+    case S390_CC_OP_PFPO_64: {
+       __asm__ volatile(
+-           "ldgr 4, %[cc_dep1]\n\t"
+-           "lr   0, %[cc_dep2]\n\t"     /* 32 bit register move */
+-           ".insn e,0x010a\n\t"         /* PFPO */
+-           "ipm  %[psw]\n\t"            : [psw] "=d"(psw)
++           " ldgr 4,%[cc_dep1]\n\t"
++           " lr   0,%[cc_dep2]\n\t"     /* 32 bit register move */
++           " pfpo\n\t"         /* PFPO */
++           " ipm  %[psw]\n\t"            : [psw] "=d"(psw)
+                                         : [cc_dep1] "d"(cc_dep1),
+                                           [cc_dep2] "d"(cc_dep2)
+                                         : "r0", "r1", "f4");
+@@ -1652,11 +1658,11 @@ s390_calculate_cc(ULong cc_op, ULong cc_dep1, ULong cc_dep2, ULong cc_ndep)
+ 
+    case S390_CC_OP_PFPO_128: {
+       __asm__ volatile(
+-           "ldgr 4,%[cc_dep1]\n\t"
+-           "ldgr 6,%[cc_dep2]\n\t"
+-           "lr   0,%[cc_ndep]\n\t"      /* 32 bit register move */
+-           ".insn e,0x010a\n\t"         /* PFPO */
+-           "ipm  %[psw]\n\t"             : [psw] "=d"(psw)
++           " ldgr 4,%[cc_dep1]\n\t"
++           " ldgr 6,%[cc_dep2]\n\t"
++           " lr   0,%[cc_ndep]\n\t"      /* 32 bit register move */
++           " pfpo\n\t"         /* PFPO */
++           " ipm  %[psw]\n\t"             : [psw] "=d"(psw)
+                                         : [cc_dep1] "d"(cc_dep1),
+                                           [cc_dep2] "d"(cc_dep2),
+                                           [cc_ndep] "d"(cc_ndep)
+@@ -1665,10 +1671,10 @@ s390_calculate_cc(ULong cc_op, ULong cc_dep1, ULong cc_dep2, ULong cc_ndep)
+    }
+ 
+    case S390_CC_OP_MUL_32:
+-      return S390_CC_FOR_TERNARY(".insn rrf,0xb9fd0000", cc_dep1, cc_dep2);
++      return S390_CC_FOR_TERNARY("msrkc", cc_dep1, cc_dep2);
+ 
+    case S390_CC_OP_MUL_64:
+-      return S390_CC_FOR_TERNARY(".insn rrf,0xb9ed0000", cc_dep1, cc_dep2);
++      return S390_CC_FOR_TERNARY("msgrkc", cc_dep1, cc_dep2);
+ 
+    default:
+       break;
+@@ -2546,20 +2552,36 @@ s390x_dirtyhelper_vec_op(VexGuestS390XState *guest_state,
+ 
+    const V128* guest_v = &(guest_state->guest_v0);
+    __asm__ volatile (
+-      "lgr %%r10, %[arg1]\n"
++#if defined(VGO_zos)
++      /* z/OS's assembler: registers by number, a label in column 1 with
++         no colon, no raw encodings (VL/VST above are .short/.int) */
++      " lgr 10,%[arg1]\n"
++      " vl 18,0(10)\n"
++      " lgr 10,%[arg2]\n"
++      " vl 19,0(10)\n"
++      " lgr 10,%[arg3]\n"
++      " vl 20,0(10)\n"
++      " ex %[zero],%[insn]\n"
++      " cijne %[read_only],0,RC%=\n"
++      " lgr 10,%[res]\n"
++      " vst 17,0(10)\n"
++      "RC%= ipm %[psw]\n"
++#else
++      " lgr %%r10,%[arg1]\n"
+       VL(2, 0, a, 000, 8)
+-      "lgr %%r10, %[arg2]\n"
++      " lgr %%r10,%[arg2]\n"
+       VL(3, 0, a, 000, 8)
+-      "lgr %%r10, %[arg3]\n"
++      " lgr %%r10,%[arg3]\n"
+       VL(4, 0, a, 000, 8)
+-      "ex %[zero], %[insn]\n"
++      " ex %[zero],%[insn]\n"
+ 
+-      "cijne %[read_only], 0, return_cc\n"
+-      "lgr %%r10, %[res]\n"
++      " cijne %[read_only],0,return_cc\n"
++      " lgr %%r10,%[res]\n"
+       VST(1, 0, a, 000, 8)
+ 
+-      "return_cc: "
+-      "ipm %[psw]\n\t"
++      " return_cc: "
++      " ipm %[psw]\n\t"
++#endif
+          : [psw] "=d" (psw)
+ 
+          : [res]  "r" (&guest_v[d->v1]),

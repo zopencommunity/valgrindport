@@ -77,11 +77,15 @@ static unsigned n_sm;
 
 static unsigned sm_hash(Addr b) { return (unsigned)(((b >> SM_SHIFT) * 2654435761u) >> 8) & (SMT_SIZE - 1); }
 
+static Addr sm_miss = 1;   /* the last piece found absent (1: none) */
+
 static SM *sm_find(Addr a) {
     Addr b = a & ~(SM_BYTES - 1);
     if (sm_last && sm_last->base == b) return sm_last;
+    if (b == sm_miss) return NULL;
     for (unsigned i = sm_hash(b); smt[i]; i = (i + 1) & (SMT_SIZE - 1))
         if (smt[i]->base == b) return sm_last = smt[i];
+    sm_miss = b;
     return NULL;
 }
 
@@ -102,6 +106,7 @@ static SM *sm_get(Addr a) {
     while (smt[i]) i = (i + 1) & (SMT_SIZE - 1);
     smt[i] = s;
     n_sm++;
+    sm_miss = 1;
     return sm_last = s;
 }
 
@@ -892,7 +897,26 @@ static void value_error(const char *what) { value_error_o(what, 0); }
  * not addressable is an error and reads as defined, except an aligned
  * load of 4 or more bytes that is partly addressable (memcheck's
  * --partial-loads-ok=yes, its default): then those bytes are undefined */
+/* any byte of [o, o+n) of s not addressable? */
+static inline int na_any(const SM *s, UWord o, int n) {
+    for (int i = 0; i < n; i++, o++)
+        if ((s->na[o >> 3] >> (o & 7)) & 1) return 1;
+    return 0;
+}
+
 static void loadv(Addr a, int n, UChar *out) {
+    if (((a ^ (a + n - 1)) >> SM_SHIFT) == 0) {   /* the usual case: one piece of shadow */
+        SM *s = sm_find(a);
+        if (!s) {
+            memset(out, 0, (size_t)n);
+            return;
+        }
+        UWord o = sm_off(a);
+        if (!na_any(s, o, n)) {
+            memcpy(out, &s->v[o], (size_t)n);
+            return;
+        }
+    }
     int bad = 0;
     for (int i = 0; i < n; i++) {
         SM *s = sm_find(a + i);
@@ -910,6 +934,20 @@ static void loadv(Addr a, int n, UChar *out) {
 }
 
 static void storev(Addr a, int n, const UChar *v) {
+    if (((a ^ (a + n - 1)) >> SM_SHIFT) == 0) {   /* one piece of shadow */
+        SM *s = sm_find(a);
+        if (!s) {
+            int any = 0;
+            for (int i = 0; i < n && !any; i++) any = v[i];
+            if (!any) return;   /* defined, where all is */
+            s = sm_get(a);
+        }
+        UWord o = sm_off(a);
+        if (!na_any(s, o, n)) {
+            memcpy(&s->v[o], v, (size_t)n);
+            return;
+        }
+    }
     int bad = 0;
     for (int i = 0; i < n; i++) {
         SM *s = v[i] ? sm_get(a + i) : sm_find(a + i);

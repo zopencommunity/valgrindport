@@ -38,6 +38,7 @@ void *mc_finaltidy_fn(void);
 /* The guest is at a function memcheck replaces (malloc, free...): do
  * it and return to the guest's caller. 0: not one of them */
 int mc_intercept(void);
+int mc_is_intercept(Addr ia);   /* (zvex never chains to one) */
 
 /* A z/OS callable service, before and after it runs natively; regs:
  * the guest's R0-R15 as the service sees them (before it, both times:

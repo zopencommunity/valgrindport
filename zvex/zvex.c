@@ -70,13 +70,16 @@ struct zv_run {
     ULong fpr[8];       /* F8-F15 */
     UInt fpc, pad;
     ULong th_r6, th_r7, th_r12, th_r14;
-    UChar spare[32];
+    ULong fast;   /* -> fast_tt (zvexdisp.s CTX_FAST) */
+    UChar spare[24];
     VexGuestS390XState g, shadow1, shadow2;
     UChar spill[LibVEX_N_SPILL_BYTES];
 } __attribute__((aligned(16)));
 _Static_assert(offsetof(struct zv_run, g) == 256, "context is 256 bytes");
 _Static_assert(offsetof(struct zv_run, fpc) == 184, "CTX_FPC");
 _Static_assert(offsetof(struct zv_run, th_r6) == 192, "CTX_TR6");
+_Static_assert(offsetof(struct zv_run, fast) == 224, "CTX_FAST");
+_Static_assert(offsetof(VexGuestS390XState, guest_IA) == 720, "GST_IA");
 _Static_assert(offsetof(VexGuestS390XState, guest_fpc) == 712, "GST_FPC");
 _Static_assert(offsetof(struct zv_run, spill) - offsetof(struct zv_run, g) == 3 * sizeof(VexGuestS390XState),
                "VEX's spill slots");
@@ -94,6 +97,7 @@ enum { TRC_SLOW = 1001, TRC_FAST, TRC_MISS, TRC_EVC };
 struct zv_thread {
     struct { UChar below[256]; struct zv_run r; } __attribute__((aligned(16))) frame;
     UChar *gstack;
+    size_t gstack_size;
     UChar *s_code, *s_insn, *s_vsave, *s_pre, *s_post;
     ULong *s_regs, *s_save, *s_cc, *s_ccword, *s_gvr;
     ULong s_desc[2];
@@ -103,6 +107,7 @@ struct zv_thread {
     int amode31;   /* the guest's addressing mode: 31-bit (and 24), or 64 */
     int is_main, done;
     UChar *sigstack;   /* where the guest's signal handlers run */
+    int in_handler;
     const ULong *start;   /* a new thread's start routine (descriptor), and its argument */
     ULong arg;
     struct mc_thread mc;
@@ -228,6 +233,23 @@ static void *translate(Addr ga, Addr *lo, Addr *hi) {
     return h;
 }
 
+/*
+ * Going from one translation to the next without coming back here, as
+ * valgrind's core does: a direct branch is chained (VEX patches its
+ * exit to jump to the target's translation) the first time it is
+ * taken, and an indirect one (an XPLINK return, a call through a
+ * descriptor) finds its target in the fast table, from the dispatcher
+ * (ZVXIND). Neither goes to an address zvex must see: a function it
+ * replaces, a callable service, the end of a run (is_special).
+ */
+#define FAST_SIZE 65536
+static struct { ULong g, h; } fast_tt[FAST_SIZE];
+static struct chain { void *place; Addr target_lo, target_hi; void *to; int fast; } *chains;
+static size_t n_chains, cap_chains;
+static unsigned long nchained;
+
+static int is_special(Addr ga);
+
 static void *lookup(Addr ga) {
     unsigned i = (unsigned)(ga >> 1) & (TT_SIZE - 1);
     while (tt[i].g && tt[i].g != ga) i = (i + 1) & (TT_SIZE - 1);
@@ -235,7 +257,43 @@ static void *lookup(Addr ga) {
         tt[i].h = translate(ga, &tt[i].lo, &tt[i].hi);
         tt[i].g = ga;
     }
+    if (!is_special(ga)) {
+        unsigned f = (unsigned)(ga >> 1) & (FAST_SIZE - 1);
+        fast_tt[f].g = ga;
+        fast_tt[f].h = (ULong)tt[i].h;
+    }
     return tt[i].h;
+}
+
+static int lookup_range(Addr ga, Addr *lo, Addr *hi) {
+    unsigned i = (unsigned)(ga >> 1) & (TT_SIZE - 1);
+    while (tt[i].g && tt[i].g != ga) i = (i + 1) & (TT_SIZE - 1);
+    if (!tt[i].g) return 0;
+    *lo = tt[i].lo;
+    *hi = tt[i].hi;
+    return 1;
+}
+
+/* the exit at place (a chain-me to the slow or fast entry) jumps to the
+ * translation of target from now on */
+static void chain(void *place, int fast, Addr target) {
+    if (is_special(target)) return;
+    void *h = lookup(target);
+    Addr lo, hi;
+    if (!lookup_range(target, &lo, &hi)) return;
+    void *to = fast ? (UChar *)h + LibVEX_evCheckSzB(VexArchS390X) : h;
+    LibVEX_Chain(VexArchS390X, VexEndnessBE, place, fast ? cp[1] : cp[0], to);
+    if (n_chains == cap_chains) {
+        cap_chains = cap_chains ? 2 * cap_chains : 4096;
+        chains = zv_realloc(chains, cap_chains * sizeof(*chains));
+    }
+    chains[n_chains].place = place;
+    chains[n_chains].target_lo = lo;
+    chains[n_chains].target_hi = hi;
+    chains[n_chains].to = to;
+    chains[n_chains].fast = fast;
+    n_chains++;
+    nchained++;
 }
 
 /* Forget the translations of any guest bytes in [a, a+len) (VEX asks
@@ -250,6 +308,18 @@ static void discard(Addr a, ULong len) {
         keep[n].g = tt[i].g; keep[n].lo = tt[i].lo; keep[n].hi = tt[i].hi; keep[n].h = tt[i].h;
         n++;
     }
+    for (size_t c = 0; c < n_chains;) {   /* jumps into what goes: back to chain-me exits */
+        if (chains[c].target_lo < a + len && a < chains[c].target_hi) {
+            LibVEX_UnChain(VexArchS390X, VexEndnessBE, chains[c].place, chains[c].to, chains[c].fast ? cp[1] : cp[0]);
+            chains[c] = chains[--n_chains];
+        } else
+            c++;
+    }
+    for (unsigned f = 0; f < FAST_SIZE; f++)
+        if (fast_tt[f].g) {
+            Addr lo, hi;
+            if (!lookup_range(fast_tt[f].g, &lo, &hi) || (lo < a + len && a < hi)) fast_tt[f].g = 0;
+        }
     memset(tt, 0, sizeof(tt));
     for (unsigned k = 0; k < n; k++) {
         unsigned i = (unsigned)(keep[k].g >> 1) & (TT_SIZE - 1);
@@ -735,6 +805,7 @@ static const unsigned short stop_here[4];
 static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *blocks);
 static long run_loop(unsigned long *blocks);
 static void deliver_signals(void);
+static void stack_check(void);
 static void run_atexit(void);
 static int end_status(long st, unsigned long errors);
 static volatile sig_atomic_t sig_any;   /* a signal for the guest is pending */
@@ -743,7 +814,11 @@ static long run_guest(long (*fn)(long), long arg, unsigned long *blocks) {
     return run_desc((const ULong *)(void *)fn, (ULong)arg, 0, blocks);
 }
 
-#define STACK_SIZE (1 << 20)
+/* a guest thread's stack: the main thread's 16 MB (ZVEX_STACK_MB), the
+ * others' 4 MB */
+static size_t main_stack_size = 16 << 20;
+#define THREAD_STACK_SIZE ((size_t)4 << 20)
+#define STACK_SIZE (cur->gstack_size)
 #define SIGSTACK_SIZE (256 << 10)
 #define stack (cur->gstack)
 
@@ -767,6 +842,7 @@ static long run_desc(const ULong *desc, ULong r1, ULong r2, unsigned long *block
     R.g.guest_r7 = (ULong)stop_here;
     R.g.guest_r12 = host_r12();
     R.g.guest_IA = desc[1];
+    R.fast = (ULong)fast_tt;
     R.g.host_EvC_FAILADDR = (ULong)cp[4];
     R.g.host_EvC_COUNTER = 100000;
     *blocks = 0;
@@ -802,6 +878,7 @@ static long run_loop(unsigned long *blocks) {
         }
         if (memcheck && mc_intercept()) continue;
         if (is_stub(ia)) {
+            stack_check();
             native_service();
             continue;
         }
@@ -816,12 +893,16 @@ static long run_loop(unsigned long *blocks) {
         ZVRUN(two, &R.g, lookup(ia));
         (*blocks)++;
         switch (two[0]) {
-            case TRC_SLOW: case TRC_FAST: case TRC_MISS: case VEX_TRC_JMP_BORING:
+            case TRC_SLOW: case TRC_FAST:   /* two[1]: the exit to patch */
+                chain((void *)two[1], two[0] == TRC_FAST, R.g.guest_IA);
+                break;
+            case TRC_MISS: case VEX_TRC_JMP_BORING:
             case VEX_TRC_JMP_YIELD:    /* a spin-loop hint */
             case VEX_TRC_JMP_EMWARN:   /* an emulation warning */
                 break;
             case TRC_EVC:
                 R.g.host_EvC_COUNTER = 100000;
+                stack_check();
                 if (schedtrace) zv_eprintf("zvex: [%p] running at 0x%lx\n", (void *)cur, (unsigned long)R.g.guest_IA);
                 if (nthreads && others_waiting()) {   /* their turn */
                     if (schedtrace) zv_eprintf("zvex: [%p] yields at 0x%lx\n", (void *)cur, (unsigned long)R.g.guest_IA);
@@ -902,18 +983,19 @@ static void set_ret(ULong r3) {   /* a replaced function returns r3 */
 
 static struct zv_thread *new_thread(void) {
     UChar *m = zv_alloc(sizeof(struct zv_thread) + 16);   /* (not LE's heap: see zvalloc.h) */
-    UChar *st = zv_alloc(STACK_SIZE);
+    UChar *st = zv_alloc(THREAD_STACK_SIZE);
     if (!m || !st) { zv_eprintf("zvex: no storage for a thread\n"); die(2); }
     struct zv_thread *t = (struct zv_thread *)(((Addr)m + 15) & ~(Addr)15);
     memset(t, 0, sizeof(*t));
     t->gstack = st;
+    t->gstack_size = THREAD_STACK_SIZE;
     struct zv_thread *was = cur;
     cur = t;
     make_slot(tc_alloc(4096));
     cur = was;
     t->mc.g = &t->frame.r.g;
     t->mc.stack_lo = (Addr)st;
-    t->mc.stack_hi = (Addr)st + STACK_SIZE;
+    t->mc.stack_hi = (Addr)st + THREAD_STACK_SIZE;
     return t;
 }
 
@@ -1051,7 +1133,9 @@ static void run_handler(int sig) {
     R.g.guest_IA = desc[1];
     if (schedtrace || systrace) zv_eprintf("zvex: [%p] signal %d: the guest's handler\n", (void *)cur, sig);
     unsigned long blocks;
+    cur->in_handler++;
     run_loop(&blocks);
+    cur->in_handler--;
     if (!cur->done) memcpy(&R, save, sizeof(R));   /* (an exit in the handler ends the run) */
     zv_free(save);
 }
@@ -1223,6 +1307,35 @@ static int process_calls(Addr ia) {
         }
         return 1;
     }
+    return 0;
+}
+
+/* An address the run loop must see: zvex never chains to it nor puts
+ * it in the fast table */
+/* The guest's stack pointer near the bottom of its stack: as valgrind,
+ * say so and stop, before it writes below it */
+static void stack_check(void) {
+    Addr sp = R.g.guest_r4 + 2048, lo = (Addr)stack;
+    if (cur->in_handler) return;   /* (on its signal stack) */
+    if (sp >= lo + 65536 || sp + (1 << 20) < lo) return;   /* (fine, or not the stack: R4 is something else) */
+    int pid = (int)getpid();
+    zv_eprintf("==%d==\n==%d== Stack overflow in thread %p: the guest's stack is %lu MB (ZVEX_STACK_MB sets the "
+               "main thread's)\n", pid, pid, (void *)cur, (unsigned long)(STACK_SIZE >> 20));
+    if (memcheck) mc_backtrace();
+    else zv_backtrace(&cur->mc, (Addr)stop_here + 2);
+    if (memcheck) mc_fini();
+    die(128 + SIGSEGV);
+}
+
+static int is_special(Addr ga) {
+    if (ga == (Addr)stop_here + 2 || is_stub(ga)) return 1;
+    if (memcheck && mc_is_intercept(ga)) return 1;
+    const Addr e[] = { ent_exit, ent__exit, ent_pthread_create, ent_pthread_exit, ent_signal, ent_sigaction,
+                       ent_atexit, ent_raise, ent_kill, ent_pthread_kill, ent_sigprocmask, ent_pthread_sigmask };
+    for (size_t i = 0; i < sizeof(e) / sizeof(e[0]); i++)
+        if (ga == e[i]) return 1;
+    for (int i = 0; i < S_N; i++)
+        if (ga == ent_sync[0][i] || ga == ent_sync[1][i]) return 1;
     return 0;
 }
 
@@ -1424,6 +1537,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     main_thread.is_main = 1;
+    if (getenv("ZVEX_STACK_MB")) main_stack_size = strtoul(getenv("ZVEX_STACK_MB"), NULL, 0) << 20;
+    main_thread.gstack_size = main_stack_size;
     stack = malloc(STACK_SIZE);
     make_slot(tc);
     ent_exit = ((const ULong *)(void *)exit)[1];

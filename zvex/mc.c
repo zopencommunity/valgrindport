@@ -560,6 +560,11 @@ static int le_keeps(Addr ia) {
     return 1;
 }
 
+int mc_is_intercept(Addr ia) {
+    return ia && (ia == ent_malloc || ia == ent_calloc || ia == ent_realloc || ia == ent_free || ia == ent_setspecific ||
+                  ia == ent_putenv || ia == ent_setvbuf);
+}
+
 int mc_intercept(void) {
     Addr ia = G->guest_IA;
     if (le_keeps(ia)) return 1;

@@ -379,6 +379,39 @@ Not done:
   this.
 - Tools other than memcheck and none.
 
+## Speed
+
+zvex goes from one translation to the next as valgrind's core does:
+- **Direct branches are chained.** VEX's `LibVEX_Chain` patches a
+  chain-me exit to jump to the target's translation the first time it
+  is taken.
+- **Indirect branches use a fast table.** XPLINK returns and calls
+  through descriptors look up a 65,536-entry direct-mapped table of
+  (guest address, host code), in the dispatcher (`ZVXIND`).
+- **Neither ever goes to a special address:** a replaced function, a
+  callable service, a pthread or signal call zvex handles, or the end
+  of a run (`is_special`).
+- Discarding translations, after an EXECUTE, unchains the jumps into
+  them and clears their table entries.
+
+Times on zoscan2b:
+
+| Program | zvex | zvex -m | native |
+|---|---|---|---|
+| zlib, 1 MB | 0.28 s | 1.57 s | |
+| xz -T4 | 0.35 s | 2.55 s | 0.16 s |
+| gzip | 0.09 s | 0.12 s | 0.04 s |
+| jq | 0.19 s | 0.46 s | 0.05 s |
+
+Memcheck on zlib took 3.9 s before chaining. Most of the time in
+xz -T4 under memcheck is memcheck's per-byte shadow memory.
+
+Guest stacks:
+- 16 MB for the main thread (`ZVEX_STACK_MB`), 4 MB for the others.
+- A stack pointer within 64 KB of the bottom is reported as a "Stack
+  overflow", with the stack trace, as valgrind reports it. `deep.c`
+  tests it.
+
 Next: coregrind's z/OS layer, so the tools run as valgrind's do and
 zvex's pieces become coregrind's:
 - the scheduler;

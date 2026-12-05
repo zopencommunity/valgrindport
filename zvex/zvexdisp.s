@@ -43,7 +43,9 @@ CTX_TR6  EQU   192                 thunk: R6, R7, R12, R14
 CTX_TR7  EQU   200
 CTX_TR12 EQU   208
 CTX_TR14 EQU   216
+CTX_FAST EQU   224                 -> the fast table (zvex.c)
 CTXLEN   EQU   256                 the guest state follows
+GST_IA   EQU   720                 VexGuestS390XState.guest_IA
 GST_FPC  EQU   712                 VexGuestS390XState.guest_fpc
 TRC_SLOW EQU   1001                chain me to the slow entry point
 TRC_FAST EQU   1002                chain me to the fast entry point
@@ -103,6 +105,20 @@ ZVCHFST  DS    0H
          LGHI  R0,TRC_FAST
          J     ZVPOST
 ZVXIND   DS    0H                  guest_IA holds the target
+*        The fast table: 65536 entries of guest address, host code,
+*        at (guest_IA >> 1) & 65535 (zvex.c fills it). R0-R12 are
+*        free here.
+         LG    R6,GST_IA(,R13)
+         LG    R7,CTX_FAST-CTXLEN(,R13)
+         SRLG  R8,R6,1
+         LLGHR R8,R8
+         SLLG  R8,R8,4
+         ALGR  R8,R7
+         CLG   R6,0(,R8)
+         JNE   ZVXMISS
+         LG    R1,8(,R8)
+         BR    R1
+ZVXMISS  DS    0H
          LGHI  R0,TRC_MISS
          LGHI  R1,0
          J     ZVPOST

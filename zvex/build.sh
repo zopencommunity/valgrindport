@@ -27,6 +27,7 @@ echo built client.so bugs.so
 clang $CF -o threads threads.c && echo built threads
 clang $CF -o sig sig.c && echo built sig
 clang $CF -o crash crash.c && echo built crash
+clang $CF -o deep deep.c && echo built deep
 # real programs, from zopen's libraries, if they are there
 Z=${ZOPEN_PKGINSTALL:-$HOME/zopen/usr/local/zopen}
 PROG="$CF -fvisibility=default -Dmain=zvex_main"

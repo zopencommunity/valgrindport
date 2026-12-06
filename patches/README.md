@@ -574,12 +574,35 @@ Milestone 4, done: memcheck's malloc replacement and stack traces.
   the marker is defined. `coregrind/tests/svcdef.c` reads into a heap
   and a stack buffer and uses them: 0 errors.
 
+Milestone 5, done: real programs. zopen's gzip and jq run clean under
+valgrind's own memcheck on z/OS, with the right output and no leaks
+reported: `coregrind/tests/run.sh MEMCHECK` passes 8 of 8.
+- **The leak search's roots** also cover what is not a segment: the
+  program's WSA, and the pointers only LE keeps
+  (`pthread_setspecific`'s values, `putenv`'s strings, `setvbuf`'s
+  buffers). Those three run natively when the guest calls them, with
+  the pointer recorded. Free space counts as the client's
+  (`VG_(am_is_valid_for_client)`), so the search reads it.
+- **LE's functions are matched by descriptor, entry and environment.**
+  LE's descriptors share glue code: `atexit`'s entry is also
+  `fopen`'s, and they differ by R5.
+- **`exit()`** runs the guest's `atexit` handlers translated, newest
+  first, each returning into `exit` again. Then it flushes the guest's
+  output (LE's stdio, shared with the core) and shuts the core down.
+  LE's own exit can't be let run: its termination holds latches that
+  the core's shut-down would wait for.
+- **Stack tracking** covers the guest's own stack only. LE runs code
+  on stacks of its own (around its OS-linkage routines), and memcheck
+  would make those unaddressable. z/OS uses memcheck's generic stack
+  handlers, filtered.
+- Code below 64 MB (below the line, the LPA) is translated:
+  `aspacem_minAddr` is 4 KB on z/OS. `free(NULL)` does nothing.
+
 Next, each from zvex's counterpart:
 
 | Piece | From zvex |
 |---|---|
 | what services read | write()'s buffer checked for undefined bytes (the stub found by a probe) |
-| leak roots | the WSA, LE-kept pointers, thread stacks |
 | threads | `pthread_create` and LE's sync natively, under the big lock |
 | `m_sigframe/sigframe-s390x-zos.c` | `run_handler`; signals translated |
 | EBCDIC programs | the arguments and environment in EBCDIC |

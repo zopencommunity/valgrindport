@@ -100,7 +100,7 @@ index 95473ff..a3ae909 100644
     HChar tmp[64];    // large enough
     for (i = 0; i < nbuf; i++) buf[i] = 0;
 diff --git a/coregrind/m_aspacemgr/aspacemgr-linux.c b/coregrind/m_aspacemgr/aspacemgr-linux.c
-index 4bc27fe..27f7fb5 100644
+index 4bc27fe..59f735b 100644
 --- a/coregrind/m_aspacemgr/aspacemgr-linux.c
 +++ b/coregrind/m_aspacemgr/aspacemgr-linux.c
 @@ -30,7 +30,7 @@
@@ -121,16 +121,19 @@ index 4bc27fe..27f7fb5 100644
  static UInt     VG_N_GUARDS;
  static Addr     *guardpages;
  static Int      nguardpages_used = 0;
-@@ -311,7 +311,7 @@ static Int      nguardpages_used = 0;
+@@ -311,7 +311,10 @@ static Int      nguardpages_used = 0;
  
  
  Addr VG_(clo_aspacem_minAddr)
 -#if defined(VGO_linux)
-+#if (defined(VGO_linux) || defined(VGO_zos))
++#if defined(VGO_zos)
++   = (Addr) 0x00001000; // z/OS: code runs low (below the line, the
++                        // LPA): only the PSA's page is reserved
++#elif defined(VGO_linux)
     = (Addr) 0x04000000; // 64M
  #elif defined(VGO_darwin)
  # if VG_WORDSIZE == 4
-@@ -476,7 +476,7 @@ static void show_nsegment ( Int logLevel, Int segNo, const NSegment* seg )
+@@ -476,7 +479,7 @@ static void show_nsegment ( Int logLevel, Int segNo, const NSegment* seg )
     show_len_concisely(len_buf, seg->start, seg->end);
     const char *tail = "";
  
@@ -139,7 +142,7 @@ index 4bc27fe..27f7fb5 100644
     tail = seg->hasGuardPages ? " (G)" : " (g)";
  #endif
  
-@@ -688,7 +688,7 @@ static Bool maybe_merge_nsegments ( NSegment* s1, const NSegment* s2 )
+@@ -688,7 +691,7 @@ static Bool maybe_merge_nsegments ( NSegment* s1, const NSegment* s2 )
  
        case SkFree:
           s1->end = s2->end;
@@ -148,7 +151,7 @@ index 4bc27fe..27f7fb5 100644
           s1->hasGuardPages |= s2->hasGuardPages;
  #endif
           return True;
-@@ -698,7 +698,7 @@ static Bool maybe_merge_nsegments ( NSegment* s1, const NSegment* s2 )
+@@ -698,7 +701,7 @@ static Bool maybe_merge_nsegments ( NSegment* s1, const NSegment* s2 )
               && s1->hasX == s2->hasX && s1->isCH == s2->isCH) {
              s1->end = s2->end;
              s1->hasT |= s2->hasT;
@@ -157,7 +160,7 @@ index 4bc27fe..27f7fb5 100644
              s1->hasGuardPages |= s2->hasGuardPages;
  #endif
              return True;
-@@ -713,7 +713,7 @@ static Bool maybe_merge_nsegments ( NSegment* s1, const NSegment* s2 )
+@@ -713,7 +716,7 @@ static Bool maybe_merge_nsegments ( NSegment* s1, const NSegment* s2 )
                                + ((ULong)s2->start) - ((ULong)s1->start) ) {
              s1->end = s2->end;
              s1->hasT |= s2->hasT;
@@ -166,7 +169,7 @@ index 4bc27fe..27f7fb5 100644
              s1->hasGuardPages |= s2->hasGuardPages;
  #endif
              ML_(am_dec_refcount)(s1->fnIdx);
-@@ -727,7 +727,7 @@ static Bool maybe_merge_nsegments ( NSegment* s1, const NSegment* s2 )
+@@ -727,7 +730,7 @@ static Bool maybe_merge_nsegments ( NSegment* s1, const NSegment* s2 )
        case SkResvn:
           if (s1->smode == SmFixed && s2->smode == SmFixed) {
              s1->end = s2->end;
@@ -175,7 +178,7 @@ index 4bc27fe..27f7fb5 100644
              s1->hasGuardPages |= s2->hasGuardPages;
  #endif
              return True;
-@@ -911,7 +911,7 @@ static void sync_check_mapping_callback ( Addr addr, SizeT len, UInt prot,
+@@ -911,7 +914,7 @@ static void sync_check_mapping_callback ( Addr addr, SizeT len, UInt prot,
  #endif
  
        /* Consider other reasons to not compare dev/inode */
@@ -184,7 +187,7 @@ index 4bc27fe..27f7fb5 100644
        /* bproc does some godawful hack on /dev/zero at process
           migration, which changes the name of it, and its dev & ino */
        if (filename && 0==VG_(strcmp)(filename, "/dev/zero (deleted)"))
-@@ -1098,7 +1098,7 @@ void ML_(am_do_sanity_check)( void )
+@@ -1098,7 +1101,7 @@ void ML_(am_do_sanity_check)( void )
  Bool is_guarded_segment( Int );
  Bool is_guarded_interval( Addr, Addr );
  
@@ -193,7 +196,7 @@ index 4bc27fe..27f7fb5 100644
  static void guard_page_install ( Addr addr ) {
     /* Note that this only installs guard pages into the
        guardpages array.  But it doesn't flag hasGuardPages
-@@ -1520,7 +1520,7 @@ Bool is_valid_for( UInt kinds, Addr start, SizeT len, UInt prot )
+@@ -1520,7 +1523,7 @@ Bool is_valid_for( UInt kinds, Addr start, SizeT len, UInt prot )
  {
     Int  i, iLo, iHi;
     Bool needR, needW, needX;
@@ -202,16 +205,27 @@ index 4bc27fe..27f7fb5 100644
     Bool needGuardPageCheck = False;
  #endif
  
-@@ -1553,7 +1553,7 @@ Bool is_valid_for( UInt kinds, Addr start, SizeT len, UInt prot )
+@@ -1549,11 +1552,18 @@ Bool is_valid_for( UInt kinds, Addr start, SizeT len, UInt prot )
+ 
+    for (i = iLo; i <= iHi; i++) {
+       if ( (nsegments[i].kind & kinds) != 0
++#          if defined(VGO_zos)
++           && (nsegments[i].kind == SkFree   /* (unseen: no flags) */
++               || ((needR ? nsegments[i].hasR : True)
++                   && (needW ? nsegments[i].hasW : True)
++                   && (needX ? nsegments[i].hasX : True))) ) {
++#          else
+            && (needR ? nsegments[i].hasR : True)
             && (needW ? nsegments[i].hasW : True)
             && (needX ? nsegments[i].hasX : True) ) {
++#          endif
           /* ok */
 -#if defined(VGO_linux)
 +#if (defined(VGO_linux) || defined(VGO_zos))
             if ( ( nsegments[i].hasGuardPages )
                  && (prot != VKI_PROT_NONE) ) {
                needGuardPageCheck = True;
-@@ -1564,7 +1564,7 @@ Bool is_valid_for( UInt kinds, Addr start, SizeT len, UInt prot )
+@@ -1564,7 +1574,7 @@ Bool is_valid_for( UInt kinds, Addr start, SizeT len, UInt prot )
        }
     }
  
@@ -220,7 +234,21 @@ index 4bc27fe..27f7fb5 100644
     if (needGuardPageCheck && VG_(is_guarded)(start)) {
        return False;
     }
-@@ -1719,7 +1719,7 @@ static void split_nsegment_at ( Addr a )
+@@ -1579,7 +1589,13 @@ Bool is_valid_for( UInt kinds, Addr start, SizeT len, UInt prot )
+ Bool VG_(am_is_valid_for_client)( Addr start, SizeT len, 
+                                   UInt prot )
+ {
++#  if defined(VGO_zos)
++   /* z/OS: free space is storage the core has not seen (LE's, the
++      program's, the system's): the client's, if it can be read */
++   const UInt kinds = SkFileC | SkAnonC | SkShmC | SkFree;
++#  else
+    const UInt kinds = SkFileC | SkAnonC | SkShmC;
++#  endif
+ 
+    return is_valid_for(kinds, start, len, prot);
+ }
+@@ -1719,7 +1735,7 @@ static void split_nsegment_at ( Addr a )
  
     ML_(am_inc_refcount)(nsegments[i].fnIdx);
  
@@ -229,7 +257,7 @@ index 4bc27fe..27f7fb5 100644
     nsegments[i].hasGuardPages = is_guarded_segment(i);
     nsegments[i+1].hasGuardPages = is_guarded_segment(i+1);
  #endif
-@@ -1843,7 +1843,7 @@ static void init_nsegment ( /*OUT*/NSegment* seg )
+@@ -1843,7 +1859,7 @@ static void init_nsegment ( /*OUT*/NSegment* seg )
     seg->isFF     = False;
     seg->ignore_offset = False;
  #endif
@@ -238,7 +266,7 @@ index 4bc27fe..27f7fb5 100644
     seg->hasGuardPages = False;
  #endif
  
-@@ -2176,6 +2176,21 @@ Addr VG_(am_startup) ( Addr sp_at_startup )
+@@ -2176,6 +2192,21 @@ Addr VG_(am_startup) ( Addr sp_at_startup )
     suggested_clstack_end = (Addr) 0x57ff0000 - 1; // 64kB below V's text
  #  endif
  
@@ -260,7 +288,7 @@ index 4bc27fe..27f7fb5 100644
     // --- Linux --------------------------------------------
  #else
  
-@@ -2275,7 +2290,7 @@ Addr VG_(am_startup) ( Addr sp_at_startup )
+@@ -2275,7 +2306,7 @@ Addr VG_(am_startup) ( Addr sp_at_startup )
  
     VG_(am_show_nsegments)(2, "With contents of /proc/self/maps");
  
@@ -269,7 +297,7 @@ index 4bc27fe..27f7fb5 100644
     /* With glibc upstream commit a6fbe36b7f31 and others, on x86_64,
        a new madvise(MADV_GUARD_INSTALL ... ) guard page is installed for
        each new thread. In the future, MADV_GUARD_INSTALL is likely to
-@@ -2753,7 +2768,7 @@ Bool VG_(am_notify_mprotect)( Addr start, SizeT len, UInt prot )
+@@ -2753,7 +2784,7 @@ Bool VG_(am_notify_mprotect)( Addr start, SizeT len, UInt prot )
  }
  
  /* Notifiy aspacem about madvise(MADV_GUARD_INSTALL), bug 514297 */
@@ -278,7 +306,7 @@ index 4bc27fe..27f7fb5 100644
  Bool VG_(am_notify_madv_guard)( Addr start, SizeT len, Bool install )
  {
     aspacem_assert(VG_IS_PAGE_ALIGNED(start));
-@@ -2829,7 +2844,7 @@ Bool VG_(am_notify_munmap)( Addr start, SizeT len )
+@@ -2829,7 +2860,7 @@ Bool VG_(am_notify_munmap)( Addr start, SizeT len )
     add_segment( &seg );
  
     /* Unmapping drops guard pages (if present) */
@@ -287,7 +315,7 @@ index 4bc27fe..27f7fb5 100644
        guard_pages_remove( start, len, False );
  #endif
  
-@@ -3048,6 +3063,9 @@ static SysRes am_mmap_anon_float_client ( SizeT length, Int prot, Bool isCH )
+@@ -3048,6 +3079,9 @@ static SysRes am_mmap_anon_float_client ( SizeT length, Int prot, Bool isCH )
            );
     if (sr_isError(sres))
        return sres;
@@ -297,7 +325,7 @@ index 4bc27fe..27f7fb5 100644
  
     if (sr_Res(sres) != advised) {
        /* I don't think this can happen.  It means the kernel made a
-@@ -3150,8 +3168,11 @@ SysRes VG_(am_mmap_anon_float_valgrind)( SizeT length )
+@@ -3150,8 +3184,11 @@ SysRes VG_(am_mmap_anon_float_valgrind)( SizeT length )
  #endif
     if (sr_isError(sres))
        return sres;
@@ -310,7 +338,7 @@ index 4bc27fe..27f7fb5 100644
     /* Doing the check only in linux not inner, as the below
        check can fail when the kludge above has been used. */
     if (sr_Res(sres) != advised) {
-@@ -3231,6 +3252,9 @@ static SysRes VG_(am_mmap_file_float_valgrind_flags) ( SizeT length, UInt prot,
+@@ -3231,6 +3268,9 @@ static SysRes VG_(am_mmap_file_float_valgrind_flags) ( SizeT length, UInt prot,
     /* We have been advised that the mapping is allowable at the
        specified address.  So hand it off to the kernel, and propagate
        any resulting failure immediately. */
@@ -320,7 +348,7 @@ index 4bc27fe..27f7fb5 100644
     sres = VG_(am_do_mmap_NO_NOTIFY)( 
               advised, length, prot, 
               flags,
-@@ -3238,6 +3262,9 @@ static SysRes VG_(am_mmap_file_float_valgrind_flags) ( SizeT length, UInt prot,
+@@ -3238,6 +3278,9 @@ static SysRes VG_(am_mmap_file_float_valgrind_flags) ( SizeT length, UInt prot,
            );
     if (sr_isError(sres))
        return sres;
@@ -330,7 +358,7 @@ index 4bc27fe..27f7fb5 100644
  
     if (sr_Res(sres) != advised) {
        /* I don't think this can happen.  It means the kernel made a
-@@ -3430,6 +3457,10 @@ void VG_(am_set_segment_hasT)( Addr addr )
+@@ -3430,6 +3473,10 @@ void VG_(am_set_segment_hasT)( Addr addr )
  {
     Int i = find_nsegment_idx(addr);
     SegKind kind = nsegments[i].kind;
@@ -341,7 +369,7 @@ index 4bc27fe..27f7fb5 100644
     aspacem_assert(kind == SkAnonC || kind == SkFileC || kind == SkShmC);
     nsegments[i].hasT = True;
  }
-@@ -3773,7 +3804,7 @@ Bool VG_(am_relocate_nooverlap_client)( /*OUT*/Bool* need_discard,
+@@ -3773,7 +3820,7 @@ Bool VG_(am_relocate_nooverlap_client)( /*OUT*/Bool* need_discard,
  #endif // HAVE_MREMAP
  
  
@@ -350,7 +378,7 @@ index 4bc27fe..27f7fb5 100644
  
  /*-----------------------------------------------------------------*/
  /*---                                                           ---*/
-@@ -3928,6 +3959,14 @@ static void parse_procselfmaps (
+@@ -3928,6 +3975,14 @@ static void parse_procselfmaps (
  
     foffset = ino = 0; /* keep gcc-4.1.0 happy */
  
@@ -365,7 +393,7 @@ index 4bc27fe..27f7fb5 100644
     read_procselfmaps_into_buf();
  
     aspacem_assert('\0' != procmap_buf[0] && 0 != buf_n_tot);
-@@ -4101,7 +4140,7 @@ static void parse_procselfmaps (
+@@ -4101,7 +4156,7 @@ static void parse_procselfmaps (
     if (record_gap && gapStart < Addr_MAX)
        (*record_gap) ( gapStart, Addr_MAX - gapStart + 1 );
  
@@ -374,7 +402,7 @@ index 4bc27fe..27f7fb5 100644
     // Iterate over guard pages
     for (i = 0; i<nguardpages_used; i++) {
        // Check if every guard page in V's evidence has respective
-@@ -5322,7 +5361,7 @@ Bool VG_(am_search_for_new_segment)(Addr *addr, SizeT *size, UInt *prot)
+@@ -5322,7 +5377,7 @@ Bool VG_(am_search_for_new_segment)(Addr *addr, SizeT *size, UInt *prot)
  
  /*------END-procmaps-parser-for-Solaris--------------------------*/
  
@@ -1196,10 +1224,10 @@ index de0991c..3c78dc5 100644
  
 diff --git a/coregrind/m_initimg/initimg-zos.c b/coregrind/m_initimg/initimg-zos.c
 new file mode 100644
-index 0000000..9728a30
+index 0000000..ff4edab
 --- /dev/null
 +++ b/coregrind/m_initimg/initimg-zos.c
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,332 @@
 +/*--------------------------------------------------------------------*/
 +/*--- Startup: create initial process image on z/OS                ---*/
 +/*---                                                 initimg-zos.c ---*/
@@ -1421,6 +1449,7 @@ index 0000000..9728a30
 +   }
 +   client_wsa = wsa;
 +   client_wsa_len = wsa_len;
++   VG_(zos_add_root_area)( wsa, wsa_len );   /* (the leak search's) */
 +   VG_(zos_syswrap_init)();
 +   VG_(debugLog)(1, "initimg", "%s at 0x%lx (%lu bytes), WSA 0x%lx "
 +                 "(%lu bytes), main 0x%lx, environment 0x%lx\n", exe,
@@ -2676,7 +2705,7 @@ index 2bef110..2d575e8 100644
  Bool VG_(addr_is_in_block)( Addr a, Addr start, SizeT size, SizeT rz_szB )
  {
 diff --git a/coregrind/m_scheduler/scheduler.c b/coregrind/m_scheduler/scheduler.c
-index 88f0c58..60fb4ef 100644
+index 88f0c58..7ad8bfd 100644
 --- a/coregrind/m_scheduler/scheduler.c
 +++ b/coregrind/m_scheduler/scheduler.c
 @@ -516,7 +516,7 @@ void VG_(vg_yield)(void)
@@ -2759,6 +2788,15 @@ index 88f0c58..60fb4ef 100644
  	 info->mallinfo2               = VG_(mallinfo2);
  #endif
  	 info->clo_trace_malloc        = VG_(clo_trace_malloc);
+@@ -2461,6 +2482,8 @@ void VG_(sanity_check_general) ( Bool force_expensive )
+          stack 
+             = (VgStack*)
+               VG_(get_ThreadState)(tid)->os_state.valgrind_stack_base;
++         if (stack == NULL)   /* (z/OS: the core runs on LE's stacks) */
++            continue;
+          SizeT limit
+             = 4096; // Let's say.  Checking more causes lots of L2 misses.
+ 	 remains 
 diff --git a/coregrind/m_sigframe/sigframe-common.c b/coregrind/m_sigframe/sigframe-common.c
 index 628a032..05abb91 100644
 --- a/coregrind/m_sigframe/sigframe-common.c
@@ -4371,10 +4409,10 @@ index 3342ff3..cbc3595 100644
     in_setup_to_restart
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..e8fb7bc
+index 0000000..4cc8206
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,612 @@
+@@ -0,0 +1,735 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -4415,8 +4453,10 @@ index 0000000..e8fb7bc
 +   condition code with SPM), runs the guest's instruction, and stores
 +   them back (the condition code with IPM).
 +
-+   The guest's exit()/_exit() end its run (the core's shut-down then).
-+   Its buffered output is LE's, shared with the core: flushed there. */
++   The guest's exit() runs its atexit handlers translated, then flushes
++   its output (LE's, shared) and ends the run: the core's shut-down.
++   (LE's own exit would run the handlers natively, and LE's termination
++   holds latches the shut-down would wait for.) */
 +
 +#if defined(VGO_zos)
 +
@@ -4440,6 +4480,7 @@ index 0000000..e8fb7bc
 +#include <stdio.h>    /* fflush */
 +#include <stdlib.h>   /* exit */
 +#include <unistd.h>   /* _exit */
++#include <pthread.h>
 +#include "pub_core_replacemalloc.h"
 +
 +/* VG_(zos_native_call)(entry, regs): dispatch-s390x-zos.s */
@@ -4474,8 +4515,67 @@ index 0000000..e8fb7bc
 +#define N_STUBS 2048
 +static UInt stubs[N_STUBS];   /* sorted */
 +static UInt n_stubs;
++/* LE's functions, by their descriptors: entry and environment. Some
++   share their entry (LE's glue code) and differ by environment (R5),
++   so a function is both */
 +static Addr ent_exit, ent__exit;
++static Addr env_exit, env__exit, env_malloc, env_calloc, env_realloc, env_free;
++static Addr env_setspecific, env_putenv, env_setvbuf, env_atexit;
++static Addr ent_atexit;
++/* The guest's atexit handlers (their descriptors), run translated by
++   exit() here: LE's own exit would run them natively, and LE's
++   termination holds latches the core's shut-down would wait for */
++#define N_ATEXIT 64
++static Addr atexit_fns[N_ATEXIT];
++static Int  n_atexit;
++static Bool exiting;
++static Int  exit_code;
 +static Addr ent_malloc, ent_calloc, ent_realloc, ent_free;
++static Addr ent_setspecific, ent_putenv, ent_setvbuf;
++
++/* The leak search's roots on z/OS, besides the client's segments and
++   registers: its static area (WSA), and the pointers only LE keeps
++   (pthread_setspecific's values, putenv's strings, setvbuf's buffers),
++   whose storage the search does not see */
++#define N_ROOT_AREAS 64
++static struct { Addr a; SizeT n; } root_areas[N_ROOT_AREAS];
++static UInt n_root_areas;
++#define N_KEYS 1024
++static struct { ULong key; Addr value; } tsd_values[N_KEYS];   /* (z/OS's
++                                    pthread_key_t: 8 bytes, in R1) */
++#define N_KEPT 4096
++static Addr  kept[N_KEPT];   /* (static: storage the leak search reads) */
++static UInt  n_kept;
++
++void VG_(zos_add_root_area) ( Addr a, SizeT n )
++{
++   if (n_root_areas < N_ROOT_AREAS && n) {
++      root_areas[n_root_areas].a = a;
++      root_areas[n_root_areas].n = n;
++      n_root_areas++;
++   }
++}
++
++static void keep ( Addr p )
++{
++   UInt i;
++   if (!p) return;
++   for (i = 0; i < n_kept; i++)
++      if (kept[i] == p) return;
++   if (n_kept < N_KEPT) kept[n_kept++] = p;
++}
++
++UInt VG_(zos_leak_roots) ( Addr* as, SizeT* ns, UInt max )
++{
++   UInt i, n = 0;
++   for (i = 0; i < n_root_areas && n < max; i++, n++) {
++      as[n] = root_areas[i].a;
++      ns[n] = root_areas[i].n;
++   }
++   if (n < max) { as[n] = (Addr)tsd_values; ns[n] = sizeof(tsd_values); n++; }
++   if (n < max && n_kept) { as[n] = (Addr)kept; ns[n] = n_kept * sizeof(Addr); n++; }
++   return n;
++}
 +
 +static void find_stubs ( void )
 +{
@@ -4512,16 +4612,24 @@ index 0000000..e8fb7bc
 +   find_stubs();
 +   /* (a function pointer is its descriptor's address: environment,
 +      entry) */
-+   ent_exit  = ((const ULong*)(void*)ex)[1];
-+   ent__exit = ((const ULong*)(void*)ex_)[1];
++   ent_exit  = ((const ULong*)(void*)ex)[1]; env_exit = ((const ULong*)(void*)ex)[0];
++   ent__exit = ((const ULong*)(void*)ex_)[1]; env__exit = ((const ULong*)(void*)ex_)[0];
 +   { void* (*m)(size_t) = malloc;
 +     void* (*c)(size_t, size_t) = calloc;
 +     void* (*r)(void*, size_t) = realloc;
 +     void  (*f)(void*) = free;
-+     ent_malloc  = ((const ULong*)(void*)m)[1];
-+     ent_calloc  = ((const ULong*)(void*)c)[1];
-+     ent_realloc = ((const ULong*)(void*)r)[1];
-+     ent_free    = ((const ULong*)(void*)f)[1]; }
++     ent_malloc  = ((const ULong*)(void*)m)[1]; env_malloc = ((const ULong*)(void*)m)[0];
++     ent_calloc  = ((const ULong*)(void*)c)[1]; env_calloc = ((const ULong*)(void*)c)[0];
++     ent_realloc = ((const ULong*)(void*)r)[1]; env_realloc = ((const ULong*)(void*)r)[0];
++     ent_free    = ((const ULong*)(void*)f)[1]; env_free = ((const ULong*)(void*)f)[0]; }
++   { int (*ss)(pthread_key_t, const void*) = pthread_setspecific;
++     int (*pe)(const char*) = putenv;
++     int (*sv)(FILE*, char*, int, size_t) = setvbuf;
++     ent_setspecific = ((const ULong*)(void*)ss)[1]; env_setspecific = ((const ULong*)(void*)ss)[0];
++     ent_putenv      = ((const ULong*)(void*)pe)[1]; env_putenv = ((const ULong*)(void*)pe)[0];
++     ent_setvbuf     = ((const ULong*)(void*)sv)[1]; env_setvbuf = ((const ULong*)(void*)sv)[0]; }
++   { int (*ae)(void (*)(void)) = atexit;
++     ent_atexit = ((const ULong*)(void*)ae)[1]; env_atexit = ((const ULong*)(void*)ae)[0]; }
 +   VG_(debugLog)(1, "syswrap-zos", "%u callable service stubs; exit at "
 +                 "0x%lx, _exit at 0x%lx\n", n_stubs, ent_exit, ent__exit);
 +}
@@ -4546,13 +4654,34 @@ index 0000000..e8fb7bc
 +   VexGuestS390XState* g = G(tid);
 +   ThreadState* tst = VG_(get_ThreadState)(tid);
 +   ULong regs[16 + 12];
++   Addr r5 = g->guest_r5;
++#  define AT(f) (ip == ent_##f && r5 == env_##f)
 +
-+   if (ip == ent_exit || ip == ent__exit) {
-+      Int code = (Int)g->guest_r1;
++   if (AT(atexit)) {
++      if (n_atexit < N_ATEXIT) atexit_fns[n_atexit++] = g->guest_r1;
++      g->guest_r3 = n_atexit <= N_ATEXIT ? 0 : (ULong)-1;
++      regs_written( tid, OFF(guest_r3), 8 );
++      g->guest_IA = g->guest_r7 + 2;
++      return True;
++   }
++   if (ip == ent_exit && (r5 == env_exit || exiting) && n_atexit > 0) {
++      /* the next atexit handler, translated, returning to exit() again */
++      const ULong* d = (const ULong*)atexit_fns[--n_atexit];
++      if (!exiting) { exiting = True; exit_code = (Int)g->guest_r1; }
++      g->guest_r5 = d[0];
++      g->guest_r6 = d[1];
++      g->guest_r7 = ent_exit - 2;   /* (XPLINK returns to R7+2) */
++      regs_written( tid, OFF(guest_r5), 24 );
++      g->guest_IA = d[1];
++      return True;
++   }
++   if ((ip == ent_exit && (r5 == env_exit || exiting)) || AT(_exit)) {
++      Int code = exiting ? exit_code : (Int)g->guest_r1;
 +      ThreadId t;
 +      VG_(debugLog)(1, "syswrap-zos", "%s(%d) in thread %u\n",
 +                    ip == ent_exit ? "exit" : "_exit", code, tid);
-+      fflush(NULL);   /* (the guest's output: LE's, shared) */
++      if (ip == ent_exit)   /* (not _exit's: no flush) */
++         fflush(NULL);   /* (the guest's output: LE's, shared) */
 +      for (t = 1; t < VG_N_THREADS; t++) {
 +         if (VG_(threads)[t].status == VgTs_Empty) continue;
 +         VG_(threads)[t].exitreason = VgSrc_ExitProcess;
@@ -4561,21 +4690,53 @@ index 0000000..e8fb7bc
 +      return True;
 +   }
 +   if (VG_(needs).malloc_replacement
-+       && (ip == ent_malloc || ip == ent_calloc || ip == ent_realloc
-+           || ip == ent_free)) {
++       && (AT(malloc) || AT(calloc) || AT(realloc)
++           || AT(free))) {
 +      /* the tool's (memcheck's: blocks on LE's heap, m_replacemalloc),
 +         and back to the guest's caller: XPLINK returns to R7+2 with
 +         the result in R3 */
 +      ULong r3 = 0;
-+      if (ip == ent_malloc)
++      if (AT(malloc))
 +         r3 = (ULong)VG_(tdict).tool_malloc( tid, g->guest_r1 );
-+      else if (ip == ent_calloc)
++      else if (AT(calloc))
 +         r3 = (ULong)VG_(tdict).tool_calloc( tid, g->guest_r1, g->guest_r2 );
-+      else if (ip == ent_realloc)
++      else if (AT(realloc))
 +         r3 = (ULong)VG_(tdict).tool_realloc( tid, (void*)g->guest_r1, g->guest_r2 );
-+      else
++      else if (g->guest_r1)   /* (free(NULL) does nothing) */
 +         VG_(tdict).tool_free( tid, (void*)g->guest_r1 );
 +      g->guest_r3 = r3;
++      regs_written( tid, OFF(guest_r3), 8 );
++      g->guest_IA = g->guest_r7 + 2;
++      return True;
++   }
++   if (AT(setspecific) || AT(putenv) || AT(setvbuf)) {
++      /* natively (one LE environment, and the guest's thread is the
++         core's), keeping the pointer for the leak search */
++      Long r;
++      VG_(release_BigLock)( tid, VgTs_WaitSys, "VG_(zos_service) LE" );
++      if (AT(setspecific)) {
++         pthread_key_t k;   /* (8 bytes, in R1) */
++         VG_(memcpy)( &k, &g->guest_r1, sizeof(k) );
++         r = pthread_setspecific( k, (const void*)g->guest_r2 );
++      }
++      else if (AT(putenv))
++         r = putenv( (char*)g->guest_r1 );
++      else
++         r = setvbuf( (FILE*)g->guest_r1, (char*)g->guest_r2, (int)g->guest_r3,
++                      /* (XPLINK: the 4th argument at 2200(R4)) */
++                      *(const size_t*)(g->guest_r4 + 2200) );
++      VG_(acquire_BigLock)( tid, "VG_(zos_service) LE" );
++      if (AT(setspecific)) {
++         ULong key = g->guest_r1;
++         UInt i;
++         for (i = 0; i < N_KEYS && tsd_values[i].key && tsd_values[i].key != key; i++) ;
++         if (i < N_KEYS) { tsd_values[i].key = key; tsd_values[i].value = g->guest_r2; }
++         else keep(g->guest_r2);
++      } else
++         keep( AT(putenv) ? g->guest_r1 : g->guest_r2 );
++      VG_(debugLog)(2, "syswrap-zos", "%s(0x%llx, 0x%llx): %lld\n",
++                    VG_(zos_intercept_name)(ip), g->guest_r1, g->guest_r2, r);
++      g->guest_r3 = (ULong)r;
 +      regs_written( tid, OFF(guest_r3), 8 );
 +      g->guest_IA = g->guest_r7 + 2;
 +      return True;
@@ -5551,10 +5712,10 @@ index f8a5c3a..9957cea 100644
  
  /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_syswrap.h b/coregrind/pub_core_syswrap.h
-index 0b6fa5d..95a4c4f 100644
+index 0b6fa5d..b2fba3a 100644
 --- a/coregrind/pub_core_syswrap.h
 +++ b/coregrind/pub_core_syswrap.h
-@@ -111,6 +111,19 @@ extern void fd_before_pp_Error (const Error*);
+@@ -111,6 +111,23 @@ extern void fd_before_pp_Error (const Error*);
  extern void fd_pp_Error (const Error*);
  extern UInt fd_update_extra (const Error*);
  
@@ -5567,6 +5728,10 @@ index 0b6fa5d..95a4c4f 100644
 +extern Bool VG_(zos_service)      ( ThreadId tid, Addr ip );
 +extern Bool VG_(zos_system_insn)  ( ThreadId tid );
 +extern void VG_(zos_svc)          ( ThreadId tid );
++/* The leak search's extra roots: the client's static areas and the
++   pointers LE keeps (up to max ranges, returned) */
++extern void VG_(zos_add_root_area) ( Addr a, SizeT n );
++extern UInt VG_(zos_leak_roots)    ( Addr* as, SizeT* ns, UInt max );
 +/* The name of the entry the core replaces at a (malloc...), or NULL */
 +extern const HChar* VG_(zos_intercept_name) ( Addr a );
 +#endif
@@ -6004,8 +6169,40 @@ index 0000000..31b28da
 +/*--------------------------------------------------------------------*/
 +/*--- end                                              vki-scnums-zos.h ---*/
 +/*--------------------------------------------------------------------*/
+diff --git a/memcheck/mc_leakcheck.c b/memcheck/mc_leakcheck.c
+index b0056b6..2d6f4cc 100644
+--- a/memcheck/mc_leakcheck.c
++++ b/memcheck/mc_leakcheck.c
+@@ -27,6 +27,10 @@
+ */
+ 
+ #include "pub_tool_basics.h"
++#if defined(VGO_zos)
++#include "pub_core_basics.h"
++#include "pub_core_syswrap.h"   /* VG_(zos_leak_roots) */
++#endif
+ #include "pub_tool_vki.h"
+ #include "pub_tool_aspacehl.h"
+ #include "pub_tool_aspacemgr.h"
+@@ -2033,6 +2037,16 @@ static void scan_memory_root_set(Addr searched, SizeT szB)
+                      searched, szB);
+    }
+    VG_(free)(seg_starts);
++#  if defined(VGO_zos)
++   /* z/OS: the client's static area and the pointers only LE keeps,
++      in storage that is no segment */
++   { Addr as[128]; SizeT ns[128];
++     UInt k, n = VG_(zos_leak_roots)( as, ns, 128 );
++     for (k = 0; k < n; k++)
++        lc_scan_memory(as[k], ns[k], /*is_prior_definite*/True,
++                       /*clique*/-1, /*cur_clique*/-1, searched, szB);
++   }
++#  endif
+ }
+ 
+ static MC_Mempool *find_mp_of_chunk (MC_Chunk* mc_search)
 diff --git a/memcheck/mc_main.c b/memcheck/mc_main.c
-index 8e5a22d..d620425 100644
+index 8e5a22d..396a3f1 100644
 --- a/memcheck/mc_main.c
 +++ b/memcheck/mc_main.c
 @@ -30,6 +30,11 @@
@@ -6020,7 +6217,18 @@ index 8e5a22d..d620425 100644
  #include "pub_tool_aspacemgr.h"
  #include "pub_tool_gdbserver.h"
  #include "pub_tool_poolalloc.h"
-@@ -292,6 +297,16 @@ typedef
+@@ -72,8 +77,10 @@ static void ocache_sarp_Clear_Origins ( Addr, UWord ); /* fwds */
+ 
+ #define PERF_FAST_SARP     1
+ 
++#if !defined(VGO_zos)
+ #define PERF_FAST_STACK    1
+ #define PERF_FAST_STACK2   1
++#endif
+ 
+ /* Change this to 1 to enable assertions on origin tracking cache fast
+    paths */
+@@ -292,6 +299,16 @@ typedef
  
  static SecMap sm_distinguished[3];
  
@@ -6037,7 +6245,7 @@ index 8e5a22d..d620425 100644
  static INLINE Bool is_distinguished_sm ( SecMap* sm ) {
     return sm >= &sm_distinguished[0] && sm <= &sm_distinguished[2];
  }
-@@ -601,7 +616,7 @@ static AuxMapEnt* find_or_alloc_in_auxmap ( Addr a )
+@@ -601,7 +618,7 @@ static AuxMapEnt* find_or_alloc_in_auxmap ( Addr a )
  
     nyu = (AuxMapEnt*) VG_(OSetGen_AllocNode)( auxmap_L2, sizeof(AuxMapEnt) );
     nyu->base = a;
@@ -6046,7 +6254,7 @@ index 8e5a22d..d620425 100644
     VG_(OSetGen_Insert)( auxmap_L2, nyu );
     insert_into_auxmap_L1_at( AUXMAP_L1_INSERT_IX, nyu );
     n_auxmap_L2_nodes++;
-@@ -1353,7 +1368,7 @@ void mc_LOADV_128_or_256_slow ( /*OUT*/ULong* res,
+@@ -1353,7 +1370,7 @@ void mc_LOADV_128_or_256_slow ( /*OUT*/ULong* res,
        ok |= pessim[j] != V_BITS64_DEFINED;
     tl_assert(ok);
  
@@ -6055,7 +6263,50 @@ index 8e5a22d..d620425 100644
     tl_assert(szB == 16); // s390 doesn't have > 128 bit SIMD
     /* OK if all loaded bytes are from the same page. */
     Bool alignedOK = ((a & 0xfff) <= 0x1000 - szB);
-@@ -5935,7 +5950,7 @@ static void init_shadow_memory ( void )
+@@ -3632,21 +3649,42 @@ static void VG_REGPARM(1) mc_die_mem_stack_160(Addr new_SP)
+ 
+ /*--------------- adjustment by N bytes ---------------*/
+ 
++#if defined(VGO_zos)
++/* z/OS: LE runs code on stacks of its own (around its 31-bit and OS
++   linkage routines), with R4 there; memory there is LE's, and written
++   where memcheck does not see. Only the guest's own stack is tracked
++   (z/OS has the generic handlers only: no PERF_FAST_STACK). */
++static Bool zos_client_stack ( Addr a, SizeT len )
++{
++   ThreadId tid = VG_(get_running_tid)();
++   Addr  max = VG_(thread_get_stack_max)(tid);
++   SizeT sz  = VG_(thread_get_stack_size)(tid);
++   return sz && a >= max - sz && a + len <= max;
++}
++#  define ZOS_STACK_ONLY(a, len) \
++      if (!zos_client_stack( -VG_STACK_REDZONE_SZB + (a), (len) )) return
++#else
++#  define ZOS_STACK_ONLY(a, len)
++#endif
++
+ static void mc_new_mem_stack_w_ECU ( Addr a, SizeT len, UInt ecu )
+ {
+    UInt otag = ecu | MC_OKIND_STACK;
++   ZOS_STACK_ONLY(a, len);
+    PROF_EVENT(MCPE_NEW_MEM_STACK);
+    MC_(make_mem_undefined_w_otag) ( -VG_STACK_REDZONE_SZB + a, len, otag );
+ }
+ 
+ static void mc_new_mem_stack ( Addr a, SizeT len )
+ {
++   ZOS_STACK_ONLY(a, len);
+    PROF_EVENT(MCPE_NEW_MEM_STACK);
+    make_mem_undefined ( -VG_STACK_REDZONE_SZB + a, len );
+ }
+ 
+ static void mc_die_mem_stack ( Addr a, SizeT len )
+ {
++   ZOS_STACK_ONLY(a, len);
+    PROF_EVENT(MCPE_DIE_MEM_STACK);
+    MC_(make_mem_noaccess) ( -VG_STACK_REDZONE_SZB + a, len );
+ }
+@@ -5935,7 +5973,7 @@ static void init_shadow_memory ( void )
     /* These entries gradually get overwritten as the used address
        space expands. */
     for (i = 0; i < N_PRIMARY_MAP; i++)
@@ -6064,7 +6315,7 @@ index 8e5a22d..d620425 100644
  
     /* Auxiliary primary maps */
     init_auxmap_L1_L2();
-@@ -8558,6 +8573,95 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
+@@ -8558,6 +8596,95 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
     return True;
  }
  
@@ -6160,7 +6411,7 @@ index 8e5a22d..d620425 100644
  static void mc_pre_clo_init(void)
  {
     VG_(details_name)            ("Memcheck");
-@@ -8656,6 +8760,10 @@ static void mc_pre_clo_init(void)
+@@ -8656,6 +8783,10 @@ static void mc_pre_clo_init(void)
     VG_(track_post_mem_write)      ( mc_post_mem_write );
  
     VG_(track_post_reg_write)                  ( mc_post_reg_write );

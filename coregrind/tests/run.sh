@@ -12,9 +12,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 trap 'rm -rf "$T"' EXIT
 cat "$LIB"/le.supp "$LIB"/zoslib.supp > "$T/default.supp" 2>/dev/null
 export VALGRIND_LAUNCHER=valgrind VALGRIND_LIB=$T
-check() { if eval "$2"; then echo "$1 ok"; else echo "$1 DIFFERENT"; fi; }
+check() { if eval "$2"; then echo "[ ok ] $1"; else echo "[DIFFERENT] $1"; fi; }
 cd "$T"
-for p in mcbugs svcdef; do
+for p in mcbugs svcdef threads; do
   clang -m64 -fzos-le-char-mode=ascii -D_XOPEN_SOURCE=600 -D_EXT -o $p "$here/$p.c" || exit 2
 done
 "$MC" --leak-check=full ./mcbugs > mcbugs.out 2>&1
@@ -23,6 +23,9 @@ check "mcbugs: overflow" 'grep -q "0 bytes after a block of size 40" mcbugs.out'
 check "mcbugs: leak" 'grep -q "definitely lost: 100 bytes in 1 blocks" mcbugs.out'
 "$MC" ./svcdef > svcdef.out 2>&1
 check "svcdef: clean" 'grep -q "ERROR SUMMARY: 0 errors" svcdef.out'
+"$MC" ./threads > threads.out 2>&1
+check "threads: total" 'grep -q "total 4000 values 60" threads.out'
+check "threads: 1 error" 'grep -q "ERROR SUMMARY: 1 errors" threads.out'
 if command -v gzip >/dev/null; then
   cp "$here/mcbugs.c" data.txt
   "$MC" -q "$(command -v gzip)" -c data.txt > data.gz 2> gzip.err

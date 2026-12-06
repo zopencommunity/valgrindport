@@ -109,11 +109,14 @@ m_initimg/initimg-zos.c
 m_syscall-zos.c
 m_syswrap/syswrap-zos.c
 m_syswrap/syswrap-s390x-zos.c
+m_syswrap/syswrap-s390x-zos-pthr.c
 m_main.c
 zos-todo.c
 "
 fail=0
-(cd "$V/VEX" && make -s libvex-s390x-zos.a) || exit 1
+# (the generated headers too: a fresh tree has neither)
+(cd "$V" && make -s include/vgversion.h) || exit 1
+(cd "$V/VEX" && make -s pub/libvex_guest_offsets.h libvex-s390x-zos.a) || exit 1
 cd "$V/coregrind"
 for f in $FILES; do
   o=$B/cg_$(echo $f | tr / _ | sed 's/\.c$/.o/')

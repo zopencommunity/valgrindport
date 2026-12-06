@@ -3086,10 +3086,10 @@ index b9cf0e6..9b136fb 100644
        involving checking syscall arguments. So when processing a syscall just
 diff --git a/coregrind/m_syscall-zos.c b/coregrind/m_syscall-zos.c
 new file mode 100644
-index 0000000..acdb923
+index 0000000..5f0dcca
 --- /dev/null
 +++ b/coregrind/m_syscall-zos.c
-@@ -0,0 +1,939 @@
+@@ -0,0 +1,1011 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The core's system calls on z/OS: Linux's, done with LE's.    ---*/
 +/*---                                                 m_syscall-zos.c ---*/
@@ -3395,6 +3395,11 @@ index 0000000..acdb923
 +   { VKI_SIGURG, SIGURG }, { VKI_SIGXCPU, SIGXCPU }, { VKI_SIGXFSZ, SIGXFSZ },
 +   { VKI_SIGVTALRM, SIGVTALRM }, { VKI_SIGPROF, SIGPROF },
 +   { VKI_SIGWINCH, SIGWINCH }, { VKI_SIGIO, SIGIO }, { VKI_SIGSYS, SIGSYS },
++   /* z/OS's own signals, as Linux real-time ones (SIGABND: an abend) */
++   { 40, SIGABND }, { 41, SIGIOERR }, { 42, SIGDANGER }, { 43, SIGTHSTOP },
++   { 44, SIGTHCONT }, { 45, SIGTRACE }, { 46, SIGDUMP },
++   /* VG_SIGVGKILL (the highest: 64), the core's own */
++   { 64, SIGDCE },
 +};
 +#define N_SIG_MAP (sizeof(sig_map) / sizeof(sig_map[0]))
 +
@@ -3491,7 +3496,15 @@ index 0000000..acdb923
 +   struct sigaction za, zo;
 +   int zsig = sig_to_zos((int)lsig);
 +   l_handler_t prev;
-+   if (zsig <= 0 || lsig > _VKI_NSIG) return err(VKI_EINVAL);
++   if (lsig == 0 || lsig > _VKI_NSIG) return err(VKI_EINVAL);
++   if (zsig <= 0) {
++      /* a Linux signal z/OS does not have: taken, never delivered (so
++         the core's probe of the signals goes on to the last) */
++      static struct vki_sigaction virt[_VKI_NSIG + 1];
++      if (lold) *lold = virt[lsig];
++      if (lact) virt[lsig] = *lact;
++      return VG_(mk_SysRes_Success)( 0 );
++   }
 +   prev = l_handlers[lsig];
 +   if (lact) {
 +      VG_(memset)( &za, 0, sizeof(za) );
@@ -3606,25 +3619,77 @@ index 0000000..acdb923
 +#define ZOS_MO_MAX 4096
 +static struct { Addr a; SizeT len; } zos_mo[ZOS_MO_MAX];
 +
++/* A memory object: len bytes (rounded to megabytes), above the bar */
++static void* mo_get ( SizeT len, Bool exec )
++{
++   __mopl_t mopl;
++   void* p = NULL;
++   VG_(memset)( &mopl, 0, sizeof(mopl) );
++   mopl.__moplrequestsize  = (len + 0xFFFFF) >> 20;
++   mopl.__mopldumppriority = __MO_DUMP_PRIORITY_HEAP;   /* (EINVAL without) */
++   if (exec)
++      mopl.__moplgetstorflags = __MOPL_EXECUTABLE;
++   if (__moservices( __MO_GETSTOR, sizeof(mopl), &mopl, &p ) != 0 || !p) {
++      VG_(debugLog)(1, "syscall", "z/OS mmap: __moservices %lu MB: "
++                    "errno %d\n", (unsigned long)mopl.__moplrequestsize, errno);
++      return NULL;
++   }
++   { static ULong total_mb;
++     total_mb += mopl.__moplrequestsize;
++     VG_(debugLog)(1, "syscall", "z/OS: memory object %lu MB at %p "
++                   "(%llu MB in all)\n",
++                   (unsigned long)mopl.__moplrequestsize, p, total_mb); }
++   return p;
++}
++
++/* Small anonymous maps (memcheck's 64 KB shadow maps, the core's
++   arenas' superblocks) are carved, page-aligned, from 64 MB memory
++   objects: a memory object comes in megabytes, and one each would
++   waste most of it (and reach the address space's limit, MEMLIMIT).
++   Unmapping one of them does nothing: the core seldom does it. */
++#define POOL_SIZE  ((SizeT)64 << 20)
++#define POOL_SMALL ((SizeT)1 << 20)   /* (smaller than this: pooled) */
++static UChar* pool_next;
++static UChar* pool_end;
++#define N_POOLS 1024
++static Addr pools[N_POOLS];
++static UInt n_pools;
++
++static void* pool_get ( SizeT len )
++{
++   len = (len + 4095) & ~(SizeT)4095;
++   if (!pool_next || pool_next + len > pool_end) {
++      UChar* p = mo_get( POOL_SIZE, True );
++      if (!p) return NULL;
++      pool_next = p;
++      pool_end = p + POOL_SIZE;
++      if (n_pools < N_POOLS) pools[n_pools++] = (Addr)p;
++   }
++   pool_next += len;
++   return pool_next - len;
++}
++
++static Bool in_pool ( Addr a )
++{
++   UInt i;
++   for (i = 0; i < n_pools; i++)
++      if (a >= pools[i] && a < pools[i] + POOL_SIZE) return True;
++   return False;
++}
++
 +static SysRes do_mmap ( UWord start, UWord len, UWord prot, UWord flags,
 +                        UWord fd, UWord off )
 +{
 +   void* p = NULL;
 +   int zprot = 0, zflags = 0;
++   if ((flags & VKI_MAP_ANONYMOUS) && len < POOL_SMALL) {
++      p = pool_get( len );   /* (memory objects are zeroed) */
++      return p ? VG_(mk_SysRes_Success)( (UWord)p ) : err(VKI_ENOMEM);
++   }
 +   if (flags & VKI_MAP_ANONYMOUS) {
-+      __mopl_t mopl;
 +      Int i;
-+      VG_(memset)( &mopl, 0, sizeof(mopl) );
-+      mopl.__moplrequestsize  = (len + 0xFFFFF) >> 20;
-+      mopl.__mopldumppriority = __MO_DUMP_PRIORITY_HEAP;   /* (EINVAL without) */
-+      if (prot & VKI_PROT_EXEC)
-+         mopl.__moplgetstorflags = __MOPL_EXECUTABLE;
-+      if (__moservices( __MO_GETSTOR, sizeof(mopl), &mopl, &p ) != 0 || !p) {
-+         VG_(debugLog)(1, "syscall", "z/OS mmap: __moservices %lu MB: "
-+                       "errno %d\n", (unsigned long)mopl.__moplrequestsize,
-+                       errno);
-+         return err(VKI_ENOMEM);
-+      }
++      p = mo_get( len, (prot & VKI_PROT_EXEC) != 0 );
++      if (!p) return err(VKI_ENOMEM);
 +      VG_(memset)( p, 0, len );
 +      for (i = 0; i < ZOS_MO_MAX && zos_mo[i].a; i++) ;
 +      if (i < ZOS_MO_MAX) { zos_mo[i].a = (Addr)p; zos_mo[i].len = len; }
@@ -3641,6 +3706,8 @@ index 0000000..acdb923
 +static SysRes do_munmap ( UWord start, UWord len )
 +{
 +   Int i;
++   if (len < POOL_SMALL && in_pool(start))   /* (pooled: kept) */
++      return VG_(mk_SysRes_Success)( 0 );
 +   for (i = 0; i < ZOS_MO_MAX; i++)
 +      if (zos_mo[i].a == start) {   /* a memory object: whole, or kept */
 +         void* p = (void*)start;
@@ -3958,7 +4025,12 @@ index 0000000..acdb923
 +      case __NR_getppid:    return res( getppid() );
 +      case __NR_getpgrp:    return res( getpgrp() );
 +      case __NR_getpgid:    return res( getpgid( (pid_t)a1 ) );
-+      case __NR_gettid:     return res( getpid() );   /* (threads: m_scheduler) */
++      case __NR_gettid: {   /* (a thread's own: from its pthread_t) */
++         pthread_t t = pthread_self();
++         UInt v = 0;
++         VG_(memcpy)( &v, (const UChar*)&t + sizeof(t) - 4, 4 );
++         return VG_(mk_SysRes_Success)( v & 0x7fffffff );
++      }
 +      case __NR_getuid:     return res( getuid() );
 +      case __NR_geteuid:    return res( geteuid() );
 +      case __NR_getgid:     return res( getgid() );
@@ -4407,12 +4479,41 @@ index 3342ff3..cbc3595 100644
     outside_range
        = ip < ML_(blksys_setup) || ip >= ML_(blksys_finished);
     in_setup_to_restart
+diff --git a/coregrind/m_syswrap/syswrap-s390x-zos-pthr.c b/coregrind/m_syswrap/syswrap-s390x-zos-pthr.c
+new file mode 100644
+index 0000000..4bd5ad0
+--- /dev/null
++++ b/coregrind/m_syswrap/syswrap-s390x-zos-pthr.c
+@@ -0,0 +1,23 @@
++/*--------------------------------------------------------------------*/
++/*--- LE's base pthread functions, for the core on z/OS.           ---*/
++/*---                                     syswrap-s390x-zos-pthr.c ---*/
++/*--------------------------------------------------------------------*/
++
++/* The core is built for UNIX03 threads, where some pthread names are
++   LE's _03 versions, which call the base ones. The core replaces both
++   (syswrap-s390x-zos.c), so it sees calls from either: these are the
++   base ones' descriptors (this file is built without UNIX03 threads). */
++
++#if defined(VGO_zos)
++#undef _UNIX03_THREADS
++#define _OPEN_THREADS 1
++#include <pthread.h>
++
++void* const vgModuleLocal_zos_pthread_base[8] = {
++   (void*)pthread_mutex_lock,  (void*)pthread_mutex_unlock,
++   (void*)pthread_mutex_trylock,
++   (void*)pthread_cond_wait,   (void*)pthread_cond_timedwait,
++   (void*)pthread_cond_signal, (void*)pthread_cond_broadcast,
++   (void*)pthread_join,
++};
++#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..4cc8206
+index 0000000..b43aaa1
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,735 @@
+@@ -0,0 +1,920 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -4473,6 +4574,7 @@ index 0000000..4cc8206
 +#include "pub_core_machine.h"
 +#include "pub_core_scheduler.h"
 +#include "pub_core_syswrap.h"
++#include "pub_core_stacks.h"
 +#include "pub_core_tooliface.h"
 +#include "pub_core_transtab.h"
 +#include "../m_extension/priv_extension.h"
@@ -4515,6 +4617,7 @@ index 0000000..4cc8206
 +#define N_STUBS 2048
 +static UInt stubs[N_STUBS];   /* sorted */
 +static UInt n_stubs;
++static const UInt* stub_vec;   /* the services' vector */
 +/* LE's functions, by their descriptors: entry and environment. Some
 +   share their entry (LE's glue code) and differ by environment (R5),
 +   so a function is both */
@@ -4532,6 +4635,159 @@ index 0000000..4cc8206
 +static Int  exit_code;
 +static Addr ent_malloc, ent_calloc, ent_realloc, ent_free;
 +static Addr ent_setspecific, ent_putenv, ent_setvbuf;
++
++/* ---------------------------------------------------------------------
++   Threads. pthread_create makes a thread of the core's (a thread
++   state, a stack) and starts a native thread for it, which takes the
++   big lock and runs the start routine translated; pthread_exit, or the
++   start routine's return, ends it, and the native thread returns the
++   value (so LE's pthread_join, natively, gets it). LE's pthread
++   synchronisation runs natively, with the big lock let go: translated,
++   its waits (SVC 137, POST and WAIT on its own ECBs) do not wake.
++   ------------------------------------------------------------------ */
++
++enum { S_LOCK, S_UNLOCK, S_TRYLOCK, S_WAIT, S_TIMEDWAIT, S_SIGNAL,
++       S_BROADCAST, S_JOIN, S_N };
++extern void* const vgModuleLocal_zos_pthread_base[S_N];   /* (-pthr.c) */
++static Addr ent_sync[2][S_N], env_sync[2][S_N];   /* base, UNIX03 */
++static Addr ent_pthread_create, env_pthread_create;
++static Addr ent_pthread_exit, env_pthread_exit;
++#define THREAD_STACK_SIZE ((SizeT)4 << 20)
++
++typedef struct {
++   ThreadId tid;
++   Addr     start;    /* the start routine's descriptor */
++   ULong    arg;
++   Addr     sp0;      /* its R4 at the start: back there, it returned */
++} NewThread;
++static NewThread* new_threads;   /* by thread id (VG_N_THREADS) */
++
++static void* thread_main ( void* p )
++{
++   NewThread* nt = p;
++   ThreadId tid = nt->tid;
++   ThreadState* tst = VG_(get_ThreadState)(tid);
++   VexGuestS390XState* g = &tst->arch.vex;
++   ULong r12;
++   __asm__ __volatile__( " LGR %0,12\n" : "=r"(r12) );
++   /* start(arg), XPLINK, returning to pthread_exit's entry with its
++      value in R3 */
++   g->guest_r1  = nt->arg;
++   g->guest_r4  = nt->sp0;
++   g->guest_r5  = ((const ULong*)nt->start)[0];
++   g->guest_r6  = ((const ULong*)nt->start)[1];
++   g->guest_r7  = ent_pthread_exit - 2;
++   g->guest_r12 = r12;   /* (this thread's LE anchor) */
++   g->guest_IA  = g->guest_r6;
++   return (void*)VG_(zos_run_thread)(tid);
++}
++
++static Bool pthread_calls ( ThreadId tid, Addr ip, Addr r5 )
++{
++   VexGuestS390XState* g = G(tid);
++   ThreadState* tst = VG_(get_ThreadState)(tid);
++   Int which = -1, i;
++   Long rc = 0;
++   ULong a1 = g->guest_r1, a2 = g->guest_r2, a3 = g->guest_r3;
++
++   for (i = 0; i < S_N && which < 0; i++)
++      if ((ip == ent_sync[0][i] && r5 == env_sync[0][i])
++          || (ip == ent_sync[1][i] && r5 == env_sync[1][i]))
++         which = i;
++   if (which >= 0) {
++      VG_(release_BigLock)( tid, VgTs_WaitSys, "pthread sync" );
++      switch (which) {
++         case S_LOCK:      rc = pthread_mutex_lock( (pthread_mutex_t*)a1 ); break;
++         case S_UNLOCK:    rc = pthread_mutex_unlock( (pthread_mutex_t*)a1 ); break;
++         case S_TRYLOCK:   rc = pthread_mutex_trylock( (pthread_mutex_t*)a1 ); break;
++         case S_WAIT:      rc = pthread_cond_wait( (pthread_cond_t*)a1, (pthread_mutex_t*)a2 ); break;
++         case S_TIMEDWAIT: rc = pthread_cond_timedwait( (pthread_cond_t*)a1, (pthread_mutex_t*)a2,
++                                                        (const struct timespec*)a3 ); break;
++         case S_SIGNAL:    rc = pthread_cond_signal( (pthread_cond_t*)a1 ); break;
++         case S_BROADCAST: rc = pthread_cond_broadcast( (pthread_cond_t*)a1 ); break;
++         case S_JOIN: {    /* (the thread passed by value) */
++            pthread_t t;
++            VG_(memcpy)( &t, &a1, sizeof(t) );
++            rc = pthread_join( t, (void**)a2 );
++            break;
++         }
++      }
++      VG_(acquire_BigLock)( tid, "pthread sync" );
++      if (which == S_JOIN && a2 && rc == 0)
++         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid, a2, sizeof(void*) );
++      g->guest_r3 = (ULong)rc;
++      regs_written( tid, OFF(guest_r3), 8 );
++      g->guest_IA = g->guest_r7 + 2;
++      return True;
++   }
++
++   if (ip == ent_pthread_create && r5 == env_pthread_create) {
++      /* (tid, attr, start, arg): arg is at 2200(R4) */
++      ThreadId ctid = VG_(alloc_ThreadState)();
++      ThreadState* ctst = VG_(get_ThreadState)(ctid);
++      NewThread* nt;
++      pthread_t pt;
++      SysRes sres;
++      Addr top;
++      if (ctid == VG_INVALID_THREADID) {
++         g->guest_r3 = VKI_EAGAIN;
++         regs_written( tid, OFF(guest_r3), 8 );
++         g->guest_IA = g->guest_r7 + 2;
++         return True;
++      }
++      sres = VG_(am_mmap_anon_float_client)
++                ( THREAD_STACK_SIZE, VKI_PROT_READ|VKI_PROT_WRITE );
++      if (sr_isError(sres))
++         VG_(core_panic)("z/OS: no storage for a thread's stack");
++      top = sr_Res(sres) + THREAD_STACK_SIZE;
++      ctst->client_stack_highest_byte = top - 1;
++      ctst->client_stack_szB = THREAD_STACK_SIZE;
++      ctst->os_state.stk_id = VG_(register_stack)( sr_Res(sres), top - 1 );
++      ctst->sig_mask = tst->sig_mask;
++      ctst->tmp_sig_mask = tst->sig_mask;
++      ctst->os_state.threadgroup = tst->os_state.threadgroup;
++      LibVEX_GuestS390X_initialise( &ctst->arch.vex );
++      VG_(memset)( &ctst->arch.vex_shadow1, 0, sizeof(ctst->arch.vex_shadow1) );
++      VG_(memset)( &ctst->arch.vex_shadow2, 0, sizeof(ctst->arch.vex_shadow2) );
++      VG_TRACK( pre_thread_ll_create, tid, ctid );
++      if (!new_threads)
++         new_threads = VG_(calloc)( "syswrap-zos.threads", VG_N_THREADS,
++                                    sizeof(NewThread) );
++      nt = &new_threads[ctid];
++      nt->tid = ctid;
++      nt->start = a3;
++      nt->arg = *(const ULong*)(g->guest_r4 + 2200);
++      nt->sp0 = top - 8192;   /* (R4, biased by 2048) */
++      VG_(release_BigLock)( tid, VgTs_WaitSys, "pthread_create" );
++      rc = pthread_create( &pt, (pthread_attr_t*)a2, thread_main, nt );
++      VG_(acquire_BigLock)( tid, "pthread_create" );
++      if (rc == 0) {
++         VG_(memcpy)( (void*)a1, &pt, sizeof(pt) );
++         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid, a1, sizeof(pt) );
++      } else
++         ctst->status = VgTs_Empty;
++      VG_(debugLog)(1, "syswrap-zos", "pthread_create: thread %u (%lld)\n", ctid, rc);
++      g->guest_r3 = (ULong)rc;
++      regs_written( tid, OFF(guest_r3), 8 );
++      g->guest_IA = g->guest_r7 + 2;
++      return True;
++   }
++
++   if (ip == ent_pthread_exit
++       && (r5 == env_pthread_exit || g->guest_r4 == tst->client_stack_highest_byte + 1 - 8192)) {
++      /* pthread_exit(value), or the start routine returned (to here,
++         its R4 back where it began) with the value in R3. (R5 may be
++         pthread_exit's environment either way: LE's functions share
++         one.) */
++      Bool returned = g->guest_r4 == tst->client_stack_highest_byte + 1 - 8192;
++      tst->exitreason = VgSrc_ExitThread;
++      tst->os_state.exitcode = returned ? g->guest_r3 : g->guest_r1;
++      VG_(debugLog)(1, "syswrap-zos", "thread %u ends (%s 0x%lx)\n", tid,
++                    returned ? "returned" : "pthread_exit", tst->os_state.exitcode);
++      return True;
++   }
++   return False;
++}
 +
 +/* The leak search's roots on z/OS, besides the client's segments and
 +   registers: its static area (WSA), and the pointers only LE keeps
@@ -4584,6 +4840,7 @@ index 0000000..4cc8206
 +   const UChar* csrt = (const UChar*)(Addr)*(const UInt*)((const UChar*)cvt + 544);
 +   const UInt* vec = (const UInt*)(Addr)*(const UInt*)(csrt + 24);
 +   UInt i, j;
++   stub_vec = vec;
 +   for (i = 0; i < 1500 && n_stubs < N_STUBS; i++)
 +      if (vec[i] && vec[i] < 0x80000000u)
 +         stubs[n_stubs++] = vec[i] & 0x7fffffffu;
@@ -4591,6 +4848,15 @@ index 0000000..4cc8206
 +      for (j = i; j > 0 && stubs[j - 1] > stubs[j]; j--) {
 +         UInt t = stubs[j]; stubs[j] = stubs[j - 1]; stubs[j - 1] = t;
 +      }
++}
++
++/* A stub's offset in the services' vector (for traces), or -1 */
++static Int zos_stub_offset ( Addr a )
++{
++   Int i;
++   for (i = 0; stub_vec && i < 1500; i++)
++      if ((stub_vec[i] & 0x7fffffffu) == (UInt)a) return 4 * i;
++   return -1;
 +}
 +
 +static Bool is_stub ( Addr a )
@@ -4628,6 +4894,21 @@ index 0000000..4cc8206
 +     ent_setspecific = ((const ULong*)(void*)ss)[1]; env_setspecific = ((const ULong*)(void*)ss)[0];
 +     ent_putenv      = ((const ULong*)(void*)pe)[1]; env_putenv = ((const ULong*)(void*)pe)[0];
 +     ent_setvbuf     = ((const ULong*)(void*)sv)[1]; env_setvbuf = ((const ULong*)(void*)sv)[0]; }
++   { void* const mine[S_N] = { (void*)pthread_mutex_lock, (void*)pthread_mutex_unlock,
++                               (void*)pthread_mutex_trylock, (void*)pthread_cond_wait,
++                               (void*)pthread_cond_timedwait, (void*)pthread_cond_signal,
++                               (void*)pthread_cond_broadcast, (void*)pthread_join };
++     void* pc = (void*)pthread_create;
++     void* pe = (void*)pthread_exit;
++     Int k;
++     for (k = 0; k < S_N; k++) {
++        ent_sync[0][k] = ((const ULong*)vgModuleLocal_zos_pthread_base[k])[1];
++        env_sync[0][k] = ((const ULong*)vgModuleLocal_zos_pthread_base[k])[0];
++        ent_sync[1][k] = ((const ULong*)mine[k])[1];
++        env_sync[1][k] = ((const ULong*)mine[k])[0];
++     }
++     ent_pthread_create = ((const ULong*)pc)[1]; env_pthread_create = ((const ULong*)pc)[0];
++     ent_pthread_exit   = ((const ULong*)pe)[1]; env_pthread_exit   = ((const ULong*)pe)[0]; }
 +   { int (*ae)(void (*)(void)) = atexit;
 +     ent_atexit = ((const ULong*)(void*)ae)[1]; env_atexit = ((const ULong*)(void*)ae)[0]; }
 +   VG_(debugLog)(1, "syswrap-zos", "%u callable service stubs; exit at "
@@ -4709,6 +4990,8 @@ index 0000000..4cc8206
 +      g->guest_IA = g->guest_r7 + 2;
 +      return True;
 +   }
++   if (pthread_calls( tid, ip, r5 ))
++      return True;
 +   if (AT(setspecific) || AT(putenv) || AT(setvbuf)) {
 +      /* natively (one LE environment, and the guest's thread is the
 +         core's), keeping the pointer for the leak search */
@@ -4745,7 +5028,8 @@ index 0000000..4cc8206
 +      return False;
 +
 +   VG_(memcpy)( regs, &g->guest_r0, 16 * sizeof(ULong) );
-+   VG_(debugLog)(2, "syswrap-zos", "service 0x%lx R1 0x%llx\n", ip, regs[1]);
++   VG_(debugLog)(2, "syswrap-zos", "[%u] service 0x%lx (vector +%d) R1 0x%llx "
++                 "from 0x%llx\n", tid, ip, zos_stub_offset(ip), regs[1], regs[14]);
 +   /* (it may wait: the big lock is let go meanwhile, as for a system
 +      call) */
 +   VG_TRACK( zos_native_pre, tid, regs );
@@ -4754,6 +5038,8 @@ index 0000000..4cc8206
 +   VG_(acquire_BigLock)( tid, "VG_(zos_service)" );
 +   vg_assert(tst->status == VgTs_Runnable);
 +   VG_TRACK( zos_native_post, tid );
++   VG_(debugLog)(2, "syswrap-zos", "[%u] service 0x%lx back: R15 0x%llx\n",
++                 tid, ip, regs[15]);
 +
 +   g->guest_r0  = regs[0];
 +   g->guest_r1  = regs[1];
@@ -5150,10 +5436,10 @@ index 0000000..4cc8206
 +/*--------------------------------------------------------------------*/
 diff --git a/coregrind/m_syswrap/syswrap-zos.c b/coregrind/m_syswrap/syswrap-zos.c
 new file mode 100644
-index 0000000..f3e2b51
+index 0000000..b5b4c95
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-zos.c
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,140 @@
 +/*--------------------------------------------------------------------*/
 +/*--- z/OS-specific syscalls, etc.                     syswrap-zos.c ---*/
 +/*--------------------------------------------------------------------*/
@@ -5195,6 +5481,7 @@ index 0000000..f3e2b51
 +#include "pub_core_stacks.h"
 +#include "pub_core_syswrap.h"
 +#include "pub_core_tooliface.h"
++#include "pub_core_syscall.h"
 +
 +#include "priv_types_n_macros.h"
 +#include "priv_syswrap-main.h"
@@ -5229,9 +5516,11 @@ index 0000000..f3e2b51
 +}
 +
 +/* Run a thread to its end, then what its end needs: for the last one,
-+   the core's shut-down (m_main) */
-+static void run_a_thread_NORETURN ( ThreadId tid )
++   the core's shut-down (m_main); for another, its end (the lock let
++   go), returning to its native thread, which then ends */
++Word VG_(zos_run_thread) ( ThreadId tid )
 +{
++   Word code;
 +   ThreadState* tst = VG_(get_ThreadState)(tid);
 +   VgSchedReturnCode src = thread_wrapper(tid);
 +   Int c = VG_(count_living_threads)();
@@ -5249,10 +5538,11 @@ index 0000000..f3e2b51
 +   }
 +   VG_(debugLog)(1, "syswrap-zos", "run_a_thread_NORETURN(tid=%u): "
 +                 "not last one standing\n", tid);
-+   VG_(exit_thread)(tid);
++   code = tst->os_state.exitcode;   /* (before the slot can be reused) */
++   VG_(exit_thread)(tid);   /* (lets the big lock go) */
 +   vg_assert(tst->status == VgTs_Zombie);
 +   tst->status = VgTs_Empty;
-+   VG_(core_panic)("z/OS: a thread's own end is not there yet");
++   return code;
 +}
 +
 +/* The main thread runs on the stack LE gave the core (as the core does:
@@ -5263,9 +5553,10 @@ index 0000000..f3e2b51
 +   VG_(debugLog)(1, "syswrap-zos", "entering VG_(main_thread_wrapper_NORETURN)\n");
 +   tst->os_state.valgrind_stack_base    = 0;
 +   tst->os_state.valgrind_stack_init_SP = 0;
-+   run_a_thread_NORETURN(tid);
-+   /*NOTREACHED*/
-+   vg_assert(0);
++   VG_(zos_run_thread)(tid);
++   /* (the main thread ended before others: its native thread waits
++      here for the last one, whose end is the core's shut-down) */
++   for (;;) VG_(do_syscall0)(__NR_sched_yield);
 +}
 +
 +void VG_(cleanup_thread) ( ThreadArchState* arch )
@@ -5712,10 +6003,10 @@ index f8a5c3a..9957cea 100644
  
  /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_syswrap.h b/coregrind/pub_core_syswrap.h
-index 0b6fa5d..b2fba3a 100644
+index 0b6fa5d..e3f51cc 100644
 --- a/coregrind/pub_core_syswrap.h
 +++ b/coregrind/pub_core_syswrap.h
-@@ -111,6 +111,23 @@ extern void fd_before_pp_Error (const Error*);
+@@ -111,6 +111,26 @@ extern void fd_before_pp_Error (const Error*);
  extern void fd_pp_Error (const Error*);
  extern UInt fd_update_extra (const Error*);
  
@@ -5728,6 +6019,9 @@ index 0b6fa5d..b2fba3a 100644
 +extern Bool VG_(zos_service)      ( ThreadId tid, Addr ip );
 +extern Bool VG_(zos_system_insn)  ( ThreadId tid );
 +extern void VG_(zos_svc)          ( ThreadId tid );
++/* Run a thread to its end (syswrap-zos.c); a thread's native thread
++   returns from it, the last one's is the core's shut-down */
++extern Word VG_(zos_run_thread)   ( ThreadId tid );
 +/* The leak search's extra roots: the client's static areas and the
 +   pointers LE keeps (up to max ranges, returned) */
 +extern void VG_(zos_add_root_area) ( Addr a, SizeT n );
@@ -6202,7 +6496,7 @@ index b0056b6..2d6f4cc 100644
  
  static MC_Mempool *find_mp_of_chunk (MC_Chunk* mc_search)
 diff --git a/memcheck/mc_main.c b/memcheck/mc_main.c
-index 8e5a22d..396a3f1 100644
+index 8e5a22d..a53a236 100644
 --- a/memcheck/mc_main.c
 +++ b/memcheck/mc_main.c
 @@ -30,6 +30,11 @@
@@ -6315,7 +6609,7 @@ index 8e5a22d..396a3f1 100644
  
     /* Auxiliary primary maps */
     init_auxmap_L1_L2();
-@@ -8558,6 +8596,95 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
+@@ -8558,6 +8596,100 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
     return True;
  }
  
@@ -6353,12 +6647,17 @@ index 8e5a22d..396a3f1 100644
 +         *(UChar*)(a + i) = ZOS_MARK;
 +}
 +
++/* (at most 1 MB of a block, from the pointer: a service writes from
++   where it is pointed, and marking all of a big block on every call
++   makes z/OS back all of it with real storage) */
++#define ZOS_MARK_MAX ((SizeT)1 << 20)
 +static void zos_mark_pointee ( ThreadId tid, Addr c )
 +{
 +   MC_Chunk* mc;
 +   if (!c || (c & 7)) return;
 +   mc = VG_(HT_lookup)( MC_(malloc_list), (UWord)c );
-+   if (mc) zos_mark_range( tid, mc->data, mc->szB );
++   if (mc) zos_mark_range( tid, mc->data,
++                           mc->szB < ZOS_MARK_MAX ? mc->szB : ZOS_MARK_MAX );
 +}
 +
 +static void mc_zos_native_pre ( ThreadId tid, const ULong* regs )
@@ -6411,7 +6710,7 @@ index 8e5a22d..396a3f1 100644
  static void mc_pre_clo_init(void)
  {
     VG_(details_name)            ("Memcheck");
-@@ -8656,6 +8783,10 @@ static void mc_pre_clo_init(void)
+@@ -8656,6 +8788,10 @@ static void mc_pre_clo_init(void)
     VG_(track_post_mem_write)      ( mc_post_mem_write );
  
     VG_(track_post_reg_write)                  ( mc_post_reg_write );

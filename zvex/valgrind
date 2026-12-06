@@ -11,11 +11,15 @@
 #   --error-exitcode=N             --log-file=FILE (%p: the PID)
 #   -q, --quiet                    --show-leak-kinds=..., -v (taken)
 # zvex's own: ZVEX_SYSTRACE, ZVEX_SCHEDTRACE, ZVEX_ARENA_MB.
+# --core=valgrind (or VALGRIND_CORE=valgrind): valgrind's own core and
+# memcheck instead of zvex (memcheck-s390x-zos; no signal handlers
+# yet), with all of valgrind's options.
 here=$(cd "$(dirname "$0")" && pwd)
 # zvex: beside this script (the build tree), or installed in libexec
 [ -x "$here/zvex" ] || here=$(cd "$here/../libexec/valgrind" 2>/dev/null && pwd) || here=
 [ -n "$here" ] && [ -x "$here/zvex" ] || { echo "valgrind: zvex not found" >&2; exit 1; }
 tool=memcheck
+core=${VALGRIND_CORE:-zvex}
 usage() {
   sed -n '2,/^$/s/^# \{0,1\}//p' "$0" | sed '/^$/q'
   exit "${1:-0}"
@@ -24,6 +28,7 @@ n=0
 for a in "$@"; do   # (the options, up to the program)
   case $a in
     --tool=*) tool=${a#--tool=} ;;
+    --core=*) core=${a#--core=} ;;
     --version) echo "valgrind-3.27.1 (z/OS, zvex)"; exit 0 ;;
     -h|--help) usage 0 ;;
     -*) ;;
@@ -35,7 +40,7 @@ opts=
 i=0
 while [ $i -lt $n ]; do
   case $1 in
-    --tool=*) ;;
+    --tool=*|--core=*) ;;
     *) opts="$opts
 $1" ;;
   esac
@@ -51,6 +56,13 @@ case $prog in
 esac
 IFS='
 '
+if [ "$core" = valgrind ]; then
+  [ "$tool" = memcheck ] || { echo "valgrind: --core=valgrind has memcheck only" >&2; exit 1; }
+  [ -x "$here/memcheck-s390x-zos" ] || { echo "valgrind: memcheck-s390x-zos not found" >&2; exit 1; }
+  VALGRIND_LAUNCHER=$0 VALGRIND_LIB=$here
+  export VALGRIND_LAUNCHER VALGRIND_LIB
+  exec "$here/memcheck-s390x-zos" $opts "$prog" "$@"
+fi
 case $tool in
   memcheck) exec "$here/zvex" -m $opts "$prog" "$@" ;;
   none|nulgrind) exec "$here/zvex" "$prog" "$@" ;;

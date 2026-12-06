@@ -10,9 +10,10 @@ export ZOPEN_BOOTSTRAP="./autogen.sh"
 export ZOPEN_COMP="clang"
 export ZOPEN_EXTRA_CPPFLAGS="-march=z14 -ferror-limit=0"
 export ZOPEN_EXTRA_CFLAGS="-march=z14"
-# Valgrind's core (coregrind) has no z/OS layer yet: the build is VEX
-# (configured as valgrind's) and zvex, which runs programs under VEX and
-# memcheck's instrumentation, with valgrind's command line (zvex/valgrind)
+# The build is VEX (configured as valgrind's) and zvex, which runs
+# programs under VEX and memcheck's instrumentation, with valgrind's
+# command line (zvex/valgrind); and valgrind's own core with memcheck
+# on z/OS (coregrind/build.sh: valgrind --core=valgrind)
 export ZOPEN_MAKE="zopen_vg_make"
 export ZOPEN_MAKE_OPTS=""
 export ZOPEN_MAKE_MINIMAL="yes"
@@ -23,7 +24,8 @@ export ZOPEN_CHECK_OPTS=""
 
 zopen_vg_make()
 {
-  bash ../zvex/build.sh "$PWD"
+  bash ../zvex/build.sh "$PWD" &&
+    bash ../coregrind/build.sh "$PWD" "$PWD/cgbuild"   # (valgrind's own core)
 }
 
 zopen_vg_install()
@@ -31,8 +33,10 @@ zopen_vg_install()
   d="${ZOPEN_INSTALL_DIR}"
   mkdir -p "$d/bin" "$d/libexec/valgrind" &&
     cp ../zvex/zvex ../zvex/le.supp ../zvex/zoslib.supp "$d/libexec/valgrind/" &&
+    cp cgbuild/memcheck-s390x-zos "$d/libexec/valgrind/" &&
+    cat ../zvex/le.supp ../zvex/zoslib.supp > "$d/libexec/valgrind/default.supp" &&
     cp ../zvex/valgrind "$d/bin/valgrind" &&
-    chtag -tc 819 "$d/bin/valgrind" "$d/libexec/valgrind/le.supp" "$d/libexec/valgrind/zoslib.supp" &&
+    chtag -tc 819 "$d/bin/valgrind" "$d/libexec/valgrind/le.supp" "$d/libexec/valgrind/zoslib.supp" "$d/libexec/valgrind/default.supp" &&
     chmod +x "$d/bin/valgrind"
 }
 
@@ -45,7 +49,8 @@ zopen_vg_check()
     ./zvex -m &&
     ./zvex -m --leak-check=full --dll ./bugs.so &&
     ./zvex -m ./threads &&
-    ./zvex -m --leak-check=full ./sig)
+    ./zvex -m --leak-check=full ./sig) &&
+  bash ../coregrind/tests/run.sh "$PWD/cgbuild/memcheck-s390x-zos" "$PWD/../zvex"
 }
 
 zopen_check_results()
@@ -55,13 +60,14 @@ zopen_check_results()
   chk="$1/$2_check.log"
   ok=$(grep -c " ok " "$chk")
   bad=$(grep -c "DIFFERENT" "$chk")
+  # (coregrind/tests/run.sh's 10 checks print "[ ok ]")
   # the planted bugs: bugs.so's 9 errors, threads' 1, sig's 1 leak
   grep -q "ERROR SUMMARY: 9 errors" "$chk" && ok=$((ok + 1)) || bad=$((bad + 1))
   grep -q "ERROR SUMMARY: 1 errors" "$chk" && ok=$((ok + 1)) || bad=$((bad + 1))
   echo "actualFailures:$bad"
   echo "totalTests:$((ok + bad))"
   echo "expectedFailures:0"
-  echo "expectedTotalTests:22"
+  echo "expectedTotalTests:32"
 }
 
 zopen_append_to_env()

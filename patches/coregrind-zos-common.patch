@@ -1,3 +1,16 @@
+diff --git a/callgrind/main.c b/callgrind/main.c
+index 82602c9..a3b6263 100644
+--- a/callgrind/main.c
++++ b/callgrind/main.c
+@@ -1728,7 +1728,7 @@ void collect_time (struct vki_timespec *systime, struct vki_timespec *syscputime
+       break;
+     }
+    case systime_nsec:
+-#  if defined(VGO_linux) || defined(VGO_solaris) || defined(VGO_freebsd)
++#  if defined(VGO_linux) || defined(VGO_zos) || defined(VGO_solaris) || defined(VGO_freebsd)
+       VG_(clock_gettime)(systime, VKI_CLOCK_MONOTONIC);
+       VG_(clock_gettime)(syscputime, VKI_CLOCK_THREAD_CPUTIME_ID);
+ 
 diff --git a/coregrind/m_addrinfo.c b/coregrind/m_addrinfo.c
 index 6615bbc..7218af9 100644
 --- a/coregrind/m_addrinfo.c

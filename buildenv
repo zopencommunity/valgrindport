@@ -33,7 +33,7 @@ zopen_vg_install()
   d="${ZOPEN_INSTALL_DIR}"
   mkdir -p "$d/bin" "$d/libexec/valgrind" &&
     cp ../zvex/zvex ../zvex/le.supp ../zvex/zoslib.supp "$d/libexec/valgrind/" &&
-    cp cgbuild/memcheck-s390x-zos "$d/libexec/valgrind/" &&
+    cp cgbuild/memcheck-s390x-zos cgbuild/none-s390x-zos cgbuild/massif-s390x-zos cgbuild/cachegrind-s390x-zos cgbuild/callgrind-s390x-zos "$d/libexec/valgrind/" &&
     cat ../zvex/le.supp ../zvex/zoslib.supp > "$d/libexec/valgrind/default.supp" &&
     cp ../zvex/valgrind "$d/bin/valgrind" &&
     chtag -tc 819 "$d/bin/valgrind" "$d/libexec/valgrind/le.supp" "$d/libexec/valgrind/zoslib.supp" "$d/libexec/valgrind/default.supp" &&
@@ -60,14 +60,14 @@ zopen_check_results()
   chk="$1/$2_check.log"
   ok=$(grep -c " ok " "$chk")
   bad=$(grep -c "DIFFERENT" "$chk")
-  # (coregrind/tests/run.sh's 18 checks print "[ ok ]")
+  # (coregrind/tests/run.sh's 22 checks print "[ ok ]")
   # the planted bugs: bugs.so's 9 errors, threads' 1, sig's 1 leak
   grep -q "ERROR SUMMARY: 9 errors" "$chk" && ok=$((ok + 1)) || bad=$((bad + 1))
   grep -q "ERROR SUMMARY: 1 errors" "$chk" && ok=$((ok + 1)) || bad=$((bad + 1))
   echo "actualFailures:$bad"
   echo "totalTests:$((ok + bad))"
   echo "expectedFailures:0"
-  echo "expectedTotalTests:40"
+  echo "expectedTotalTests:44"
 }
 
 zopen_append_to_env()

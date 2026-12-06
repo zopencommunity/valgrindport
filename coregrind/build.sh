@@ -128,14 +128,26 @@ for a in m_libcsetjmp-s390x-zos.s m_dispatch/dispatch-s390x-zos.s; do
   rc=0; (cd "$B" && as --SYSPARM\(AMODE64\),GOFF,LIST -o $o "$V/coregrind/$a" > $o.lst) || rc=$?
   [ $rc -le 4 ] || { echo "ASM FAIL $a"; grep -E "ASMA[0-9]+[EWS]" $o.lst | head -5; fail=1; }
 done
-cd "$V/memcheck"
-for f in mc_leakcheck.c mc_malloc_wrappers.c mc_main.c mc_main_asm.c mc_translate.c mc_machine.c mc_errors.c; do
-  clang $CF -c $f -o $B/mc_${f%.c}.o 2> $B/mc_${f%.c}.err || { echo "FAIL $f: $(grep -m1 error: $B/mc_${f%.c}.err)"; fail=1; }
-done
-cd "$B"
-clang -m64 -o memcheck-s390x-zos *.o "$V/VEX/libvex-s390x-zos.a" > link.log 2>&1 || fail=1
-# (the binder wraps long names onto the next line)
-tr -s ' \n' ' ' < link.log | grep -o 'SYMBOL [^ ]* UNRESOLVED' | awk '{print $2}' | sort -u > unresolved.txt
-echo "unresolved: $(wc -l < unresolved.txt)"
-[ $fail = 0 ] && [ -x memcheck-s390x-zos ] && echo "built $B/memcheck-s390x-zos"
+link_tool() {
+  local name=$1 dir=$2 extra=$3; shift 3
+  local objs=""
+  cd "$V/$dir"
+  for f in "$@"; do
+    local o=$B/t_${name}_${f%.c}.o
+    clang $CF $extra -c $f -o $o 2> $o.err || { echo "FAIL $dir/$f: $(grep -m1 error: $o.err)"; fail=1; }
+    objs="$objs $o"
+  done
+  cd "$B"
+  clang -m64 -o ${name}-s390x-zos cg_*.o as_*.o $objs "$V/VEX/libvex-s390x-zos.a" > link_${name}.log 2>&1 || fail=1
+  tr -s ' \n' ' ' < link_${name}.log | grep -o 'SYMBOL [^ ]* UNRESOLVED' | awk '{print $2}' | sort -u > unresolved_${name}.txt
+  local u=$(wc -l < unresolved_${name}.txt)
+  [ "$u" -eq 0 ] || echo "$name unresolved: $u"
+  [ -x ${name}-s390x-zos ] && echo "built $B/${name}-s390x-zos"
+}
+
+link_tool memcheck   memcheck   "" mc_leakcheck.c mc_malloc_wrappers.c mc_main.c mc_main_asm.c mc_translate.c mc_machine.c mc_errors.c
+link_tool none       none       "" nl_main.c
+link_tool massif     massif     "" ms_main.c
+link_tool cachegrind cachegrind "" cg_main.c cg_arch.c
+link_tool callgrind  callgrind  "-I$V/cachegrind" bb.c bbcc.c callstack.c clo.c context.c costs.c debug.c dump.c events.c fn.c jumps.c main.c sim.c threads.c
 exit $fail

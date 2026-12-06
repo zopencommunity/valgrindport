@@ -621,8 +621,8 @@ and thread tests all run clean under valgrind's own core and memcheck
   1 MB memory object each; native pre-marking caps at 1 MB per block.
 
 Milestone 7, done: service read/write checking, translated signal
-handlers, and EBCDIC programs (`coregrind/tests/run.sh MEMCHECK`:
-18 of 18; 40 of 40 in `buildenv`).
+handlers, EBCDIC programs, and the multi-tool suite
+(`coregrind/tests/run.sh MEMCHECK`: 22 of 22; 44 of 44 in `buildenv`).
 - **What services read and write** (`syswrap-s390x-zos.c`): `BPX4WRT`
   (vector `+220`) checks `write(buf)` via `VG_TRACK(pre_mem_read)`
   with `guest_IA` pointing at LE's caller (`R14`) for a clean XPLINK
@@ -642,6 +642,12 @@ handlers, and EBCDIC programs (`coregrind/tests/run.sh MEMCHECK`:
   `argv` and `envp` (passed in `R3`) are converted to IBM-1047 via
   `__atoe_l`, and `stdin`/`stdout` program CCSID is switched to `1047`
   via `fcntl(F_CONTROL_CVT)` while keeping Valgrind's log fd in ASCII.
+
+- **Multi-tool suite & launcher** (`coregrind/build.sh`, `callgrind/main.c`,
+  `zvex/valgrind`, `buildenv`): builds and installs `memcheck-s390x-zos`,
+  `none-s390x-zos`, `massif-s390x-zos`, `cachegrind-s390x-zos`, and
+  `callgrind-s390x-zos` on the shared z/OS core. `valgrind` defaults to
+  Valgrind's own core (`--core=zvex` keeps zvex available as fallback).
 
 `coregrind/zos-todo.c` names what is left (11 stubs, each a panic
 naming itself: Linux `do_syscall_for_client_WRK`, ELF/PDB debuginfo,

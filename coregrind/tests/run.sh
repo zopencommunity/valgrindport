@@ -57,3 +57,20 @@ clang -m64 -fzos-le-char-mode=ebcdic -o ebcdic "$here/ebcdic.c" || exit 2
 VG_EBC_TEST=ok "$MC" --leak-check=full ./ebcdic hello > ebcdic.out 2> ebcdic.err
 check "ebcdic: output" 'grep -q "ebcdic: argc=2 arg1=hello env=ok p=hi" ebcdic.out'
 check "ebcdic: clean" 'grep -q "ERROR SUMMARY: 0 errors" ebcdic.err'
+BDIR=$(cd "$(dirname "$MC")" && pwd)
+if [ -x "$BDIR/none-s390x-zos" ]; then
+  "$BDIR/none-s390x-zos" ./svcdef > none.out 2>&1
+  check "none: runs" 'grep -q "Nulgrind" none.out && grep -q "read 64 64" none.out'
+fi
+if [ -x "$BDIR/massif-s390x-zos" ]; then
+  "$BDIR/massif-s390x-zos" --massif-out-file=massif.out ./mcbugs > massif.err 2>&1
+  check "massif: heap profile" 'grep -q "^snapshot=" massif.out && grep -q "^mem_heap_B=[1-9]" massif.out'
+fi
+if [ -x "$BDIR/cachegrind-s390x-zos" ]; then
+  "$BDIR/cachegrind-s390x-zos" --cachegrind-out-file=cg.out ./svcdef > cg.err 2>&1
+  check "cachegrind: I refs" 'grep -q "I refs:" cg.err && [ -s cg.out ]'
+fi
+if [ -x "$BDIR/callgrind-s390x-zos" ]; then
+  "$BDIR/callgrind-s390x-zos" --callgrind-out-file=clg.out ./svcdef > clg.err 2>&1
+  check "callgrind: profile" 'grep -q "I   refs:" clg.err && grep -q "^# callgrind format" clg.out'
+fi

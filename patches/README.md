@@ -733,6 +733,24 @@ DLCB DLL leak roots, stack-trace object names, `fork()`, ESA/390
   and advances IBM Binder (`iewbndd6.so`) through `__iew_openW` and
   31-bit `BPX1` I/O (stopping only at z/OS Access-Register mode
   dataspaces, `SAC 512` + `DSPSERV`/`ALESERV`).
+- **Socket/iovec `BPX4` I/O tracking, large XPLINK-64 frames, LE
+  `flocks`, and table hardening**: added pre/post memory tracking for
+  `BPX4RW` (`pread`/`pwrite`, `vec[277]`), `BPX4RDV`/`BPX4WRV`
+  (`readv`/`writev`, `vec[134]`/`vec[145]`, LP64 `IOV64`),
+  `BPX4RCV`/`BPX4SND` (`recv`/`send`, `vec[135]`/`vec[139]`), and
+  `BPX4RFM`/`BPX4STO` (`recvfrom`/`sendto`, `vec[136]`/`vec[141]`,
+  including peer `sockaddr`); raised `VG_STACK_REDZONE_SZB` in
+  `include/pub_tool_machine.h` from `63488` to `524288` to match
+  `STMG`'s 20-bit signed displacement (`-524288..+524287`) for XPLINK-64
+  `STMG`-before-`AGFI` prologues up to 512 KB (eliminating the last
+  4 runtime errors in `git clone --no-local`'s 66 KB `recv_sideband`
+  frame); suppressed LE's internal `flockfile` (`flocks`) 8-byte lock
+  nodes in `zvex/le.supp`; replaced fixed caps on `root_areas`,
+  `tsd_values`, `kept`, and `interned_objnames` with dynamic growth
+  (`mc_leakcheck.c` root array bumped to 1024); clamped
+  `inaccessible_len` in `m_main.c` for small `--main-stacksize` and
+  rejected `--alignment > 16` cleanly in `replacemalloc_core.c`.
+  Covered by `coregrind/tests/io_bigframe.c` (32/32 in `run.sh`).
 
 `coregrind/zos-todo.c` names what is left (11 stubs, each a panic
 naming itself: Linux `do_syscall_for_client_WRK`, ELF/PDB debuginfo,

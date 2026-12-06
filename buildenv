@@ -60,14 +60,14 @@ zopen_check_results()
   chk="$1/$2_check.log"
   ok=$(grep -c " ok " "$chk")
   bad=$(grep -c "DIFFERENT" "$chk")
-  # (coregrind/tests/run.sh: 24 always-run checks, plus gzip/jq/xz when on PATH)
+  # (coregrind/tests/run.sh: 26 always-run checks, plus gzip/jq/xz when on PATH)
   # the planted bugs: bugs.so's 9 errors, threads' 1, sig's 1 leak
   grep -q "ERROR SUMMARY: 9 errors" "$chk" && ok=$((ok + 1)) || bad=$((bad + 1))
   grep -q "ERROR SUMMARY: 1 errors" "$chk" && ok=$((ok + 1)) || bad=$((bad + 1))
   echo "actualFailures:$bad"
   echo "totalTests:$((ok + bad))"
   echo "expectedFailures:0"
-  echo "expectedTotalTests:46"
+  echo "expectedTotalTests:48"
 }
 
 zopen_append_to_env()

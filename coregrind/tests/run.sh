@@ -69,6 +69,11 @@ check "realloc_sig: clean" 'grep -q "realloc_sig: sum=.* hits=2 uc=1 w=1" reallo
 clang -m64 -fzos-le-char-mode=ascii -o amode31 "$here/amode31.c" || exit 2
 "$MC" --leak-check=full ./amode31 > amode31.out 2>&1
 check "amode31: clean" 'grep -q "amode31: res=0x6688aacc" amode31.out && grep -q "ERROR SUMMARY: 0 errors" amode31.out'
+clang -m64 -fzos-le-char-mode=ascii -D_XOPEN_SOURCE=600 -o io_bigframe "$here/io_bigframe.c" || exit 2
+"$MC" --leak-check=full ./io_bigframe > io_bigframe.out 2>&1
+check "io_bigframe: clean" 'grep -q "io_bigframe: io=1 m=.* th=1" io_bigframe.out && grep -q "ERROR SUMMARY: 0 errors" io_bigframe.out'
+"$MC" ./io_bigframe uninit > io_bigframe_u.out 2>&1
+check "io_bigframe: uninit send" 'grep -q "Syscall param send(buf) points to uninitialised" io_bigframe_u.out && grep -q "ERROR SUMMARY: 1 errors" io_bigframe_u.out'
 if clang -m64 -fzos-le-char-mode=ascii -fPIC -shared -o libimpdll2.so "$here/impdll2.c" \
    && [ -s libimpdll2.x ] \
    && clang -m64 -fzos-le-char-mode=ascii -fPIC -shared -o libimpdll1.so "$here/impdll1.c" libimpdll2.x \

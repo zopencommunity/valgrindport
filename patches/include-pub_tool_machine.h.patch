@@ -1,8 +1,8 @@
 diff --git a/include/pub_tool_machine.h b/include/pub_tool_machine.h
-index b4f1895..604b9f7 100644
+index b4f1895..6b287fa 100644
 --- a/include/pub_tool_machine.h
 +++ b/include/pub_tool_machine.h
-@@ -77,6 +77,16 @@
+@@ -77,6 +77,20 @@
  #  define VG_CLREQ_SZB             10
  #  define VG_STACK_REDZONE_SZB      0  // s390 has no redzone
  
@@ -10,11 +10,15 @@ index b4f1895..604b9f7 100644
 +#  define VG_MIN_INSTR_SZB          2
 +#  define VG_MAX_INSTR_SZB          6
 +#  define VG_CLREQ_SZB             10
-+   // XPLINK's stack pointer (R4, guest_SP) is biased by 2048, and a
-+   // function stores its registers in its new frame (STMG
-+   // R4,R15,2048-DSA(R4)) before it moves R4 down: the live part of
-+   // the stack is 64 KB below R4 + 2048
-+#  define VG_STACK_REDZONE_SZB      (65536 - 2048)
++   // XPLINK-64's stack pointer (R4, guest_SP) is biased by 2048, and a
++   // function with DSA <= 512 KB stores its registers into its new frame
++   // (STMG R4,R15,2048-DSA(R4)) BEFORE moving R4 down. Because STMG uses
++   // a signed 20-bit displacement (down to -524288), clang emits
++   // STMG-before-AGFI up to 512 KB (and AGFI-before-STMG above 512 KB).
++   // Setting VG_STACK_REDZONE_SZB to 524288 keeps pre-AGFI STMG stores
++   // addressable and guarantees mc_new_mem_stack(-524288 + new_SP, DSA)
++   // ends at or below the saved-register area so it never clobbers STMG.
++#  define VG_STACK_REDZONE_SZB      524288
 +
  #elif defined(VGP_mips32_linux)
  #  define VG_MIN_INSTR_SZB          4

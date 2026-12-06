@@ -2397,7 +2397,7 @@ index 15227ef..0511734 100644
        || defined(VGP_x86_solaris) || defined(VGP_amd64_solaris) \
        || defined(VGP_nanomips_linux) || defined(VGP_riscv64_linux)
 diff --git a/coregrind/m_main.c b/coregrind/m_main.c
-index 9a6bf04..efdc363 100644
+index 9a6bf04..3b35713 100644
 --- a/coregrind/m_main.c
 +++ b/coregrind/m_main.c
 @@ -124,7 +124,7 @@ static void usage_NORETURN ( int need_help )
@@ -2554,7 +2554,19 @@ index 9a6bf04..efdc363 100644
  
     if (VG_(clo_xml)) {
        HChar buf[50];    // large enough
-@@ -2123,6 +2133,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+@@ -2112,7 +2122,11 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+ 	  to be on the safe side. */
+        inaccessible_len = the_iifii.initial_client_SP - VG_STACK_REDZONE_SZB
+                           - seg->start;
++#      if defined(VGO_zos)
++       if (inaccessible_len < 0) inaccessible_len = 0;
++#      else
+        vg_assert(inaccessible_len >= 0);
++#      endif
+        if (inaccessible_len > 0)
+           VG_TRACK( die_mem_stack,
+                     seg->start,
+@@ -2123,6 +2137,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
       }
  
       /* Also the assembly helpers. */
@@ -2562,7 +2574,7 @@ index 9a6bf04..efdc363 100644
       VG_TRACK( new_mem_startup,
                 (Addr)&VG_(trampoline_stuff_start),
                 (Addr)&VG_(trampoline_stuff_end)
-@@ -2131,6 +2142,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+@@ -2131,6 +2146,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
                 False, /* writable? */
                 True   /* executable? */,
                 0 /* di_handle: no associated debug info */ );
@@ -2570,7 +2582,7 @@ index 9a6bf04..efdc363 100644
  
  #if defined(VGO_darwin)
       VG_(mach_record_system_memory)();
-@@ -2463,7 +2475,7 @@ void shutdown_actions_NORETURN( ThreadId tid,
+@@ -2463,7 +2479,7 @@ void shutdown_actions_NORETURN( ThreadId tid,
  */
  static void final_tidyup(ThreadId tid)
  {
@@ -2579,7 +2591,7 @@ index 9a6bf04..efdc363 100644
     Addr freeres_wrapper = VG_(client_freeres_wrapper);
  
     vg_assert(VG_(is_running_thread)(tid));
-@@ -2936,7 +2948,7 @@ asm("\n"
+@@ -2936,7 +2952,7 @@ asm("\n"
      "\tnop\n"
      "\ttrap\n"
  );
@@ -2588,7 +2600,7 @@ index 9a6bf04..efdc363 100644
  /*
      This is the canonical entry point, usually the first thing in the text
      segment. Most registers' values are unspecified, except for:
-@@ -3227,6 +3239,44 @@ void _start_in_C_linux ( UWord* pArgc )
+@@ -3227,6 +3243,44 @@ void _start_in_C_linux ( UWord* pArgc )
  }
  
  
@@ -2739,7 +2751,7 @@ index 0c43731..b54afc7 100644
        // added in rsponse to BZ 327943
        add_hardwired_spec("ld64.so.1", "index",
 diff --git a/coregrind/m_replacemalloc/replacemalloc_core.c b/coregrind/m_replacemalloc/replacemalloc_core.c
-index 2bef110..2d575e8 100644
+index 2bef110..df251fe 100644
 --- a/coregrind/m_replacemalloc/replacemalloc_core.c
 +++ b/coregrind/m_replacemalloc/replacemalloc_core.c
 @@ -34,6 +34,7 @@
@@ -2759,7 +2771,29 @@ index 2bef110..2d575e8 100644
  Bool   VG_(clo_realloc_zero_bytes_frees) = True;
  #else
  Bool   VG_(clo_realloc_zero_bytes_frees) = False;
-@@ -98,6 +99,45 @@ SizeT VG_(malloc_effective_client_redzone_size)(void)
+@@ -59,13 +60,18 @@ UInt VG_(clo_alignment)     = VG_MIN_MALLOC_SZB;
+ Bool VG_(replacement_malloc_process_cmd_line_option)(const HChar* arg)
+ {
+    if VG_INT_CLO(arg, "--alignment", VG_(clo_alignment)) {
++#     if defined(VGO_zos)
++      const UInt max_align = 16;
++#     else
++      const UInt max_align = 4096;
++#     endif
+       if (VG_(clo_alignment) < VG_MIN_MALLOC_SZB ||
+-          VG_(clo_alignment) > 4096 ||
++          VG_(clo_alignment) > max_align ||
+           VG_(log2)( VG_(clo_alignment) ) == -1 /* not a power of 2 */)
+       {
+          VG_(fmsg_bad_option)(arg,
+-            "Alignment must be a power of 2 in the range %d..4096.\n",
+-            VG_MIN_MALLOC_SZB);
++            "Alignment must be a power of 2 in the range %d..%u.\n",
++            VG_MIN_MALLOC_SZB, max_align);
+       }
+    }
+    else if VG_XACT_CLO(arg, "--xtree-memory=none",
+@@ -98,6 +104,45 @@ SizeT VG_(malloc_effective_client_redzone_size)(void)
  /*--- Useful functions                                     ---*/
  /*------------------------------------------------------------*/
  
@@ -2805,7 +2839,7 @@ index 2bef110..2d575e8 100644
  void* VG_(cli_malloc) ( SizeT align, SizeT nbytes )
  {
     // 'align' should be valid (ie. big enough and a power of two) by now.
-@@ -126,6 +166,7 @@ SizeT VG_(cli_malloc_usable_size) ( void* p )
+@@ -126,6 +171,7 @@ SizeT VG_(cli_malloc_usable_size) ( void* p )
  {
     return VG_(arena_malloc_usable_size)(VG_AR_CLIENT, p);
  }
@@ -4992,10 +5026,10 @@ index 0000000..4bd5ad0
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..b220b6c
+index 0000000..d8a2c3f
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,1592 @@
+@@ -0,0 +1,1764 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -5106,6 +5140,9 @@ index 0000000..b220b6c
 +static UInt n_stubs;
 +static const UInt* stub_vec;   /* the services' vector */
 +static Addr stub_read, stub_write, stub_fork, stub_rw;   /* BPX4RED (+176), BPX4WRT (+220), BPX4FRK (+240), BPX4RW (+1108) */
++static Addr stub_readv, stub_writev;                     /* BPX4RDV (+536), BPX4WRV (+580) */
++static Addr stub_recv, stub_send;                        /* BPX4RCV (+540), BPX4SND (+556) */
++static Addr stub_recvfrom, stub_sendto;                  /* BPX4RFM (+544), BPX4STO (+564) */
 +/* VG_(zos_in_amode31) is declared in pub_core_syswrap.h */
 +static UInt native_insn ( ThreadId tid, const UChar* insn, Int len );
 +/* LE's functions, by their descriptors: entry and environment. Some
@@ -5445,24 +5482,28 @@ index 0000000..b220b6c
 +   registers: its static area (WSA), and the pointers only LE keeps
 +   (pthread_setspecific's values, putenv's strings, setvbuf's buffers),
 +   whose storage the search does not see */
-+#define N_ROOT_AREAS 64
-+static struct { Addr a; SizeT n; } root_areas[N_ROOT_AREAS];
-+static UInt n_root_areas;
++typedef struct { Addr a; SizeT n; } ZosRootArea;
++static ZosRootArea* root_areas;
++static UInt n_root_areas, cap_root_areas;
 +static Addr client_dlcb;         /* client's LE DLCB (head of client DLLs) */
-+#define N_KEYS 1024
-+static struct { ULong key; Addr value; } tsd_values[N_KEYS];   /* (z/OS's
-+                                    pthread_key_t: 8 bytes, in R1) */
-+#define N_KEPT 4096
-+static Addr  kept[N_KEPT];   /* (static: storage the leak search reads) */
-+static UInt  n_kept;
++typedef struct { ULong key; Addr value; } ZosTsdEntry;   /* (z/OS's pthread_key_t: 8 bytes, in R1) */
++static ZosTsdEntry* tsd_values;
++static UInt n_tsd_values, cap_tsd_values;
++static Addr* kept;               /* (heap-backed: storage the leak search reads) */
++static UInt  n_kept, cap_kept;
 +
 +void VG_(zos_add_root_area) ( Addr a, SizeT n )
 +{
-+   if (n_root_areas < N_ROOT_AREAS && n) {
-+      root_areas[n_root_areas].a = a;
-+      root_areas[n_root_areas].n = n;
-+      n_root_areas++;
++   if (!n) return;
++   if (n_root_areas == cap_root_areas) {
++      UInt ncap = cap_root_areas ? cap_root_areas * 2 : 64;
++      root_areas = VG_(realloc)( "syswrap-zos.roots", root_areas,
++                                 ncap * sizeof(*root_areas) );
++      cap_root_areas = ncap;
 +   }
++   root_areas[n_root_areas].a = a;
++   root_areas[n_root_areas].n = n;
++   n_root_areas++;
 +}
 +
 +void VG_(zos_set_client_dlcb) ( Addr dlcb )
@@ -5544,7 +5585,12 @@ index 0000000..b220b6c
 +   if (!p) return;
 +   for (i = 0; i < n_kept; i++)
 +      if (kept[i] == p) return;
-+   if (n_kept < N_KEPT) kept[n_kept++] = p;
++   if (n_kept == cap_kept) {
++      UInt ncap = cap_kept ? cap_kept * 2 : 256;
++      kept = VG_(realloc)( "syswrap-zos.kept", kept, ncap * sizeof(*kept) );
++      cap_kept = ncap;
++   }
++   kept[n_kept++] = p;
 +}
 +
 +UInt VG_(zos_leak_roots) ( Addr* as, SizeT* ns, UInt max )
@@ -5554,8 +5600,16 @@ index 0000000..b220b6c
 +      as[n] = root_areas[i].a;
 +      ns[n] = root_areas[i].n;
 +   }
-+   if (n < max) { as[n] = (Addr)tsd_values; ns[n] = sizeof(tsd_values); n++; }
-+   if (n < max && n_kept) { as[n] = (Addr)kept; ns[n] = n_kept * sizeof(Addr); n++; }
++   if (n < max && n_tsd_values) {
++      as[n] = (Addr)tsd_values;
++      ns[n] = n_tsd_values * sizeof(*tsd_values);
++      n++;
++   }
++   if (n < max && n_kept) {
++      as[n] = (Addr)kept;
++      ns[n] = n_kept * sizeof(*kept);
++      n++;
++   }
 +
 +   /* Walk LE's live DLCB chain starting at the client's main DLCB so
 +      all implicitly-linked and runtime-dlopen'd client DLL WSAs are
@@ -5564,7 +5618,7 @@ index 0000000..b220b6c
 +   if (client_dlcb) {
 +      Addr cur_a = client_dlcb;
 +      UInt steps = 0;
-+      while (cur_a && steps++ < 512 && n < max) {
++      while (cur_a && steps++ < 1024 && n < max) {
 +         const ULong* b;
 +         Addr wsa;
 +         SizeT len;
@@ -5639,9 +5693,8 @@ index 0000000..b220b6c
 +
 +/* Append-only interned string table so pointers returned by VG_(zos_objname)
 +   remain permanently valid (never overwritten in place). */
-+#define N_INTERN_OBJNAMES 512
-+static HChar* interned_objnames[N_INTERN_OBJNAMES];
-+static UInt   n_interned_objnames;
++static HChar** interned_objnames;
++static UInt    n_interned_objnames, cap_interned_objnames;
 +
 +static const HChar* intern_objname ( const HChar* s )
 +{
@@ -5649,12 +5702,18 @@ index 0000000..b220b6c
 +   for (i = 0; i < n_interned_objnames; i++)
 +      if (VG_(strcmp)( interned_objnames[i], s ) == 0)
 +         return interned_objnames[i];
-+   if (n_interned_objnames < N_INTERN_OBJNAMES) {
++   if (n_interned_objnames == cap_interned_objnames) {
++      UInt ncap = cap_interned_objnames ? cap_interned_objnames * 2 : 64;
++      interned_objnames = VG_(realloc)( "syswrap-zos.objnames",
++                                        interned_objnames,
++                                        ncap * sizeof(*interned_objnames) );
++      cap_interned_objnames = ncap;
++   }
++   {
 +      HChar* copy = VG_(strdup)( "syswrap.objname", s );
 +      interned_objnames[n_interned_objnames++] = copy;
 +      return copy;
 +   }
-+   return NULL;
 +}
 +
 +static Bool looks_ascii_path ( const UChar* p, UInt n )
@@ -5716,10 +5775,16 @@ index 0000000..b220b6c
 +   const UInt* vec = (const UInt*)(Addr)*(const UInt*)(csrt + 24);
 +   UInt i, j;
 +   stub_vec = vec;
-+   stub_read  = (Addr)(vec[44] & 0x7fffffffu);
-+   stub_write = (Addr)(vec[55] & 0x7fffffffu);
-+   stub_fork  = (Addr)(vec[60] & 0x7fffffffu);
-+   stub_rw    = (Addr)(vec[277] & 0x7fffffffu);
++   stub_read     = (Addr)(vec[44]  & 0x7fffffffu);
++   stub_write    = (Addr)(vec[55]  & 0x7fffffffu);
++   stub_fork     = (Addr)(vec[60]  & 0x7fffffffu);
++   stub_readv    = (Addr)(vec[134] & 0x7fffffffu);
++   stub_recv     = (Addr)(vec[135] & 0x7fffffffu);
++   stub_recvfrom = (Addr)(vec[136] & 0x7fffffffu);
++   stub_send     = (Addr)(vec[139] & 0x7fffffffu);
++   stub_sendto   = (Addr)(vec[141] & 0x7fffffffu);
++   stub_writev   = (Addr)(vec[145] & 0x7fffffffu);
++   stub_rw       = (Addr)(vec[277] & 0x7fffffffu);
 +   for (i = 0; i < 1500 && n_stubs < N_STUBS; i++)
 +      if (vec[i] && vec[i] < 0x80000000u)
 +         stubs[n_stubs++] = vec[i] & 0x7fffffffu;
@@ -5919,9 +5984,20 @@ index 0000000..b220b6c
 +      if (AT(setspecific)) {
 +         ULong key = g->guest_r1;
 +         UInt i;
-+         for (i = 0; i < N_KEYS && tsd_values[i].key && tsd_values[i].key != key; i++) ;
-+         if (i < N_KEYS) { tsd_values[i].key = key; tsd_values[i].value = g->guest_r2; }
-+         else keep(g->guest_r2);
++         for (i = 0; i < n_tsd_values && tsd_values[i].key != key; i++) ;
++         if (i == n_tsd_values) {
++            if (n_tsd_values == cap_tsd_values) {
++               UInt ncap = cap_tsd_values ? cap_tsd_values * 2 : 128;
++               tsd_values = VG_(realloc)( "syswrap-zos.tsd", tsd_values,
++                                          ncap * sizeof(*tsd_values) );
++               cap_tsd_values = ncap;
++            }
++            tsd_values[n_tsd_values].key   = key;
++            tsd_values[n_tsd_values].value = g->guest_r2;
++            n_tsd_values++;
++         } else {
++            tsd_values[i].value = g->guest_r2;
++         }
 +      } else
 +         keep( AT(putenv) ? g->guest_r1 : g->guest_r2 );
 +      VG_(debugLog)(2, "syswrap-zos", "%s(0x%llx, 0x%llx): %lld\n",
@@ -5953,6 +6029,11 @@ index 0000000..b220b6c
 +      Addr rw_buf = 0;
 +      Int  rw_cnt = 0;
 +      const Int* rw_gotp = NULL;
++      Addr rdv_iov = 0;
++      Int  rdv_cnt = 0;
++      Addr rfm_sa  = 0;
++      Int  rfm_salen = 0;
++      const Int* rfm_salenp = NULL;
 +      if ((ip == stub_write || ip == stub_read)
 +          && VG_(zos_readable)(regs[1], 5 * sizeof(ULong))) {
 +         const ULong* pl = (const ULong*)regs[1];
@@ -6014,6 +6095,108 @@ index 0000000..b220b6c
 +               }
 +            }
 +         }
++      } else if ((ip == stub_recv || ip == stub_send)
++                 && VG_(zos_readable)(regs[1], 6 * sizeof(ULong))) {
++         /* BPX4RCV/BPX4SND (recv/send): pl[1] -> Int len, pl[2] = buf,
++            pl[5] -> Int retval */
++         const ULong* pl = (const ULong*)regs[1];
++         if (VG_(zos_readable)(pl[1], sizeof(Int)) && pl[2]) {
++            Int  cnt = *(const Int*)pl[1];
++            Addr buf = (Addr)pl[2];
++            if (cnt > 0 && cnt <= (1 << 24)) {
++               if (ip == stub_recv && VG_(zos_readable)(pl[5], sizeof(Int))) {
++                  rw_buf  = buf;
++                  rw_cnt  = cnt;
++                  rw_gotp = (const Int*)pl[5];
++               }
++               g->guest_IA = g->guest_r14;
++               if (ip == stub_send)
++                  VG_TRACK( pre_mem_read, Vg_CoreSysCall, tid,
++                            "send(buf)", buf, (SizeT)cnt );
++               else
++                  VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                            "recv(buf)", buf, (SizeT)cnt );
++               g->guest_IA = ip;
++            }
++         }
++      } else if ((ip == stub_recvfrom || ip == stub_sendto)
++                 && VG_(zos_readable)(regs[1], 8 * sizeof(ULong))) {
++         /* BPX4RFM/BPX4STO (recvfrom/sendto): pl[1] -> Int len, pl[2] = buf,
++            pl[5] -> Int salen, pl[6] = sockaddr, pl[7] -> Int retval */
++         const ULong* pl = (const ULong*)regs[1];
++         g->guest_IA = g->guest_r14;
++         if (VG_(zos_readable)(pl[1], sizeof(Int)) && pl[2]) {
++            Int  cnt = *(const Int*)pl[1];
++            Addr buf = (Addr)pl[2];
++            if (cnt > 0 && cnt <= (1 << 24)) {
++               if (ip == stub_recvfrom && VG_(zos_readable)(pl[7], sizeof(Int))) {
++                  rw_buf  = buf;
++                  rw_cnt  = cnt;
++                  rw_gotp = (const Int*)pl[7];
++               }
++               if (ip == stub_sendto)
++                  VG_TRACK( pre_mem_read, Vg_CoreSysCall, tid,
++                            "sendto(buf)", buf, (SizeT)cnt );
++               else
++                  VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                            "recvfrom(buf)", buf, (SizeT)cnt );
++            }
++         }
++         if (VG_(zos_readable)(pl[5], sizeof(Int)) && pl[6]) {
++            Int salen = *(const Int*)pl[5];
++            if (salen > 0 && salen <= 4096) {
++               if (ip == stub_sendto) {
++                  VG_TRACK( pre_mem_read, Vg_CoreSysCall, tid,
++                            "sendto(addr)", (Addr)pl[6], (SizeT)salen );
++               } else {
++                  VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                            "recvfrom(addr)", (Addr)pl[6], (SizeT)salen );
++                  rfm_sa     = (Addr)pl[6];
++                  rfm_salen  = salen;
++                  rfm_salenp = (const Int*)pl[5];
++                  if (!rw_gotp && VG_(zos_readable)(pl[7], sizeof(Int)))
++                     rw_gotp = (const Int*)pl[7];
++               }
++            }
++         }
++         g->guest_IA = ip;
++      } else if ((ip == stub_readv || ip == stub_writev)
++                 && VG_(zos_readable)(regs[1], 6 * sizeof(ULong))) {
++         /* BPX4RDV/BPX4WRV (readv/writev): pl[1] -> Int iovcnt,
++            pl[2] = IOV64[] ({ ULong iov_base; ULong iov_len; }),
++            pl[5] -> Int retval */
++         const ULong* pl = (const ULong*)regs[1];
++         if (VG_(zos_readable)(pl[1], sizeof(Int)) && pl[2]) {
++            Int  iovcnt = *(const Int*)pl[1];
++            Addr iov    = (Addr)pl[2];
++            if (iovcnt > 0 && iovcnt <= 1024
++                && VG_(zos_readable)(iov, (SizeT)iovcnt * 16)) {
++               const ULong* vecs = (const ULong*)iov;
++               Int k;
++               g->guest_IA = g->guest_r14;
++               VG_TRACK( pre_mem_read, Vg_CoreSysCall, tid,
++                         ip == stub_writev ? "writev(vector)" : "readv(vector)",
++                         iov, (SizeT)iovcnt * 16 );
++               for (k = 0; k < iovcnt; k++) {
++                  Addr  b    = (Addr)vecs[2 * k];
++                  SizeT blen = (SizeT)vecs[2 * k + 1];
++                  if (b && blen > 0 && blen <= (1UL << 24)) {
++                     if (ip == stub_writev)
++                        VG_TRACK( pre_mem_read, Vg_CoreSysCall, tid,
++                                  "writev(vector[...])", b, blen );
++                     else
++                        VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                                  "readv(vector[...])", b, blen );
++                  }
++               }
++               g->guest_IA = ip;
++               if (ip == stub_readv && VG_(zos_readable)(pl[5], sizeof(Int))) {
++                  rdv_iov = iov;
++                  rdv_cnt = iovcnt;
++                  rw_gotp = (const Int*)pl[5];
++               }
++            }
++         }
 +      }
 +      /* (a blocking service releases the big lock; fork() keeps it so
 +         sched_fork_cleanup can safely re-init the child's BigLock pipe
@@ -6059,11 +6242,34 @@ index 0000000..b220b6c
 +         vg_assert(tst->status == VgTs_Runnable);
 +         VG_TRACK( zos_native_post, tid );
 +      }
-+      if (rw_gotp && *rw_gotp > 0) {
++      if (rw_gotp && *rw_gotp >= 0) {
 +         Int got = *rw_gotp;
-+         if (got > rw_cnt) got = rw_cnt;
-+         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
-+                   rw_buf, (SizeT)got );
++         if (rw_buf && got > 0) {
++            if (got > rw_cnt) got = rw_cnt;
++            VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
++                      rw_buf, (SizeT)got );
++         }
++         if (rfm_sa && rfm_salenp) {
++            Int outlen = *rfm_salenp;
++            if (outlen > 0) {
++               if (outlen > rfm_salen) outlen = rfm_salen;
++               VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
++                         rfm_sa, (SizeT)outlen );
++            }
++         }
++         if (rdv_iov && got > 0) {
++            SizeT rem = (SizeT)got;
++            const ULong* vecs = (const ULong*)rdv_iov;
++            Int k;
++            for (k = 0; k < rdv_cnt && rem > 0; k++) {
++               Addr  b    = (Addr)vecs[2 * k];
++               SizeT blen = (SizeT)vecs[2 * k + 1];
++               SizeT n    = blen < rem ? blen : rem;
++               if (b && n)
++                  VG_TRACK( post_mem_write, Vg_CoreSysCall, tid, b, n );
++               rem -= n;
++            }
++         }
 +      }
 +   }
 +   VG_(debugLog)(2, "syswrap-zos", "[%u] service 0x%lx back: R15 0x%llx\n",
@@ -7722,7 +7928,7 @@ index 0000000..31b28da
 +/*--- end                                              vki-scnums-zos.h ---*/
 +/*--------------------------------------------------------------------*/
 diff --git a/memcheck/mc_leakcheck.c b/memcheck/mc_leakcheck.c
-index b0056b6..4ca6c2b 100644
+index b0056b6..00076cb 100644
 --- a/memcheck/mc_leakcheck.c
 +++ b/memcheck/mc_leakcheck.c
 @@ -27,6 +27,11 @@
@@ -7744,8 +7950,8 @@ index b0056b6..4ca6c2b 100644
 +#  if defined(VGO_zos)
 +   /* z/OS: the client's static areas (main + loaded DLL WSAs) and the
 +      pointers only LE keeps, in storage that is no segment */
-+   { Addr as[512]; SizeT ns[512];
-+     UInt k, n = VG_(zos_leak_roots)( as, ns, 512 );
++   { Addr as[1024]; SizeT ns[1024];
++     UInt k, n = VG_(zos_leak_roots)( as, ns, 1024 );
 +     for (k = 0; k < n; k++)
 +        lc_scan_memory(as[k], ns[k], /*is_prior_definite*/True,
 +                       /*clique*/-1, /*cur_clique*/-1, searched, szB);

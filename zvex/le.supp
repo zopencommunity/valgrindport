@@ -47,3 +47,10 @@
    fun:calloc
    fun:getgr*
 }
+{
+   LE: flockfile (flocks) keeps internal per-FILE lock nodes in LE storage
+   Memcheck:Leak
+   fun:malloc
+   fun:flocks
+   fun:flockfile
+}

@@ -4992,10 +4992,10 @@ index 0000000..4bd5ad0
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..b8a3616
+index 0000000..b220b6c
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,1555 @@
+@@ -0,0 +1,1592 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -5105,7 +5105,7 @@ index 0000000..b8a3616
 +static UInt stubs[N_STUBS];   /* sorted */
 +static UInt n_stubs;
 +static const UInt* stub_vec;   /* the services' vector */
-+static Addr stub_read, stub_write, stub_fork;   /* BPX4RED (+176), BPX4WRT (+220), BPX4FRK (+240) */
++static Addr stub_read, stub_write, stub_fork, stub_rw;   /* BPX4RED (+176), BPX4WRT (+220), BPX4FRK (+240), BPX4RW (+1108) */
 +/* VG_(zos_in_amode31) is declared in pub_core_syswrap.h */
 +static UInt native_insn ( ThreadId tid, const UChar* insn, Int len );
 +/* LE's functions, by their descriptors: entry and environment. Some
@@ -5719,6 +5719,7 @@ index 0000000..b8a3616
 +   stub_read  = (Addr)(vec[44] & 0x7fffffffu);
 +   stub_write = (Addr)(vec[55] & 0x7fffffffu);
 +   stub_fork  = (Addr)(vec[60] & 0x7fffffffu);
++   stub_rw    = (Addr)(vec[277] & 0x7fffffffu);
 +   for (i = 0; i < 1500 && n_stubs < N_STUBS; i++)
 +      if (vec[i] && vec[i] < 0x80000000u)
 +         stubs[n_stubs++] = vec[i] & 0x7fffffffu;
@@ -5975,6 +5976,42 @@ index 0000000..b8a3616
 +                  VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
 +                            "read(buf)", buf, (SizeT)cnt );
 +               g->guest_IA = ip;
++            }
++         }
++      } else if (ip == stub_rw
++                 && VG_(zos_readable)(regs[1], 5 * sizeof(ULong))) {
++         /* BPX4RW (pread/pwrite): pl[1] -> ULong fuio_ptr (to BPXYFUIO,
++            len in *pl[3] >= 80; LE leaves FUIOID=0), pl[4] -> Int retval */
++         const ULong* pl = (const ULong*)regs[1];
++         if (VG_(zos_readable)(pl[1], sizeof(ULong))
++             && VG_(zos_readable)(pl[3], sizeof(Int))) {
++            Int  flen   = *(const Int*)pl[3];
++            Addr fuio_a = *(const ULong*)pl[1];
++            if (flen >= 80 && fuio_a && VG_(zos_readable)(fuio_a, 80)) {
++               const UChar* fuio = (const UChar*)fuio_a;
++               UChar flags  = fuio[0x1E];
++               UChar flag2  = fuio[0x1F];
++               Bool  is_wrt = (flags & 0x80) != 0;
++               Bool  is_iov = (flag2 & 0x20) != 0;
++               Bool  is_a64 = (flag2 & 0x08) != 0;
++               Int   cnt    = *(const Int*)(fuio + 0x18);
++               Addr  buf    = is_a64 ? *(const ULong*)(fuio + 0x48)
++                                     : (Addr)(*(const UInt*)(fuio + 0x08));
++               if (!is_iov && buf && cnt > 0 && cnt <= (1 << 24)) {
++                  if (!is_wrt && VG_(zos_readable)(pl[4], sizeof(Int))) {
++                     rw_buf  = buf;
++                     rw_cnt  = cnt;
++                     rw_gotp = (const Int*)pl[4];
++                  }
++                  g->guest_IA = g->guest_r14;
++                  if (is_wrt)
++                     VG_TRACK( pre_mem_read, Vg_CoreSysCall, tid,
++                               "pwrite(buf)", buf, (SizeT)cnt );
++                  else
++                     VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                               "pread(buf)", buf, (SizeT)cnt );
++                  g->guest_IA = ip;
++               }
 +            }
 +         }
 +      }

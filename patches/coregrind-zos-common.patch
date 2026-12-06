@@ -1240,10 +1240,10 @@ index de0991c..3c78dc5 100644
  
 diff --git a/coregrind/m_initimg/initimg-zos.c b/coregrind/m_initimg/initimg-zos.c
 new file mode 100644
-index 0000000..9fef54a
+index 0000000..2db6470
 --- /dev/null
 +++ b/coregrind/m_initimg/initimg-zos.c
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,400 @@
 +/*--------------------------------------------------------------------*/
 +/*--- Startup: create initial process image on z/OS                ---*/
 +/*---                                                 initimg-zos.c ---*/
@@ -1460,11 +1460,20 @@ index 0000000..9fef54a
 +   client_load_len = *(const UInt*)((const UChar*)b2 + 24);
 +   wsa             = b1[5];
 +   /* the WSA's length: LE's block has its address again with the
-+      length after it */
++      length after it; fall back to the LE 64-bit heap chunk header
++      at wsa-16 ("HANQ" segment pointer + chunk size) when a module
++      has many ctor/dtor entries pushing the pair past b1[95]. */
 +   for (i = 6; i < 96 && !wsa_len; i++)
 +      if (b1[i] == wsa && b1[i + 1] && b1[i + 1] < (1UL << 28)
 +          && !(b1[i + 1] & 7))
 +         wsa_len = b1[i + 1];
++   if (!wsa_len && wsa && !(wsa & 7)) {
++      const ULong* hdr = (const ULong*)(wsa - 16);
++      const ULong* seg = (const ULong*)hdr[0];
++      if (seg && !((Addr)seg & 0xfff) && (UInt)(seg[0] >> 32) == 0xC8C1D5D8U
++          && hdr[1] > 16 && hdr[1] < (1UL << 30))
++         wsa_len = hdr[1] - 16;
++   }
 +
 +   entry = find_function( client_load, client_load + client_load_len, "main" );
 +   if (!entry) {
@@ -1482,6 +1491,7 @@ index 0000000..9fef54a
 +   }
 +   client_wsa = wsa;
 +   client_wsa_len = wsa_len;
++   VG_(zos_set_client_dlcb)( (Addr)b1 );
 +   VG_(zos_add_root_area)( wsa, wsa_len );   /* (the leak search's) */
 +   VG_(zos_syswrap_init)();
 +   VG_(debugLog)(1, "initimg", "%s at 0x%lx (%lu bytes), WSA 0x%lx "
@@ -4809,10 +4819,10 @@ index 0000000..4bd5ad0
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..220d921
+index 0000000..78640d8
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,1131 @@
+@@ -0,0 +1,1198 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -5255,6 +5265,7 @@ index 0000000..220d921
 +#define N_ROOT_AREAS 64
 +static struct { Addr a; SizeT n; } root_areas[N_ROOT_AREAS];
 +static UInt n_root_areas;
++static Addr client_dlcb;         /* client's LE DLCB (head of client DLLs) */
 +#define N_KEYS 1024
 +static struct { ULong key; Addr value; } tsd_values[N_KEYS];   /* (z/OS's
 +                                    pthread_key_t: 8 bytes, in R1) */
@@ -5269,6 +5280,37 @@ index 0000000..220d921
 +      root_areas[n_root_areas].n = n;
 +      n_root_areas++;
 +   }
++}
++
++void VG_(zos_set_client_dlcb) ( Addr dlcb )
++{
++   client_dlcb = dlcb;
++}
++
++static SizeT zos_dlcb_wsa_len ( const ULong* b, Addr wsa )
++{
++   /* Primary: LE 64-bit heap chunk header at wsa - 16 points to a
++      page-aligned heap segment starting with EBCDIC "HANQ" (0xC8C1D5D8)
++      and stores the total chunk size (including the 16-byte header) at
++      wsa - 8. Works for any DLL regardless of ctor/dtor count. */
++   if (wsa && !(wsa & 7) && VG_(zos_readable)( wsa - 16, 16 )) {
++      const ULong* hdr = (const ULong*)(wsa - 16);
++      Addr seg = (Addr)hdr[0];
++      SizeT sz = (SizeT)hdr[1];
++      if (seg && !(seg & 0xfff) && VG_(zos_readable)( seg, 8 )
++          && (UInt)(*(const ULong*)seg >> 32) == 0xC8C1D5D8U
++          && sz > 16 && sz < (1UL << 30))
++         return sz - 16;
++   }
++   /* Fallback: scan early DLCB words for (wsa, len) pair */
++   if (wsa && VG_(zos_readable)( (Addr)b, 97 * sizeof(ULong) )) {
++      UInt i;
++      for (i = 6; i < 96; i++)
++         if (b[i] == wsa && b[i + 1] && b[i + 1] < (1UL << 28)
++             && !(b[i + 1] & 7))
++            return (SizeT)b[i + 1];
++   }
++   return 0;
 +}
 +
 +static void keep ( Addr p )
@@ -5289,6 +5331,41 @@ index 0000000..220d921
 +   }
 +   if (n < max) { as[n] = (Addr)tsd_values; ns[n] = sizeof(tsd_values); n++; }
 +   if (n < max && n_kept) { as[n] = (Addr)kept; ns[n] = n_kept * sizeof(Addr); n++; }
++
++   /* Walk LE's live DLCB chain starting at the client's main DLCB so
++      all implicitly-linked and runtime-dlopen'd client DLL WSAs are
++      scanned as leak-check roots (excluding Valgrind's own DLCB before
++      client_dlcb, and automatically omitting dlclose'd DLLs). */
++   if (client_dlcb) {
++      Addr cur_a = client_dlcb;
++      UInt steps = 0;
++      while (cur_a && !(cur_a & 7) && steps++ < 512 && n < max) {
++         const ULong* b;
++         Addr wsa;
++         SizeT len;
++         Bool dup = False;
++         if (!VG_(zos_readable)( cur_a, 20 * sizeof(ULong) )) break;
++         b = (const ULong*)cur_a;
++         if ((UInt)(b[19] >> 32) != 0xC4D3C3C2U) break;   /* "DLCB" */
++         wsa = (Addr)b[5];
++         if (wsa && !(wsa & 7)) {
++            for (i = 0; i < n; i++)
++               if (as[i] == wsa) { dup = True; break; }
++            if (!dup) {
++               len = zos_dlcb_wsa_len( b, wsa );
++               if (len && VG_(zos_readable)( wsa, 8 )) {
++                  as[n] = wsa;
++                  ns[n] = len;
++                  n++;
++                  VG_(debugLog)(1, "syswrap", "z/OS: DLL leak root WSA "
++                                "0x%lx (%lu bytes) from DLCB 0x%lx\n",
++                                wsa, len, cur_a);
++               }
++            }
++         }
++         cur_a = (Addr)b[0];   /* next DLCB */
++      }
++   }
 +   return n;
 +}
 +
@@ -6534,10 +6611,10 @@ index f8a5c3a..9957cea 100644
  
  /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_syswrap.h b/coregrind/pub_core_syswrap.h
-index 0b6fa5d..e3f51cc 100644
+index 0b6fa5d..818c969 100644
 --- a/coregrind/pub_core_syswrap.h
 +++ b/coregrind/pub_core_syswrap.h
-@@ -111,6 +111,26 @@ extern void fd_before_pp_Error (const Error*);
+@@ -111,6 +111,27 @@ extern void fd_before_pp_Error (const Error*);
  extern void fd_pp_Error (const Error*);
  extern UInt fd_update_extra (const Error*);
  
@@ -6555,8 +6632,9 @@ index 0b6fa5d..e3f51cc 100644
 +extern Word VG_(zos_run_thread)   ( ThreadId tid );
 +/* The leak search's extra roots: the client's static areas and the
 +   pointers LE keeps (up to max ranges, returned) */
-+extern void VG_(zos_add_root_area) ( Addr a, SizeT n );
-+extern UInt VG_(zos_leak_roots)    ( Addr* as, SizeT* ns, UInt max );
++extern void VG_(zos_add_root_area)   ( Addr a, SizeT n );
++extern void VG_(zos_set_client_dlcb) ( Addr dlcb );
++extern UInt VG_(zos_leak_roots)      ( Addr* as, SizeT* ns, UInt max );
 +/* The name of the entry the core replaces at a (malloc...), or NULL */
 +extern const HChar* VG_(zos_intercept_name) ( Addr a );
 +#endif
@@ -6990,7 +7068,7 @@ index 0000000..31b28da
 +/*--- end                                              vki-scnums-zos.h ---*/
 +/*--------------------------------------------------------------------*/
 diff --git a/memcheck/mc_leakcheck.c b/memcheck/mc_leakcheck.c
-index b0056b6..2d6f4cc 100644
+index b0056b6..5fad5c8 100644
 --- a/memcheck/mc_leakcheck.c
 +++ b/memcheck/mc_leakcheck.c
 @@ -27,6 +27,10 @@
@@ -7009,10 +7087,10 @@ index b0056b6..2d6f4cc 100644
     }
     VG_(free)(seg_starts);
 +#  if defined(VGO_zos)
-+   /* z/OS: the client's static area and the pointers only LE keeps,
-+      in storage that is no segment */
-+   { Addr as[128]; SizeT ns[128];
-+     UInt k, n = VG_(zos_leak_roots)( as, ns, 128 );
++   /* z/OS: the client's static areas (main + loaded DLL WSAs) and the
++      pointers only LE keeps, in storage that is no segment */
++   { Addr as[512]; SizeT ns[512];
++     UInt k, n = VG_(zos_leak_roots)( as, ns, 512 );
 +     for (k = 0; k < n; k++)
 +        lc_scan_memory(as[k], ns[k], /*is_prior_definite*/True,
 +                       /*clique*/-1, /*cur_clique*/-1, searched, szB);

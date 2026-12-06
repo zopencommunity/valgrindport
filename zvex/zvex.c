@@ -72,10 +72,12 @@ struct zv_run {
     ULong th_r6, th_r7, th_r12, th_r14;
     ULong fast;   /* -> fast_tt (zvexdisp.s CTX_FAST) */
     UChar spare[24];
+    UChar vr[128];      /* V16-V23 (XPLINK callee-saved) */
     VexGuestS390XState g, shadow1, shadow2;
     UChar spill[LibVEX_N_SPILL_BYTES];
 } __attribute__((aligned(16)));
-_Static_assert(offsetof(struct zv_run, g) == 256, "context is 256 bytes");
+_Static_assert(offsetof(struct zv_run, vr) == 256, "CTX_VR");
+_Static_assert(offsetof(struct zv_run, g) == 384, "context is 384 bytes");
 _Static_assert(offsetof(struct zv_run, fpc) == 184, "CTX_FPC");
 _Static_assert(offsetof(struct zv_run, th_r6) == 192, "CTX_TR6");
 _Static_assert(offsetof(struct zv_run, fast) == 224, "CTX_FAST");

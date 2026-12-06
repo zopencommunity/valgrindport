@@ -932,10 +932,10 @@ index ca69624..6ec7b0e 100644
  #endif
 diff --git a/coregrind/m_dispatch/dispatch-s390x-zos.s b/coregrind/m_dispatch/dispatch-s390x-zos.s
 new file mode 100644
-index 0000000..fbd3317
+index 0000000..00e2c7b
 --- /dev/null
 +++ b/coregrind/m_dispatch/dispatch-s390x-zos.s
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,250 @@
 +*---------------------------------------------------------------------
 +* dispatch-s390x-zos.s - valgrind's dispatcher on z/OS (XPLINK, HLASM)
 +*
@@ -977,18 +977,19 @@ index 0000000..fbd3317
 +R13      EQU   13
 +R14      EQU   14
 +R15      EQU   15
-+FRAME    EQU   512                 the dispatcher's frame
-+CTX_GPR  EQU   0                   the caller's R4-R15 (prologue)
-+CTX_FPR  EQU   96                  the caller's F8-F15
-+CTX_FPC  EQU   160                 the core's FPC
-+CTX_TWO  EQU   168                 -> two words to return
-+CTX_LER4 EQU   176                 the stack for C helpers
-+CTX_LR12 EQU   184                 LE's anchor (CAA)
-+CTX_TR6  EQU   192                 the thunk's R6, R7, R12, R14
-+CTX_TR7  EQU   200
-+CTX_TR12 EQU   208
-+CTX_TR14 EQU   216
-+CTX_FAST EQU   224                 -> VG_(tt_fast)
++FRAME    EQU   1536                the dispatcher's frame
++CTX_OFF  EQU   768                 context above helper arg/V128 area
++CTX_FPR  EQU   0                   the caller's F8-F15
++CTX_VR   EQU   64                  the caller's V16-V23 (XPLINK)
++CTX_FPC  EQU   192                 the core's FPC
++CTX_TWO  EQU   200                 -> two words to return
++CTX_LER4 EQU   208                 dispatcher R4 (helpers' stack)
++CTX_LR12 EQU   216                 LE's anchor (CAA)
++CTX_TR6  EQU   224                 the thunk's R6, R7, R12, R14
++CTX_TR7  EQU   232
++CTX_TR12 EQU   240
++CTX_TR14 EQU   248
++CTX_FAST EQU   256                 -> VG_(tt_fast)
 +GST_FPC  EQU   712                 VexGuestS390XState.guest_fpc
 +GST_IA   EQU   720                 .guest_IA
 +GST_CTX  EQU   808                 .padding: -> the context
@@ -1019,7 +1020,7 @@ index 0000000..fbd3317
 +         STMG  R4,R15,2048-FRAME(R4)
 +         LG    R0,2200(,R4)        tt_fast (the 4th argument)
 +         AGHI  R4,-FRAME
-+         LA    R15,2048(,R4)       The context
++         LA    R15,2048+CTX_OFF(,R4)  The context
 +         STD   8,CTX_FPR+0(,R15)
 +         STD   9,CTX_FPR+8(,R15)
 +         STD   10,CTX_FPR+16(,R15)
@@ -1028,11 +1029,11 @@ index 0000000..fbd3317
 +         STD   13,CTX_FPR+40(,R15)
 +         STD   14,CTX_FPR+48(,R15)
 +         STD   15,CTX_FPR+56(,R15)
++         VSTM  16,23,CTX_VR(R15)   XPLINK callee-saved V16-V23
 +         STFPC CTX_FPC(R15)
 +         STG   R1,CTX_TWO(,R15)
 +         STG   R0,CTX_FAST(,R15)
-+         LAY   R0,-1024(,R4)       Helpers' stack (see the top)
-+         STG   R0,CTX_LER4(,R15)
++         STG   R4,CTX_LER4(,R15)   Helpers' stack (valid backchain)
 +         STG   R12,CTX_LR12(,R15)
 +         STG   R15,GST_CTX(,R2)
 +         LGR   R13,R2              The guest state
@@ -1053,7 +1054,9 @@ index 0000000..fbd3317
 +         LD    13,CTX_FPR+40(,R15)
 +         LD    14,CTX_FPR+48(,R15)
 +         LD    15,CTX_FPR+56(,R15)
-+         LMG   R4,R15,CTX_GPR(R15) The caller's, R4 and R7 among them
++         VLM   16,23,CTX_VR(R15)
++         LG    R4,CTX_LER4(,R15)
++         LMG   R4,R15,2048(R4)     The caller's, R4 and R7 among them
 +         B     2(,R7)              XPLINK return
 +*
 +* Continuation points (VG_(disp_cp_*)), at block boundaries: R15 is
@@ -2117,10 +2120,10 @@ index 4c4b96e..59275ea 100644
        VG_(memset)(&ru, 0, sizeof(ru));
 diff --git a/coregrind/m_libcsetjmp-s390x-zos.s b/coregrind/m_libcsetjmp-s390x-zos.s
 new file mode 100644
-index 0000000..4ea895a
+index 0000000..0192eb9
 --- /dev/null
 +++ b/coregrind/m_libcsetjmp-s390x-zos.s
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,52 @@
 +*---------------------------------------------------------------------
 +* m_libcsetjmp-s390x-zos.s - valgrind's minimal setjmp and longjmp for
 +* z/OS (XPLINK), as m_libcsetjmp.c has them for the other platforms.
@@ -2153,6 +2156,7 @@ index 0000000..4ea895a
 +         STD   13,136(,R1)
 +         STD   14,144(,R1)
 +         STD   15,152(,R1)
++         VSTM  16,23,160(R1)
 +         LGHI  R3,0
 +         B     2(,R7)
 +*
@@ -2167,6 +2171,7 @@ index 0000000..4ea895a
 +         LD    13,136(,R1)
 +         LD    14,144(,R1)
 +         LD    15,152(,R1)
++         VLM   16,23,160(R1)
 +         LMG   R4,R15,0(R1)        The setjmp's caller's, R7 among them
 +         LGHI  R3,1                The setjmp returns again: not 0
 +         B     2(,R7)
@@ -5436,10 +5441,10 @@ index 0000000..b43aaa1
 +/*--------------------------------------------------------------------*/
 diff --git a/coregrind/m_syswrap/syswrap-zos.c b/coregrind/m_syswrap/syswrap-zos.c
 new file mode 100644
-index 0000000..b5b4c95
+index 0000000..42f3bb2
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-zos.c
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,141 @@
 +/*--------------------------------------------------------------------*/
 +/*--- z/OS-specific syscalls, etc.                     syswrap-zos.c ---*/
 +/*--------------------------------------------------------------------*/
@@ -5531,9 +5536,10 @@ index 0000000..b5b4c95
 +   VG_TRACK( pre_thread_ll_exit, tid );
 +   tst->err_disablement_level = 0;
 +
-+   if (c == 1) {
++   if (c == 1 || src == VgSrc_ExitProcess || src == VgSrc_FatalSig) {
 +      VG_(debugLog)(1, "syswrap-zos", "run_a_thread_NORETURN(tid=%u): "
-+                    "last one standing\n", tid);
++                    "shutting down (living=%d, src=%s)\n", tid, c,
++                    VG_(name_of_VgSchedReturnCode)(src));
 +      ( * VG_(address_of_m_main_shutdown_actions_NORETURN) ) (tid, src);
 +   }
 +   VG_(debugLog)(1, "syswrap-zos", "run_a_thread_NORETURN(tid=%u): "
@@ -6315,7 +6321,7 @@ index c53285e..d7c29de 100644
  extern void VG_(clock_gettime)(struct vki_timespec *ts, vki_clockid_t clk_id);
  #  elif defined(VGO_darwin)
 diff --git a/include/pub_tool_libcsetjmp.h b/include/pub_tool_libcsetjmp.h
-index 97c509c..784fc36 100644
+index 97c509c..0d13224 100644
 --- a/include/pub_tool_libcsetjmp.h
 +++ b/include/pub_tool_libcsetjmp.h
 @@ -126,6 +126,16 @@ UWord VG_MINIMAL_SETJMP(VG_MINIMAL_JMP_BUF(_env));
@@ -6324,9 +6330,9 @@ index 97c509c..784fc36 100644
  
 +#elif defined(VGP_s390x_zos)
 +
-+/* XPLINK: R4-R15 (R4 the stack, R7 the return address), F8-F15;
-+   coregrind/m_libcsetjmp-s390x-zos.s */
-+#define VG_MINIMAL_JMP_BUF(_name)        ULong _name [12 + 8]
++/* XPLINK: R4-R15 (R4 the stack, R7 the return address), F8-F15,
++   V16-V23 (128-bit callee-saved); coregrind/m_libcsetjmp-s390x-zos.s */
++#define VG_MINIMAL_JMP_BUF(_name)        ULong _name [12 + 8 + 16]
 +__attribute__((returns_twice))
 +UWord VG_MINIMAL_SETJMP(VG_MINIMAL_JMP_BUF(_env));
 +__attribute__((noreturn))

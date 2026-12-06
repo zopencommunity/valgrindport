@@ -598,15 +598,35 @@ reported: `coregrind/tests/run.sh MEMCHECK` passes 8 of 8.
 - Code below 64 MB (below the line, the LPA) is translated:
   `aspacem_minAddr` is 4 KB on z/OS. `free(NULL)` does nothing.
 
+Milestone 6, done: threads, XPLINK vector saves, and larger programs.
+Multithreaded `xz -T4`, `sqlite3`, `gzip`, `jq`, and the planted-bug
+and thread tests all run clean under valgrind's own core and memcheck
+(`coregrind/tests/run.sh MEMCHECK`: 12 of 12; `valgrind --core=valgrind`).
+- **Threads** (`syswrap-s390x-zos.c`, `syswrap-s390x-zos-pthr.c`,
+  `syswrap-zos.c`): `pthread_create` allocates a thread state and stack
+  and starts a native thread running translated under the big lock;
+  LE's mutex, condvar and join (both base and UNIX03 entries) run
+  natively with the big lock released. `exit()`/`_exit()` shuts down
+  the process holding the big lock even while worker threads sleep in
+  native waits.
+- **XPLINK callee-saved vector registers (`V16âV23`)**: z/OS XPLINK-64
+  treats `V16âV23` as callee-saved (unlike s390x Linux, where VEX
+  allocates them freely). `dispatch-s390x-zos.s`,
+  `m_libcsetjmp-s390x-zos.s` and `zvex/zvexdisp.s` save and restore
+  `V16âV23`. The dispatcher frame (`1536` bytes) keeps `CTX_LER4` as a
+  valid XPLINK backchain for LE condition handling.
+- **Pooled anonymous mmap** (`m_syscall-zos.c`): small (`< 1 MB`)
+  anonymous maps (memcheck's 64 KB shadow maps, arena superblocks) are
+  carved page-aligned from 64 MB memory objects instead of allocating a
+  1 MB memory object each; native pre-marking caps at 1 MB per block.
+
 Next, each from zvex's counterpart:
 
 | Piece | From zvex |
 |---|---|
 | what services read | write()'s buffer checked for undefined bytes (the stub found by a probe) |
-| threads | `pthread_create` and LE's sync natively, under the big lock |
 | `m_sigframe/sigframe-s390x-zos.c` | `run_handler`; signals translated |
 | EBCDIC programs | the arguments and environment in EBCDIC |
-| the launcher | the `valgrind` script, `VALGRIND_LAUNCHER`/`VALGRIND_LIB` |
 
 `coregrind/zos-todo.c` names what is left (12 stubs, each a panic
 naming itself).

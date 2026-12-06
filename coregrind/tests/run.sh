@@ -38,3 +38,9 @@ if command -v jq >/dev/null; then
   check "jq: output" 'grep -q "^\[2,4,6\]" jq.out'
   check "jq: clean" 'grep -q "ERROR SUMMARY: 0 errors" jq.out'
 fi
+if command -v xz >/dev/null; then
+  cp "$here/mcbugs.c" xzdata.txt
+  "$MC" -q "$(command -v xz)" -T4 -c xzdata.txt > xzdata.xz 2> xz.err
+  check "xz -T4: output" 'xz -dc xzdata.xz | cmp -s - xzdata.txt'
+  check "xz -T4: clean" '! grep -q "Invalid\|uninitialised" xz.err'
+fi

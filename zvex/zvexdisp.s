@@ -11,7 +11,7 @@
 * pointer is a descriptor: environment, entry). VEX never uses R15
 * (its stack pointer), so R15 holds the context while translations run.
 *
-* The context (zvex.c, struct zv_run) is the 256 bytes before the guest
+* The context (zvex.c, struct zv_run) is the 384 bytes before the guest
 * state: offsets below are checked there.
 *---------------------------------------------------------------------
 ZVEXDISP CSECT
@@ -44,7 +44,8 @@ CTX_TR7  EQU   200
 CTX_TR12 EQU   208
 CTX_TR14 EQU   216
 CTX_FAST EQU   224                 -> the fast table (zvex.c)
-CTXLEN   EQU   256                 the guest state follows
+CTX_VR   EQU   256                 caller's V16-V23 (XPLINK)
+CTXLEN   EQU   384                 the guest state follows
 GST_IA   EQU   720                 VexGuestS390XState.guest_IA
 GST_FPC  EQU   712                 VexGuestS390XState.guest_fpc
 TRC_SLOW EQU   1001                chain me to the slow entry point
@@ -72,6 +73,7 @@ ZVRUN    DS    0H
          STD   13,CTX_FPR+40(,R15)
          STD   14,CTX_FPR+48(,R15)
          STD   15,CTX_FPR+56(,R15)
+         VSTM  16,23,CTX_VR(R15)   XPLINK callee-saved V16-V23
          STFPC CTX_FPC(R15)
          STG   R1,CTX_TWO(,R15)
          STG   R4,CTX_LER4(,R15)
@@ -94,6 +96,7 @@ ZVPOST   DS    0H
          LD    13,CTX_FPR+40(,R15)
          LD    14,CTX_FPR+48(,R15)
          LD    15,CTX_FPR+56(,R15)
+         VLM   16,23,CTX_VR(R15)
          LMG   R4,R15,CTX_GPR(R15)
          B     2(,R7)              XPLINK return
 *

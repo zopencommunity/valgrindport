@@ -1254,10 +1254,10 @@ index de0991c..3c78dc5 100644
  
 diff --git a/coregrind/m_initimg/initimg-zos.c b/coregrind/m_initimg/initimg-zos.c
 new file mode 100644
-index 0000000..874b38b
+index 0000000..39e08cb
 --- /dev/null
 +++ b/coregrind/m_initimg/initimg-zos.c
-@@ -0,0 +1,389 @@
+@@ -0,0 +1,391 @@
 +/*--------------------------------------------------------------------*/
 +/*--- Startup: create initial process image on z/OS                ---*/
 +/*---                                                 initimg-zos.c ---*/
@@ -1513,6 +1513,8 @@ index 0000000..874b38b
 +      VG_(exit)(1);
 +   }
 +   top = sr_Res(sres) + stack_size;
++   VG_(clstk_start_base) = sr_Res(sres);
++   VG_(clstk_end)        = top - 1;
 +
 +   /* At its top: where main returns to (LGR 1,3; LARL 15,data;
 +      LG 5,0(15); LG 6,8(15); BASR 7,6; BCR 0,0; data: exit's
@@ -3331,10 +3333,10 @@ index b9cf0e6..9b136fb 100644
        involving checking syscall arguments. So when processing a syscall just
 diff --git a/coregrind/m_syscall-zos.c b/coregrind/m_syscall-zos.c
 new file mode 100644
-index 0000000..687fc9d
+index 0000000..584e1b2
 --- /dev/null
 +++ b/coregrind/m_syscall-zos.c
-@@ -0,0 +1,1087 @@
+@@ -0,0 +1,1098 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The core's system calls on z/OS: Linux's, done with LE's.    ---*/
 +/*---                                                 m_syscall-zos.c ---*/
@@ -4243,16 +4245,24 @@ index 0000000..687fc9d
 +Bool VG_(zos_readable) ( Addr a, SizeT n )
 +{
 +   static int fds[2] = { -1, -1 };
++   static pid_t fds_pid = 0;
 +   int saved_errno = errno;
++   pid_t cur_pid = getpid();
 +   char buf[64];
 +   Addr p;
 +   Bool ok = True;
 +   if (n == 0) return True;
 +   if (n > (1UL << 31) || a + n < a) return False;
++   if (fds[0] >= 0 && cur_pid != fds_pid) {
++      close(fds[0]);
++      close(fds[1]);
++      fds[0] = fds[1] = -1;
++   }
 +   if (fds[0] < 0) {
 +      if (pipe(fds) == -1) { errno = saved_errno; return False; }
 +      fcntl(fds[0], F_SETFL, O_NONBLOCK);
 +      fcntl(fds[1], F_SETFL, O_NONBLOCK);
++      fds_pid = cur_pid;
 +   }
 +   for (p = a & ~(Addr)4095; p < a + n; p += 4096) {
 +      Addr q = p < a ? a : p;
@@ -4346,11 +4356,14 @@ index 0000000..687fc9d
 +      case __NR_getppid:    return res( getppid() );
 +      case __NR_getpgrp:    return res( getpgrp() );
 +      case __NR_getpgid:    return res( getpgid( (pid_t)a1 ) );
-+      case __NR_gettid: {   /* (a thread's own: from its pthread_t) */
++      case __NR_gettid: {   /* (a thread's own: from its pthread_t, never 0) */
 +         pthread_t t = pthread_self();
-+         UInt v = 0;
-+         VG_(memcpy)( &v, (const UChar*)&t + sizeof(t) - 4, 4 );
-+         return VG_(mk_SysRes_Success)( v & 0x7fffffff );
++         UInt hi = 0, lo = 0, v;
++         VG_(memcpy)( &hi, (const UChar*)&t, 4 );
++         VG_(memcpy)( &lo, (const UChar*)&t + sizeof(t) - 4, 4 );
++         v = (lo ? lo : hi) & 0x7fffffff;
++         if (!v) v = 1;
++         return VG_(mk_SysRes_Success)( v );
 +      }
 +      case __NR_getuid:     return res( getuid() );
 +      case __NR_geteuid:    return res( geteuid() );
@@ -4689,7 +4702,7 @@ index e3f4bf5..6d3dde8 100644
  /*--------------------------------------------------------------------*/
  /*--- end                                                          ---*/
 diff --git a/coregrind/m_syswrap/syswrap-main.c b/coregrind/m_syswrap/syswrap-main.c
-index 3342ff3..cbc3595 100644
+index 3342ff3..4fc84f2 100644
 --- a/coregrind/m_syswrap/syswrap-main.c
 +++ b/coregrind/m_syswrap/syswrap-main.c
 @@ -294,7 +294,7 @@
@@ -4764,7 +4777,17 @@ index 3342ff3..cbc3595 100644
     sys = ML_(get_linux_syscall_entry)( syscallno );
  
  #  elif defined(VGO_freebsd)
-@@ -2261,7 +2261,7 @@ void VG_(client_syscall) ( ThreadId tid, UInt trc )
+@@ -2137,6 +2137,9 @@ SyscallInfo *syscallInfo;
+    fork, hence this is exported from m_syswrap. */
+ void VG_(clear_syscallInfo) ( ThreadId tid )
+ {
++#  if defined(VGO_zos)
++   if (!syscallInfo) return;
++#  endif
+    vg_assert(syscallInfo);
+    vg_assert(tid < VG_N_THREADS);
+    VG_(memset)( & syscallInfo[tid], 0, sizeof( syscallInfo[tid] ));
+@@ -2261,7 +2264,7 @@ void VG_(client_syscall) ( ThreadId tid, UInt trc )
  
        All this guff is of course Linux-specific.  Hence the ifdef.
     */
@@ -4773,7 +4796,7 @@ index 3342ff3..cbc3595 100644
     if (tid == 1/*ROOT THREAD*/) {
        Addr     stackMin   = VG_(get_SP)(tid) - VG_STACK_REDZONE_SZB;
  
-@@ -2722,7 +2722,7 @@ void VG_(post_syscall) (ThreadId tid)
+@@ -2722,7 +2725,7 @@ void VG_(post_syscall) (ThreadId tid)
  /* These are addresses within ML_(do_syscall_for_client_WRK).  See
     syscall-$PLAT.S for details. 
  */
@@ -4782,7 +4805,7 @@ index 3342ff3..cbc3595 100644
    extern const Addr ML_(blksys_setup);
    extern const Addr ML_(blksys_restart);
    extern const Addr ML_(blksys_complete);
-@@ -3007,7 +3007,7 @@ void ML_(fixup_guest_state_to_restart_syscall) ( ThreadArchState* arch )
+@@ -3007,7 +3010,7 @@ void ML_(fixup_guest_state_to_restart_syscall) ( ThreadArchState* arch )
         vg_assert(ok);
     }
     
@@ -4791,7 +4814,7 @@ index 3342ff3..cbc3595 100644
     arch->vex.guest_IA -= 2;             // sizeof(syscall)
  
     /* Make sure our caller is actually sane, and we're really backing
-@@ -3236,7 +3236,7 @@ VG_(fixup_guest_state_after_syscall_interrupted)( ThreadId tid,
+@@ -3236,7 +3239,7 @@ VG_(fixup_guest_state_after_syscall_interrupted)( ThreadId tid,
     th_regs = &tst->arch;
     sci     = & syscallInfo[tid];
  
@@ -4831,10 +4854,10 @@ index 0000000..4bd5ad0
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..999c047
+index 0000000..1a3a785
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,1366 @@
+@@ -0,0 +1,1442 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -4944,7 +4967,8 @@ index 0000000..999c047
 +static UInt stubs[N_STUBS];   /* sorted */
 +static UInt n_stubs;
 +static const UInt* stub_vec;   /* the services' vector */
-+static Addr stub_read, stub_write;   /* BPX4RED (+176), BPX4WRT (+220) */
++static Addr stub_read, stub_write, stub_fork;   /* BPX4RED (+176), BPX4WRT (+220), BPX4FRK (+240) */
++static Bool zos_in_amode31 ( ThreadId tid );
 +/* LE's functions, by their descriptors: entry and environment. Some
 +   share their entry (LE's glue code) and differ by environment (R5),
 +   so a function is both */
@@ -5554,6 +5578,7 @@ index 0000000..999c047
 +   stub_vec = vec;
 +   stub_read  = (Addr)(vec[44] & 0x7fffffffu);
 +   stub_write = (Addr)(vec[55] & 0x7fffffffu);
++   stub_fork  = (Addr)(vec[60] & 0x7fffffffu);
 +   for (i = 0; i < 1500 && n_stubs < N_STUBS; i++)
 +      if (vec[i] && vec[i] < 0x80000000u)
 +         stubs[n_stubs++] = vec[i] & 0x7fffffffu;
@@ -5665,6 +5690,14 @@ index 0000000..999c047
 +   ULong regs[16 + 12];
 +   Addr r5 = g->guest_r5;
 +#  define AT(f) (ip == ent_##f && r5 == env_##f)
++
++   /* In AMODE-31, 31-bit branches (BASR/BALR/BR) can leave the MVS bit-31
++      mode flag (0x80000000) or high-word garbage in guest_IA; hardware
++      ignores bits 0..32 on instruction fetch. Mask and re-dispatch. */
++   if (zos_in_amode31(tid) && (ip & ~0x7FFFFFFFUL) != 0) {
++      g->guest_IA = ip & 0x7FFFFFFFUL;
++      return True;
++   }
 +
 +   if (AT(atexit)) {
 +      if (n_atexit < N_ATEXIT) atexit_fns[n_atexit++] = g->guest_r1;
@@ -5790,14 +5823,34 @@ index 0000000..999c047
 +            }
 +         }
 +      }
-+      /* (it may wait: the big lock is let go meanwhile, as for a system
-+         call) */
-+      VG_TRACK( zos_native_pre, tid, regs );
-+      VG_(release_BigLock)( tid, VgTs_WaitSys, "VG_(zos_service)" );
-+      VG_(zos_native_call)( (ULong)ip, regs );
-+      VG_(acquire_BigLock)( tid, "VG_(zos_service)" );
-+      vg_assert(tst->status == VgTs_Runnable);
-+      VG_TRACK( zos_native_post, tid );
++      /* (a blocking service releases the big lock; fork() keeps it so
++         sched_fork_cleanup can safely re-init the child's BigLock pipe
++         without racing the parent's pipe) */
++      {
++         Bool is_fork = (ip == stub_fork);
++         Int  pid_before = VG_(getpid)();
++         VG_TRACK( zos_native_pre, tid, regs );
++         if (is_fork)
++            VG_(do_atfork_pre)( tid );
++         else
++            VG_(release_BigLock)( tid, VgTs_WaitSys, "VG_(zos_service)" );
++         VG_(zos_native_call)( (ULong)ip, regs );
++         if (VG_(getpid)() != pid_before) {
++            if (!is_fork) {
++               tst->status = VgTs_Runnable;
++               VG_(running_tid) = tid;
++            }
++            VG_(do_atfork_child)( tid );
++         } else if (is_fork) {
++            VG_(do_atfork_parent)( tid );
++         } else {
++            VG_(acquire_BigLock)( tid, "VG_(zos_service)" );
++         }
++         /* LE's post-fork thread re-init can assign a new pthread_t */
++         tst->os_state.lwpid = VG_(gettid)();
++         vg_assert(tst->status == VgTs_Runnable);
++         VG_TRACK( zos_native_post, tid );
++      }
 +      if (rw_gotp && *rw_gotp > 0) {
 +         Int got = *rw_gotp;
 +         if (got > rw_cnt) got = rw_cnt;
@@ -5850,6 +5903,11 @@ index 0000000..999c047
 +} Slot;
 +
 +static Slot** slots;   /* VG_N_THREADS of them (--max-threads) */
++
++static Bool zos_in_amode31 ( ThreadId tid )
++{
++   return slots && tid < VG_N_THREADS && slots[tid] && slots[tid]->amode31;
++}
 +
 +static UChar* ril ( UChar* p, UChar op1, UChar op2, Int r, const void* target )
 +{
@@ -6002,11 +6060,23 @@ index 0000000..999c047
 +{
 +   if (p[0] == 0x01 && p[1] == 0x01) return "PR";
 +   if (p[0] == 0x01 && p[1] == 0xFF) return "TRAP2";
++   if (p[0] == 0x05) return "BALR";
++   if (p[0] == 0x06) return "BCTR";
++   if (p[0] == 0x07) return "BCR";
++   if (p[0] == 0x0D) return "BASR";
++   if (p[0] == 0x44) return "EX";
++   if (p[0] == 0x45) return "BAL";
++   if (p[0] == 0x46) return "BCT";
++   if (p[0] == 0x47) return "BC";
++   if (p[0] == 0x4D) return "BAS";
 +   if (p[0] == 0x82) return "LPSW";
++   if (p[0] == 0x86) return "BXH";
++   if (p[0] == 0x87) return "BXLE";
 +   if (p[0] == 0xB2)
 +      switch (p[1]) {
 +         case 0x28: return "PT";
 +         case 0x40: return "BAKR";
++         case 0x58: return "BSG";
 +         case 0xB2: return "LPSWE";
 +         case 0xFF: return "TRAP4";
 +      }
@@ -6127,6 +6197,35 @@ index 0000000..999c047
 +         g->guest_IA = strip_mode(target);
 +      } else
 +         g->guest_IA += 2;
++      return True;
++   }
++   if (p[0] == 0x45) {   /* BAL R1,D2(X2,B2) â emitted by LE (e.g. printf/fp) */
++      UInt r1 = p[1] >> 4, x2 = p[1] & 0xF, b2 = p[2] >> 4;
++      UInt d2 = ((UInt)(p[2] & 0xF) << 8) | p[3];
++      ULong* gr = &g->guest_r0;
++      ULong target = (x2 ? gr[x2] : 0) + (b2 ? gr[b2] : 0) + d2;
++      ULong next = g->guest_IA + 4;
++      if (s->amode31)
++         gr[r1] = (gr[r1] & 0xFFFFFFFF00000000UL)
++                | ((next & 0x7FFFFFFFUL) | 0x80000000UL);
++      else
++         gr[r1] = next;
++      regs_written( tid, OFF(guest_r0) + 8 * r1, 8 );
++      g->guest_IA = s->amode31 ? (target & 0x7FFFFFFFUL) : target;
++      return True;
++   }
++   if (p[0] == 0x05) {   /* BALR R1,R2 */
++      UInt r1 = p[1] >> 4, r2 = p[1] & 0xF;
++      ULong* gr = &g->guest_r0;
++      ULong target = gr[r2];
++      ULong next = g->guest_IA + 2;
++      if (s->amode31)
++         gr[r1] = (gr[r1] & 0xFFFFFFFF00000000UL)
++                | ((next & 0x7FFFFFFFUL) | 0x80000000UL);
++      else
++         gr[r1] = next;
++      regs_written( tid, OFF(guest_r0) + 8 * r1, 8 );
++      g->guest_IA = r2 ? (s->amode31 ? (target & 0x7FFFFFFFUL) : target) : next;
 +      return True;
 +   }
 +   return False;
@@ -7296,7 +7395,7 @@ index b0056b6..5fad5c8 100644
  
  static MC_Mempool *find_mp_of_chunk (MC_Chunk* mc_search)
 diff --git a/memcheck/mc_main.c b/memcheck/mc_main.c
-index 8e5a22d..e4be109 100644
+index 8e5a22d..765f897 100644
 --- a/memcheck/mc_main.c
 +++ b/memcheck/mc_main.c
 @@ -30,6 +30,11 @@
@@ -7357,7 +7456,7 @@ index 8e5a22d..e4be109 100644
     tl_assert(szB == 16); // s390 doesn't have > 128 bit SIMD
     /* OK if all loaded bytes are from the same page. */
     Bool alignedOK = ((a & 0xfff) <= 0x1000 - szB);
-@@ -3632,21 +3649,42 @@ static void VG_REGPARM(1) mc_die_mem_stack_160(Addr new_SP)
+@@ -3632,21 +3649,43 @@ static void VG_REGPARM(1) mc_die_mem_stack_160(Addr new_SP)
  
  /*--------------- adjustment by N bytes ---------------*/
  
@@ -7371,10 +7470,11 @@ index 8e5a22d..e4be109 100644
 +   ThreadId tid = VG_(get_running_tid)();
 +   Addr  max = VG_(thread_get_stack_max)(tid);
 +   SizeT sz  = VG_(thread_get_stack_size)(tid);
-+   return sz && a >= max - sz && a + len <= max;
++   return sz && sz <= max && a >= max - sz && a <= max && len <= max - a;
 +}
 +#  define ZOS_STACK_ONLY(a, len) \
-+      if (!zos_client_stack( -VG_STACK_REDZONE_SZB + (a), (len) )) return
++      if ((a) < (Addr)VG_STACK_REDZONE_SZB || \
++          !zos_client_stack( (a) - (Addr)VG_STACK_REDZONE_SZB, (len) )) return
 +#else
 +#  define ZOS_STACK_ONLY(a, len)
 +#endif
@@ -7400,7 +7500,7 @@ index 8e5a22d..e4be109 100644
     PROF_EVENT(MCPE_DIE_MEM_STACK);
     MC_(make_mem_noaccess) ( -VG_STACK_REDZONE_SZB + a, len );
  }
-@@ -5935,7 +5973,7 @@ static void init_shadow_memory ( void )
+@@ -5935,7 +5974,7 @@ static void init_shadow_memory ( void )
     /* These entries gradually get overwritten as the used address
        space expands. */
     for (i = 0; i < N_PRIMARY_MAP; i++)
@@ -7409,7 +7509,7 @@ index 8e5a22d..e4be109 100644
  
     /* Auxiliary primary maps */
     init_auxmap_L1_L2();
-@@ -8558,6 +8596,169 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
+@@ -8558,6 +8597,169 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
     return True;
  }
  
@@ -7579,7 +7679,7 @@ index 8e5a22d..e4be109 100644
  static void mc_pre_clo_init(void)
  {
     VG_(details_name)            ("Memcheck");
-@@ -8656,6 +8857,10 @@ static void mc_pre_clo_init(void)
+@@ -8656,6 +8858,10 @@ static void mc_pre_clo_init(void)
     VG_(track_post_mem_write)      ( mc_post_mem_write );
  
     VG_(track_post_reg_write)                  ( mc_post_reg_write );

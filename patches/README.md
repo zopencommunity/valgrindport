@@ -650,8 +650,9 @@ handlers, EBCDIC programs, and the multi-tool suite
   Valgrind's own core (`--core=zvex` keeps zvex available as fallback).
 
 Milestone 8, done: real-world tool & IBM Python 3.12 hardening, live LE
-DLCB DLL leak roots and stack-trace object names (`coregrind/tests/run.sh
-MEMCHECK`: 27 of 27; 43+ in `buildenv`, 49 with gzip/jq/xz).
+DLCB DLL leak roots, stack-trace object names, `fork()`, and ESA/390
+`BAL`/`BALR` (`coregrind/tests/run.sh MEMCHECK`: 28 of 28; 44+ in
+`buildenv`, 50 with gzip/jq/xz).
 - **Non-destructive native snapshot-and-diff** (`memcheck/mc_main.c`):
   replaced `0xA5` pre-scribbling with a per-thread 256 KB snapshot buffer
   (64 KB cap per range, R1 parameter-list pointees only, with a per-thread
@@ -680,6 +681,26 @@ MEMCHECK`: 27 of 27; 43+ in `buildenv`, 49 with gzip/jq/xz).
   clamped `BPX4WRT`/`BPX4RED` counts (`<= 16 MB`, `*rw_gotp <= cnt`) and
   reclaimed exiting client worker threads' 4 MB stacks via
   `VG_(am_munmap_client)`.
+- **`fork()` support** (`syswrap-s390x-zos.c`, `syswrap-main.c`,
+  `m_syscall-zos.c`): recognizes `BPX4FRK` (CSRT `vec[60]`), keeps the
+  BigLock across the fork and runs `VG_(do_atfork_pre/child/parent)` (with
+  a universal PID-change fallback and `tst->os_state.lwpid` refresh after
+  LE's post-fork thread re-init), ensures `__NR_gettid` never returns `0`
+  (which collides with `sema->owner_lwpid == 0`), recreates
+  `VG_(zos_readable)`'s probe pipe in the child, and guards
+  `VG_(clear_syscallInfo)` for `VGO_zos`.
+- **ESA/390 `BAL`/`BALR` & `zos_client_stack` wrap-around fix**
+  (`syswrap-s390x-zos.c`, `mc_main.c`, `initimg-zos.c`): emulates `BAL`
+  (`0x45`) and `BALR` (`0x05`) in `mode_switch()` and blocks all branch
+  and `EX` opcodes in `never_native()` so LE's floating-point routines
+  (`printf("%.3f")`, `strtod`) never silently escape translation; fixes
+  unsigned underflow/wrap-around in `ZOS_STACK_ONLY`/`zos_client_stack`
+  when non-XPLINK LE code uses `R4` as a small scratch integer (which
+  previously wrapped `-VG_STACK_REDZONE_SZB + 0` past `2^64` and marked
+  z/OS Page-0 PSA pointers `0x10`/`0x21C`/`0x4B8` unaddressable); sets
+  `VG_(clstk_start_base)`/`VG_(clstk_end)` to register the real client
+  stack. Verified clean on `fork_bal`, `ztrace-analyze`, `ztrace-diff`,
+  and `zsl/zrun`.
 
 `coregrind/zos-todo.c` names what is left (11 stubs, each a panic
 naming itself: Linux `do_syscall_for_client_WRK`, ELF/PDB debuginfo,

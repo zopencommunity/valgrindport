@@ -60,6 +60,9 @@ check "ebcdic: clean" 'grep -q "ERROR SUMMARY: 0 errors" ebcdic.err'
 clang -m64 -fzos-le-char-mode=ascii -o errno_snap "$here/errno_snap.c" || exit 2
 "$MC" --leak-check=full ./errno_snap > errno_snap.out 2>&1
 check "errno_snap: clean" 'grep -q "errno_snap: ok entries=" errno_snap.out && grep -q "ERROR SUMMARY: 0 errors" errno_snap.out'
+clang -m64 -fzos-le-char-mode=ascii -o fork_bal "$here/fork_bal.c" || exit 2
+"$MC" --leak-check=full ./fork_bal > fork_bal.out 2>&1
+check "fork_bal: clean" 'grep -q "fork_bal: fp=123.456 child_rc=7" fork_bal.out && [ "$(grep -c "ERROR SUMMARY: 0 errors" fork_bal.out)" -eq 2 ]'
 if clang -m64 -fzos-le-char-mode=ascii -fPIC -shared -o libimpdll2.so "$here/impdll2.c" \
    && [ -s libimpdll2.x ] \
    && clang -m64 -fzos-le-char-mode=ascii -fPIC -shared -o libimpdll1.so "$here/impdll1.c" libimpdll2.x \

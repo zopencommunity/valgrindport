@@ -1,0 +1,20 @@
+diff --git a/VEX/priv/host_s390_defs.h b/VEX/priv/host_s390_defs.h
+index e4e83cc..49067e8 100644
+--- a/VEX/priv/host_s390_defs.h
++++ b/VEX/priv/host_s390_defs.h
+@@ -53,7 +53,15 @@ HReg s390_hreg_stack_pointer(void);
+ static __inline__ UInt
+ s390_gprno_from_arg_index(UInt ix)
+ {
++#if defined(VGO_zos)
++   /* z/OS: host r4 is LE's XPLINK-64 stack pointer and must stay valid
++      during translated code so hardware faults (S0C4/S0C1 -> SIGSEGV/SIGILL)
++      enter LE's signal dispatcher instead of abending with SIGKILL.
++      Pass helper arguments 0..4 in r2, r3, r5, r6, r7. */
++   return ix < 2 ? ix + 2 : ix + 3;
++#else
+    return ix + 2;
++#endif
+ }
+ 
+ /* --------- Memory address expressions (amodes). --------- */

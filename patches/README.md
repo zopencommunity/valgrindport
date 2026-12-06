@@ -751,7 +751,28 @@ DLCB DLL leak roots, stack-trace object names, `fork()`, ESA/390
   `inaccessible_len` in `m_main.c` for small `--main-stacksize` and
   rejected `--alignment > 16` cleanly in `replacemalloc_core.c`.
   Covered by `coregrind/tests/io_bigframe.c` (32/32 in `run.sh`).
+- **Native `pthread_rwlock_*` / `mutex`/`cond` `init`/`destroy` and
+  hardware `SIGSEGV` delivery**: intercepted `pthread_rwlock_init`,
+  `destroy`, `rdlock`, `tryrdlock`, `wrlock`, `trywrlock`, `unlock`,
+  plus `pthread_mutex_init`/`destroy` and `pthread_cond_init`/`destroy`
+  (both base and UNIX03 descriptors in `syswrap-s390x-zos-pthr.c` and
+  `syswrap-s390x-zos.c`), dropping live `curl -I https://example.com`
+  (OpenSSL 4.0.2 / TLS 1.3) from 158,242 errors to 0 errors and
+  preventing multithreaded rwlock ECB waits from stalling. Reserved host
+  `R4` (LE's XPLINK-64 stack pointer) out of VEX's s390x allocatable
+  register universe (`VEX-host_s390_defs.h.patch`,
+  `VEX-host_s390_defs.c.patch`, passing helper args 0..4 in
+  `R2, R3, R5, R6, R7` in `dispatch-s390x-zos.s` and
+  `zvex/zvexdisp.s`), kept `R4` on the C caller's real XPLINK frame in
+  `DRUN` (storing context in caller DSA via `pub_core_dispatch.h`),
+  stopped passing `SA_ONSTACK` to LE's `sigaction()` in
+  `m_syscall-zos.c`, and made `VG_(make_coredump)` a no-op in
+  `zos-todo.c` so hardware faults (`S0C4` -> `SIGSEGV`) deliver cleanly
+  both to client `sigaction(SIGSEGV)` handlers and to Valgrind's
+  default-action crash reporter. Covered by
+  `coregrind/tests/rwlock_segv.c` and `zvex/crash` (34/34 in `run.sh`,
+  56/56 in `zopen_vg_check`).
 
-`coregrind/zos-todo.c` names what is left (11 stubs, each a panic
+`coregrind/zos-todo.c` names what is left (10 stubs, each a panic
 naming itself: Linux `do_syscall_for_client_WRK`, ELF/PDB debuginfo,
 coredumps, `pre_exec_check`, and Linux `index` redir).

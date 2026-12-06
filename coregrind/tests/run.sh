@@ -74,6 +74,13 @@ clang -m64 -fzos-le-char-mode=ascii -D_XOPEN_SOURCE=600 -o io_bigframe "$here/io
 check "io_bigframe: clean" 'grep -q "io_bigframe: io=1 m=.* th=1" io_bigframe.out && grep -q "ERROR SUMMARY: 0 errors" io_bigframe.out'
 "$MC" ./io_bigframe uninit > io_bigframe_u.out 2>&1
 check "io_bigframe: uninit send" 'grep -q "Syscall param send(buf) points to uninitialised" io_bigframe_u.out && grep -q "ERROR SUMMARY: 1 errors" io_bigframe_u.out'
+clang -m64 -fzos-le-char-mode=ascii -D_XOPEN_SOURCE=600 -o rwlock_segv "$here/rwlock_segv.c" || exit 2
+"$MC" --leak-check=full ./rwlock_segv > rwlock_segv.out 2>&1
+check "rwlock_segv: clean" 'grep -q "rwlock_segv: val=300" rwlock_segv.out && grep -q "rwlock_segv: caught SIGSEGV ok" rwlock_segv.out && grep -q "ERROR SUMMARY: 0 errors" rwlock_segv.out'
+if [ -x "$LIB/crash" ]; then
+  "$MC" "$LIB/crash" > crash.out 2>&1 || true
+  check "crash: SIGSEGV report" 'grep -q "Process terminating with default action of signal 11 (SIGSEGV)" crash.out && grep -q "ERROR SUMMARY: 1 errors" crash.out'
+fi
 if clang -m64 -fzos-le-char-mode=ascii -fPIC -shared -o libimpdll2.so "$here/impdll2.c" \
    && [ -s libimpdll2.x ] \
    && clang -m64 -fzos-le-char-mode=ascii -fPIC -shared -o libimpdll1.so "$here/impdll1.c" libimpdll2.x \

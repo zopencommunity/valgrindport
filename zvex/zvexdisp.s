@@ -136,7 +136,8 @@ ZVEVCF   DS    0H
 *
 *---------------------------------------------------------------------
 * ZVTHUNK - a C helper call from VEX's code: R0 -> the helper's
-* descriptor, arguments in R2-R6, return to R14 with the result in R2.
+* descriptor, arguments in R2, R3, R5, R6, R7 (R4 is reserved as the
+* LE XPLINK stack pointer), return to R14 with the result in R2.
 * The context is found from R13 (the guest state, which XPLINK keeps),
 * not R15: VEX moves R15 down for a helper that returns a V128 there.
 *---------------------------------------------------------------------
@@ -145,12 +146,12 @@ ZVTHUNK  DS    0H
          STG   R7,CTX_TR7-CTXLEN(,R13)
          STG   R12,CTX_TR12-CTXLEN(,R13)
          STG   R14,CTX_TR14-CTXLEN(,R13)
-         LGR   R1,R2               Arguments 1-3
+         LG    R4,CTX_LER4-CTXLEN(,R13)  The LE stack (already in R4)
+         STG   R6,2200(,R4)        Arguments 4 and 5 (from R6, R7)
+         STG   R7,2208(,R4)
+         LGR   R1,R2               Arguments 1-3 (from R2, R3, R5)
          LGR   R2,R3
-         LGR   R3,R4
-         LG    R4,CTX_LER4-CTXLEN(,R13)  The LE stack
-         STG   R5,2200(,R4)        Arguments 4 and 5
-         STG   R6,2208(,R4)
+         LGR   R3,R5
          LG    R12,CTX_LR12-CTXLEN(,R13)
          LGR   R5,R0
          LG    R6,8(,R5)           Entry point

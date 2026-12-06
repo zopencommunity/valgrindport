@@ -1,8 +1,40 @@
 diff --git a/VEX/priv/host_s390_defs.c b/VEX/priv/host_s390_defs.c
-index df5f398..fec41b8 100644
+index df5f398..f256021 100644
 --- a/VEX/priv/host_s390_defs.c
 +++ b/VEX/priv/host_s390_defs.c
-@@ -8812,6 +8812,11 @@ s390_insn_clz_emit(UChar *buf, const s390_insn *insn)
+@@ -483,6 +483,9 @@ getRRegUniverse_S390(void)
+       ru->regs[ru->size++] = s390_hreg_gpr(regno);
+    }
+    for (UInt regno = 1; regno <= 5; ++regno) {
++#if defined(VGO_zos)
++      if (regno == 4) continue;   /* z/OS: host r4 is LE's XPLINK stack ptr */
++#endif
+       gpr_index[regno] = ru->size;
+       ru->regs[ru->size++] = s390_hreg_gpr(regno);
+    }
+@@ -514,7 +517,11 @@ getRRegUniverse_S390(void)
+       r14 -- link register
+       r15 -- stack pointer
+    */
++#if defined(VGO_zos)
++   UInt other[] = { 0, 4, 12, 13, 14, 15 };
++#else
+    UInt other[] = { 0, 12, 13, 14, 15 };
++#endif
+    for (UInt i = 0; i < sizeof other / sizeof other[0]; ++i) {
+       gpr_index[other[i]] = ru->size;
+       ru->regs[ru->size++] = s390_hreg_gpr(other[i]);
+@@ -873,6 +880,9 @@ s390_insn_get_reg_usage(HRegUsage *u, const s390_insn *insn)
+          volatile registers are: r0 - r5. Valgrind's register allocator
+          does not know about r0, so we can leave that out */
+       for (i = 1; i <= 5; ++i) {
++#if defined(VGO_zos)
++         if (i == 4) continue;
++#endif
+          addHRegUse(u, HRmWrite, s390_hreg_gpr(i));
+       }
+ 
+@@ -8812,6 +8822,11 @@ s390_insn_clz_emit(UChar *buf, const s390_insn *insn)
  
  
  /* Returns a value == BUF to denote failure, != BUF to denote success. */
@@ -14,7 +46,7 @@ index df5f398..fec41b8 100644
  static UChar *
  s390_insn_helper_call_emit(UChar *buf, const s390_insn *insn)
  {
-@@ -8855,7 +8860,19 @@ s390_insn_helper_call_emit(UChar *buf, const s390_insn *insn)
+@@ -8855,7 +8870,19 @@ s390_insn_helper_call_emit(UChar *buf, const s390_insn *insn)
        r1 is the only choice.
        Also, need to arrange for the return address be put into the
        link-register */

@@ -3318,10 +3318,10 @@ index b9cf0e6..9b136fb 100644
        involving checking syscall arguments. So when processing a syscall just
 diff --git a/coregrind/m_syscall-zos.c b/coregrind/m_syscall-zos.c
 new file mode 100644
-index 0000000..b89d47e
+index 0000000..e27743e
 --- /dev/null
 +++ b/coregrind/m_syscall-zos.c
-@@ -0,0 +1,1049 @@
+@@ -0,0 +1,1063 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The core's system calls on z/OS: Linux's, done with LE's.    ---*/
 +/*---                                                 m_syscall-zos.c ---*/
@@ -3726,19 +3726,24 @@ index 0000000..b89d47e
 +static SysRes do_sigaction ( UWord lsig, const struct vki_sigaction* lact,
 +                             struct vki_sigaction* lold )
 +{
++   static struct vki_sigaction saved[_VKI_NSIG + 1];
++   static Bool has_saved[_VKI_NSIG + 1];
 +   struct sigaction za, zo;
 +   int zsig = sig_to_zos((int)lsig);
 +   l_handler_t prev;
++   struct vki_sigaction prev_act;
++   Bool had_saved;
 +   if (lsig == 0 || lsig > _VKI_NSIG) return err(VKI_EINVAL);
 +   if (zsig <= 0) {
 +      /* a Linux signal z/OS does not have: taken, never delivered (so
 +         the core's probe of the signals goes on to the last) */
-+      static struct vki_sigaction virt[_VKI_NSIG + 1];
-+      if (lold) *lold = virt[lsig];
-+      if (lact) virt[lsig] = *lact;
++      if (lold) *lold = saved[lsig];
++      if (lact) { saved[lsig] = *lact; has_saved[lsig] = True; }
 +      return VG_(mk_SysRes_Success)( 0 );
 +   }
 +   prev = l_handlers[lsig];
++   prev_act = saved[lsig];
++   had_saved = has_saved[lsig];
 +   if (lact) {
 +      VG_(memset)( &za, 0, sizeof(za) );
 +      if (lact->ksa_handler == VKI_SIG_DFL || lact->ksa_handler == VKI_SIG_IGN) {
@@ -3756,26 +3761,35 @@ index 0000000..b89d47e
 +   }
 +   if (sigaction( zsig, lact ? &za : NULL, &zo ) == -1)
 +      return res(-1);
-+   if (lact)
++   if (lact) {
 +      l_handlers[lsig] = (lact->ksa_handler == VKI_SIG_DFL
 +                          || lact->ksa_handler == VKI_SIG_IGN)
 +                         ? NULL : (l_handler_t)lact->ksa_handler;
++      saved[lsig] = *lact;
++      has_saved[lsig] = True;
++   }
 +   if (lold) {
-+      VG_(memset)( lold, 0, sizeof(*lold) );
-+      if ((zo.sa_flags & SA_SIGINFO) && zo.sa_sigaction == sig_dispatch && prev)
-+         lold->ksa_handler = (__vki_sighandler_t)prev;
-+      else if (zo.sa_handler == SIG_IGN)
-+         lold->ksa_handler = VKI_SIG_IGN;
-+      else
-+         lold->ksa_handler = VKI_SIG_DFL;
-+      sigset_from_zos( &zo.sa_mask, &lold->sa_mask );
-+      if (zo.sa_flags & SA_ONSTACK)   lold->sa_flags |= VKI_SA_ONSTACK;
-+      if (zo.sa_flags & SA_RESTART)   lold->sa_flags |= VKI_SA_RESTART;
-+      if (zo.sa_flags & SA_NODEFER)   lold->sa_flags |= VKI_SA_NODEFER;
-+      if (zo.sa_flags & SA_RESETHAND) lold->sa_flags |= VKI_SA_RESETHAND;
-+      if (zo.sa_flags & SA_NOCLDSTOP) lold->sa_flags |= VKI_SA_NOCLDSTOP;
-+      if (lold->ksa_handler != VKI_SIG_DFL && lold->ksa_handler != VKI_SIG_IGN)
-+         lold->sa_flags |= VKI_SA_SIGINFO;
++      if (had_saved) {
++         /* z/OS ignores/normalizes sa_flags (and has no sa_restorer) on
++            SIG_DFL/SIG_IGN, while m_signals.c asserts exact round-trip */
++         *lold = prev_act;
++      } else {
++         VG_(memset)( lold, 0, sizeof(*lold) );
++         if ((zo.sa_flags & SA_SIGINFO) && zo.sa_sigaction == sig_dispatch && prev)
++            lold->ksa_handler = (__vki_sighandler_t)prev;
++         else if (zo.sa_handler == SIG_IGN)
++            lold->ksa_handler = VKI_SIG_IGN;
++         else
++            lold->ksa_handler = VKI_SIG_DFL;
++         sigset_from_zos( &zo.sa_mask, &lold->sa_mask );
++         if (zo.sa_flags & SA_ONSTACK)   lold->sa_flags |= VKI_SA_ONSTACK;
++         if (zo.sa_flags & SA_RESTART)   lold->sa_flags |= VKI_SA_RESTART;
++         if (zo.sa_flags & SA_NODEFER)   lold->sa_flags |= VKI_SA_NODEFER;
++         if (zo.sa_flags & SA_RESETHAND) lold->sa_flags |= VKI_SA_RESETHAND;
++         if (zo.sa_flags & SA_NOCLDSTOP) lold->sa_flags |= VKI_SA_NOCLDSTOP;
++         if (lold->ksa_handler != VKI_SIG_DFL && lold->ksa_handler != VKI_SIG_IGN)
++            lold->sa_flags |= VKI_SA_SIGINFO;
++      }
 +   }
 +   return VG_(mk_SysRes_Success)( 0 );
 +}
@@ -6993,7 +7007,7 @@ index b0056b6..2d6f4cc 100644
  
  static MC_Mempool *find_mp_of_chunk (MC_Chunk* mc_search)
 diff --git a/memcheck/mc_main.c b/memcheck/mc_main.c
-index 8e5a22d..a53a236 100644
+index 8e5a22d..9592c94 100644
 --- a/memcheck/mc_main.c
 +++ b/memcheck/mc_main.c
 @@ -30,6 +30,11 @@
@@ -7106,7 +7120,7 @@ index 8e5a22d..a53a236 100644
  
     /* Auxiliary primary maps */
     init_auxmap_L1_L2();
-@@ -8558,6 +8596,100 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
+@@ -8558,6 +8596,121 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
     return True;
  }
  
@@ -7151,10 +7165,26 @@ index 8e5a22d..a53a236 100644
 +static void zos_mark_pointee ( ThreadId tid, Addr c )
 +{
 +   MC_Chunk* mc;
-+   if (!c || (c & 7)) return;
++   if (!c || c < 0x1000) return;
 +   mc = VG_(HT_lookup)( MC_(malloc_list), (UWord)c );
-+   if (mc) zos_mark_range( tid, mc->data,
-+                           mc->szB < ZOS_MARK_MAX ? mc->szB : ZOS_MARK_MAX );
++   if (mc) {
++      zos_mark_range( tid, mc->data,
++                      mc->szB < ZOS_MARK_MAX ? mc->szB : ZOS_MARK_MAX );
++      return;
++   }
++   /* Also handle interior pointers into a heap block (e.g. &ent->st or
++      buf+off passed to lstat/getcwd/pread), up to 64 KB from c */
++   if (get_vabits2(c) == VA_BITS2_UNDEFINED) {
++      VG_(HT_ResetIter)( MC_(malloc_list) );
++      while ((mc = VG_(HT_Next)( MC_(malloc_list) )) != NULL) {
++         if (c >= mc->data && c < mc->data + mc->szB) {
++            SizeT rem = mc->data + mc->szB - c;
++            if (rem > 65536) rem = 65536;
++            zos_mark_range( tid, c, rem );
++            return;
++         }
++      }
++   }
 +}
 +
 +static void mc_zos_native_pre ( ThreadId tid, const ULong* regs )
@@ -7162,7 +7192,7 @@ index 8e5a22d..a53a236 100644
 +   ThreadState* tst = VG_(get_ThreadState)(tid);
 +   Addr sp = regs[4] + 2048, top = tst->client_stack_highest_byte;
 +   Addr plist = regs[1];
-+   Int r, i;
++   Int i;
 +   if (!zos_marked) {
 +      zos_marked = VG_(calloc)( "mc.zos_marked", VG_N_THREADS * ZOS_MAX_MARKED,
 +                                sizeof(ZosRange) );
@@ -7171,16 +7201,21 @@ index 8e5a22d..a53a236 100644
 +   zos_n_marked[tid] = 0;
 +   if (top && sp <= top && top - sp < tst->client_stack_szB)
 +      zos_mark_range( tid, sp, top + 1 - sp );
-+   for (r = 0; r < 16; r++)
-+      zos_mark_pointee( tid, regs[r] );
++   /* OS-linkage callable services receive all buffer pointers via the
++      parameter list in R1 (not callee-saved R2..R12, which may hold
++      unrelated live heap pointers). */
 +   if (plist && !(plist & 7))
 +      for (i = 0; i < 12; i++) {
-+         ULong p;
++         ULong raw, p;
++         Bool last;
 +         if (!VG_(zos_readable)( plist + 8 * i, 8 )) break;
-+         p = *(const ULong*)(plist + 8 * i);
++         raw = *(const ULong*)(plist + 8 * i);
++         last = (raw & (1ULL << 63)) != 0;
++         p = raw & ~(1ULL << 63);
 +         zos_mark_pointee( tid, p );
 +         if (p && !(p & 7) && VG_(zos_readable)( p, 8 ))
 +            zos_mark_pointee( tid, *(const ULong*)p );
++         if (last) break;
 +      }
 +}
 +
@@ -7207,7 +7242,7 @@ index 8e5a22d..a53a236 100644
  static void mc_pre_clo_init(void)
  {
     VG_(details_name)            ("Memcheck");
-@@ -8656,6 +8788,10 @@ static void mc_pre_clo_init(void)
+@@ -8656,6 +8809,10 @@ static void mc_pre_clo_init(void)
     VG_(track_post_mem_write)      ( mc_post_mem_write );
  
     VG_(track_post_reg_write)                  ( mc_post_reg_write );

@@ -530,7 +530,7 @@ index 485213d..aa40819 100644
     if (regno == 11) { *a = regs->fp; return True; }
  #  elif defined(VGP_mips32_linux) || defined(VGP_nanomips_linux)
 diff --git a/coregrind/m_debuginfo/debuginfo.c b/coregrind/m_debuginfo/debuginfo.c
-index 6f3c281..6b7b9db 100644
+index 6f3c281..821bef4 100644
 --- a/coregrind/m_debuginfo/debuginfo.c
 +++ b/coregrind/m_debuginfo/debuginfo.c
 @@ -31,7 +31,9 @@
@@ -731,6 +731,19 @@ index 6f3c281..6b7b9db 100644
         VG_STREQ("__libc_start_main",  name) ||  // glibc glibness
         VG_STREQ("__libc_start_call_main",  name) ||  // glibc glibness
         VG_STREQN(18, "__libc_start_main.", name) || // gcc optimization
+@@ -2659,6 +2775,12 @@ Bool VG_(get_objname) ( DiEpoch ep, Addr a, const HChar** objname )
+       *objname = filename;
+       return True;
+    }
++#  if defined(VGO_zos)
++   if ( (filename = VG_(zos_objname)(a)) != NULL ) {
++      *objname = filename;
++      return True;
++   }
++#  endif
+    return False;
+ }
+ 
 diff --git a/coregrind/m_debuginfo/priv_readpdb.h b/coregrind/m_debuginfo/priv_readpdb.h
 index 49f2429..c5476e2 100644
 --- a/coregrind/m_debuginfo/priv_readpdb.h
@@ -4819,10 +4832,10 @@ index 0000000..4bd5ad0
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..78640d8
+index 0000000..13035cf
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,1198 @@
+@@ -0,0 +1,1296 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -5367,6 +5380,104 @@ index 0000000..78640d8
 +      }
 +   }
 +   return n;
++}
++
++static HChar zos_path_e2a ( UChar c )
++{
++   if (c >= 0x81 && c <= 0x89) return (HChar)('a' + c - 0x81);
++   if (c >= 0x91 && c <= 0x99) return (HChar)('j' + c - 0x91);
++   if (c >= 0xA2 && c <= 0xA9) return (HChar)('s' + c - 0xA2);
++   if (c >= 0xC1 && c <= 0xC9) return (HChar)('A' + c - 0xC1);
++   if (c >= 0xD1 && c <= 0xD9) return (HChar)('J' + c - 0xD1);
++   if (c >= 0xE2 && c <= 0xE9) return (HChar)('S' + c - 0xE2);
++   if (c >= 0xF0 && c <= 0xF9) return (HChar)('0' + c - 0xF0);
++   switch (c) {
++      case 0x40: return ' ';
++      case 0x4B: return '.';
++      case 0x4D: return '(';
++      case 0x4E: return '+';
++      case 0x5B: return '$';
++      case 0x5D: return ')';
++      case 0x60: return '-';
++      case 0x61: return '/';
++      case 0x6D: return '_';
++      case 0x7A: return ':';
++      case 0x7B: return '#';
++      case 0x7C: return '@';
++      case 0x7D: return '\'';
++      case 0xA1: return '~';
++      default:   return '?';
++   }
++}
++
++#define N_OBJ_CACHE 256
++static struct {
++   Addr  start;
++   Addr  end;
++   HChar name[256];
++} obj_cache[N_OBJ_CACHE];
++static UInt n_obj_cache;
++static Addr obj_cache_tail;
++
++static void refresh_obj_cache ( void )
++{
++   Addr cur_a = client_dlcb;
++   UInt steps = 0;
++   n_obj_cache = 0;
++   obj_cache_tail = 0;
++   while (cur_a && !(cur_a & 7) && steps++ < 512 && n_obj_cache < N_OBJ_CACHE) {
++      const ULong* b;
++      Addr load_a, name_a;
++      SizeT load_len;
++      UInt nlen, i;
++      if (!VG_(zos_readable)( cur_a, 20 * sizeof(ULong) )) break;
++      b = (const ULong*)cur_a;
++      if ((UInt)(b[19] >> 32) != 0xC4D3C3C2U) break;   /* "DLCB" */
++      obj_cache_tail = cur_a;
++      load_a   = (Addr)b[2];
++      load_len = (SizeT)(UInt)(b[4] >> 32);
++      nlen     = (UInt)(b[11] >> 48);
++      name_a   = (Addr)b[12];
++      if (load_a && load_len && nlen && name_a
++          && VG_(zos_readable)( name_a, nlen )) {
++         const UChar* ep = (const UChar*)name_a;
++         if (nlen >= sizeof(obj_cache[0].name))
++            nlen = sizeof(obj_cache[0].name) - 1;
++         obj_cache[n_obj_cache].start = load_a;
++         obj_cache[n_obj_cache].end   = load_a + load_len;
++         for (i = 0; i < nlen; i++)
++            obj_cache[n_obj_cache].name[i] = zos_path_e2a(ep[i]);
++         while (nlen > 0 && obj_cache[n_obj_cache].name[nlen - 1] == ' ')
++            nlen--;
++         obj_cache[n_obj_cache].name[nlen] = '\0';
++         if (nlen > 0) n_obj_cache++;
++      }
++      cur_a = (Addr)b[0];
++   }
++}
++
++const HChar* VG_(zos_objname) ( Addr a )
++{
++   UInt i;
++   if (!client_dlcb) return NULL;
++   a &= ~(Addr)1;
++   for (i = 0; i < n_obj_cache; i++)
++      if (a >= obj_cache[i].start && a < obj_cache[i].end)
++         return obj_cache[i].name;
++   /* Fast path on cache miss: if our recorded tail DLCB is still valid
++      and still has next == NULL, no new DLL has been loaded since the
++      last walk. */
++   if (obj_cache_tail
++       && VG_(zos_readable)( obj_cache_tail, 20 * sizeof(ULong) )) {
++      const ULong* tb = (const ULong*)obj_cache_tail;
++      if ((UInt)(tb[19] >> 32) == 0xC4D3C3C2U && tb[0] == 0)
++         return NULL;
++   }
++   refresh_obj_cache();
++   for (i = 0; i < n_obj_cache; i++)
++      if (a >= obj_cache[i].start && a < obj_cache[i].end)
++         return obj_cache[i].name;
++   return NULL;
 +}
 +
 +static void find_stubs ( void )
@@ -6611,10 +6722,10 @@ index f8a5c3a..9957cea 100644
  
  /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_syswrap.h b/coregrind/pub_core_syswrap.h
-index 0b6fa5d..818c969 100644
+index 0b6fa5d..324640a 100644
 --- a/coregrind/pub_core_syswrap.h
 +++ b/coregrind/pub_core_syswrap.h
-@@ -111,6 +111,27 @@ extern void fd_before_pp_Error (const Error*);
+@@ -111,6 +111,30 @@ extern void fd_before_pp_Error (const Error*);
  extern void fd_pp_Error (const Error*);
  extern UInt fd_update_extra (const Error*);
  
@@ -6637,6 +6748,9 @@ index 0b6fa5d..818c969 100644
 +extern UInt VG_(zos_leak_roots)      ( Addr* as, SizeT* ns, UInt max );
 +/* The name of the entry the core replaces at a (malloc...), or NULL */
 +extern const HChar* VG_(zos_intercept_name) ( Addr a );
++/* The name of the loaded client executable or DLL containing code address a,
++   from LE's live DLCB chain, or NULL */
++extern const HChar* VG_(zos_objname)        ( Addr a );
 +#endif
 +
  #endif   // __PUB_CORE_SYSWRAP_H

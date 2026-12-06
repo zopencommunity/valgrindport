@@ -57,15 +57,29 @@ clang -m64 -fzos-le-char-mode=ebcdic -o ebcdic "$here/ebcdic.c" || exit 2
 VG_EBC_TEST=ok "$MC" --leak-check=full ./ebcdic hello > ebcdic.out 2> ebcdic.err
 check "ebcdic: output" 'grep -q "ebcdic: argc=2 arg1=hello env=ok p=hi" ebcdic.out'
 check "ebcdic: clean" 'grep -q "ERROR SUMMARY: 0 errors" ebcdic.err'
-clang -m64 -fzos-le-char-mode=ascii -fPIC -shared -o libimpdll2.so "$here/impdll2.c" || exit 2
-clang -m64 -fzos-le-char-mode=ascii -fPIC -shared -o libimpdll1.so "$here/impdll1.c" libimpdll2.x || exit 2
-clang -m64 -fzos-le-char-mode=ascii -o impdll "$here/impdll.c" libimpdll1.x || exit 2
-clang -m64 -fzos-le-char-mode=ascii -DLAZY_MODE -o impdll_lazy "$here/impdll.c" || exit 2
-LIBPATH="$T:${LIBPATH:-/usr/lib:/lib}" "$MC" --leak-check=full ./impdll > impdll.out 2>&1
-check "impdll: direct+transitive" 'grep -q "impdll: r=0x96" impdll.out && grep -q "definitely lost: 432 bytes in 2 blocks" impdll.out && grep -q "still reachable: 5,244 bytes in 4 blocks" impdll.out'
-check "impdll: objname" 'grep -q "dll2_work (in .*libimpdll2.so)" impdll.out && grep -q "dll1_work (in .*libimpdll1.so)" impdll.out'
-LIBPATH="$T:${LIBPATH:-/usr/lib:/lib}" "$MC" --leak-check=full ./impdll_lazy 1 > impdll_lazy.out 2>&1
-check "impdll: lazy+overflow" 'grep -q "Invalid write of size 1" impdll_lazy.out && grep -q "definitely lost: 432 bytes in 2 blocks" impdll_lazy.out && grep -q "still reachable: 5,244 bytes in 4 blocks" impdll_lazy.out'
+clang -m64 -fzos-le-char-mode=ascii -o errno_snap "$here/errno_snap.c" || exit 2
+"$MC" --leak-check=full ./errno_snap > errno_snap.out 2>&1
+check "errno_snap: clean" 'grep -q "errno_snap: ok entries=" errno_snap.out && grep -q "ERROR SUMMARY: 0 errors" errno_snap.out'
+if clang -m64 -fzos-le-char-mode=ascii -fPIC -shared -o libimpdll2.so "$here/impdll2.c" \
+   && [ -s libimpdll2.x ] \
+   && clang -m64 -fzos-le-char-mode=ascii -fPIC -shared -o libimpdll1.so "$here/impdll1.c" libimpdll2.x \
+   && [ -s libimpdll1.x ] \
+   && clang -m64 -fzos-le-char-mode=ascii -o impdll "$here/impdll.c" libimpdll1.x \
+   && clang -m64 -fzos-le-char-mode=ascii -DLAZY_MODE -o impdll_lazy "$here/impdll.c" \
+   && clang -m64 -fzos-le-char-mode=ascii -DRELOAD_MODE -o impdll_reload "$here/impdll.c"; then
+  LIBPATH="$T:${LIBPATH:-/usr/lib:/lib}" "$MC" --leak-check=full ./impdll > impdll.out 2>&1
+  check "impdll: direct+transitive" 'grep -q "impdll: r=0x96" impdll.out && grep -q "definitely lost: 432 bytes in 2 blocks" impdll.out && grep -q "still reachable: 5,244 bytes in 4 blocks" impdll.out'
+  check "impdll: objname" 'grep -q "dll2_work (in .*libimpdll2.so)" impdll.out && grep -q "dll1_work (in .*libimpdll1.so)" impdll.out && grep -q "main (in .*impdll)" impdll.out'
+  LIBPATH="$T:${LIBPATH:-/usr/lib:/lib}" "$MC" --leak-check=full ./impdll_lazy 1 > impdll_lazy.out 2>&1
+  check "impdll: lazy+overflow" 'grep -q "Invalid write of size 1" impdll_lazy.out && grep -q "definitely lost: 432 bytes in 2 blocks" impdll_lazy.out && grep -q "still reachable: 5,244 bytes in 4 blocks" impdll_lazy.out'
+  LIBPATH="$T:${LIBPATH:-/usr/lib:/lib}" "$MC" --leak-check=full ./impdll_reload > impdll_reload.out 2>&1
+  check "impdll: dlclose+reload" 'grep -q "impdll: r=0x96" impdll_reload.out && grep -q "dll2_work (in .*libimpdll2.so)" impdll_reload.out && grep -q "Invalid write of size 1" impdll_reload.out'
+else
+  echo "[DIFFERENT] impdll: direct+transitive"
+  echo "[DIFFERENT] impdll: objname"
+  echo "[DIFFERENT] impdll: lazy+overflow"
+  echo "[DIFFERENT] impdll: dlclose+reload"
+fi
 BDIR=$(cd "$(dirname "$MC")" && pwd)
 if [ -x "$BDIR/none-s390x-zos" ]; then
   "$BDIR/none-s390x-zos" ./svcdef > none.out 2>&1

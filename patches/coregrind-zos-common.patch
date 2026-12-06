@@ -530,7 +530,7 @@ index 485213d..aa40819 100644
     if (regno == 11) { *a = regs->fp; return True; }
  #  elif defined(VGP_mips32_linux) || defined(VGP_nanomips_linux)
 diff --git a/coregrind/m_debuginfo/debuginfo.c b/coregrind/m_debuginfo/debuginfo.c
-index 6f3c281..821bef4 100644
+index 6f3c281..aa1987e 100644
 --- a/coregrind/m_debuginfo/debuginfo.c
 +++ b/coregrind/m_debuginfo/debuginfo.c
 @@ -31,7 +31,9 @@
@@ -731,12 +731,13 @@ index 6f3c281..821bef4 100644
         VG_STREQ("__libc_start_main",  name) ||  // glibc glibness
         VG_STREQ("__libc_start_call_main",  name) ||  // glibc glibness
         VG_STREQN(18, "__libc_start_main.", name) || // gcc optimization
-@@ -2659,6 +2775,12 @@ Bool VG_(get_objname) ( DiEpoch ep, Addr a, const HChar** objname )
+@@ -2659,6 +2775,13 @@ Bool VG_(get_objname) ( DiEpoch ep, Addr a, const HChar** objname )
        *objname = filename;
        return True;
     }
 +#  if defined(VGO_zos)
-+   if ( (filename = VG_(zos_objname)(a)) != NULL ) {
++   if ( eq_DiEpoch(ep, VG_(current_DiEpoch)())
++        && (filename = VG_(zos_objname)(a)) != NULL ) {
 +      *objname = filename;
 +      return True;
 +   }
@@ -1253,10 +1254,10 @@ index de0991c..3c78dc5 100644
  
 diff --git a/coregrind/m_initimg/initimg-zos.c b/coregrind/m_initimg/initimg-zos.c
 new file mode 100644
-index 0000000..2db6470
+index 0000000..874b38b
 --- /dev/null
 +++ b/coregrind/m_initimg/initimg-zos.c
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,389 @@
 +/*--------------------------------------------------------------------*/
 +/*--- Startup: create initial process image on z/OS                ---*/
 +/*---                                                 initimg-zos.c ---*/
@@ -1472,21 +1473,10 @@ index 0000000..2db6470
 +   client_load     = b2[1];
 +   client_load_len = *(const UInt*)((const UChar*)b2 + 24);
 +   wsa             = b1[5];
-+   /* the WSA's length: LE's block has its address again with the
-+      length after it; fall back to the LE 64-bit heap chunk header
-+      at wsa-16 ("HANQ" segment pointer + chunk size) when a module
-+      has many ctor/dtor entries pushing the pair past b1[95]. */
-+   for (i = 6; i < 96 && !wsa_len; i++)
-+      if (b1[i] == wsa && b1[i + 1] && b1[i + 1] < (1UL << 28)
-+          && !(b1[i + 1] & 7))
-+         wsa_len = b1[i + 1];
-+   if (!wsa_len && wsa && !(wsa & 7)) {
-+      const ULong* hdr = (const ULong*)(wsa - 16);
-+      const ULong* seg = (const ULong*)hdr[0];
-+      if (seg && !((Addr)seg & 0xfff) && (UInt)(seg[0] >> 32) == 0xC8C1D5D8U
-+          && hdr[1] > 16 && hdr[1] < (1UL << 30))
-+         wsa_len = hdr[1] - 16;
-+   }
++   /* Guarded WSA address/length lookup shared with syswrap-s390x-zos.c
++      (handles both the LE 64-bit "HANQ" heap chunk header and the early
++      DLCB (wsa, len) pair, clamped to readable storage). */
++   (void)VG_(zos_dlcb_wsa)( (Addr)b1, &wsa, &wsa_len );
 +
 +   entry = find_function( client_load, client_load + client_load_len, "main" );
 +   if (!entry) {
@@ -3341,10 +3331,10 @@ index b9cf0e6..9b136fb 100644
        involving checking syscall arguments. So when processing a syscall just
 diff --git a/coregrind/m_syscall-zos.c b/coregrind/m_syscall-zos.c
 new file mode 100644
-index 0000000..ea8c29f
+index 0000000..687fc9d
 --- /dev/null
 +++ b/coregrind/m_syscall-zos.c
-@@ -0,0 +1,1078 @@
+@@ -0,0 +1,1087 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The core's system calls on z/OS: Linux's, done with LE's.    ---*/
 +/*---                                                 m_syscall-zos.c ---*/
@@ -4247,14 +4237,18 @@ index 0000000..ea8c29f
 +
 +/* Can the core read [a, a+n)? (z/OS has no list of what is mapped,
 +   and the core may look at memory it has not seen: a write of it to a
-+   pipe fails with EFAULT where it can't.) */
++   pipe fails with EFAULT where it can't. One byte per 4 KB page is
++   sufficient given hardware page granularity; errno is saved/restored
++   so the non-blocking drain loop never leaks EAGAIN into client code.) */
 +Bool VG_(zos_readable) ( Addr a, SizeT n )
 +{
 +   static int fds[2] = { -1, -1 };
 +   int saved_errno = errno;
-+   char buf[1];
++   char buf[64];
 +   Addr p;
 +   Bool ok = True;
++   if (n == 0) return True;
++   if (n > (1UL << 31) || a + n < a) return False;
 +   if (fds[0] < 0) {
 +      if (pipe(fds) == -1) { errno = saved_errno; return False; }
 +      fcntl(fds[0], F_SETFL, O_NONBLOCK);
@@ -4263,8 +4257,13 @@ index 0000000..ea8c29f
 +   for (p = a & ~(Addr)4095; p < a + n; p += 4096) {
 +      Addr q = p < a ? a : p;
 +      ssize_t w = write(fds[1], (const void*)q, 1);
++      if (w != 1 && errno == EAGAIN) {
++         /* Drain any stale bytes (e.g. from an interrupted probe) and retry */
++         while (read(fds[0], buf, sizeof(buf)) > 0) ;
++         w = write(fds[1], (const void*)q, 1);
++      }
 +      if (w != 1) { ok = False; break; }
-+      (void)read(fds[0], buf, 1);
++      while (read(fds[0], buf, sizeof(buf)) > 0) ;
 +   }
 +   errno = saved_errno;
 +   return ok;
@@ -4832,10 +4831,10 @@ index 0000000..4bd5ad0
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..13035cf
+index 0000000..999c047
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,1296 @@
+@@ -0,0 +1,1366 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -5100,8 +5099,15 @@ index 0000000..13035cf
 +      if (rc == 0) {
 +         VG_(memcpy)( (void*)a1, &pt, sizeof(pt) );
 +         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid, a1, sizeof(pt) );
-+      } else
++      } else {
++         Bool need_discard = False;
++         VG_(deregister_stack)( ctst->os_state.stk_id );
++         ctst->os_state.stk_id = NULL_STK_ID;
++         (void)VG_(am_munmap_client)( &need_discard, sr_Res(sres), THREAD_STACK_SIZE );
++         ctst->client_stack_highest_byte = 0;
++         ctst->client_stack_szB = 0;
 +         ctst->status = VgTs_Empty;
++      }
 +      VG_(debugLog)(1, "syswrap-zos", "pthread_create: thread %u (%lld)\n", ctid, rc);
 +      g->guest_r3 = (ULong)rc;
 +      regs_written( tid, OFF(guest_r3), 8 );
@@ -5300,30 +5306,72 @@ index 0000000..13035cf
 +   client_dlcb = dlcb;
 +}
 +
-+static SizeT zos_dlcb_wsa_len ( const ULong* b, Addr wsa )
++/* LE 64-bit DLCB (eyecatcher "DLCB" = 0xC4D3C3C2 at b[19]>>32):
++   b[0] = next DLCB, b[1] = prev DLCB, b[2] = load point,
++   b[4]>>32 = loaded module length, b[5] = WSA address,
++   b[11]>>48 = module name length, b[12] = EBCDIC module name ptr. */
++#define DLCB_EYE  0xC4D3C3C2U
++#define HANQ_EYE  0xC8C1D5D8U
++
++static Bool zos_dlcb_valid ( Addr dlcb, const ULong** out_b )
 +{
++   const ULong* b;
++   if (!dlcb || (dlcb & 7) || !VG_(zos_readable)( dlcb, 20 * sizeof(ULong) ))
++      return False;
++   b = (const ULong*)dlcb;
++   if ((UInt)(b[19] >> 32) != DLCB_EYE)
++      return False;
++   *out_b = b;
++   return True;
++}
++
++Bool VG_(zos_dlcb_wsa) ( Addr dlcb, Addr* wsa_out, SizeT* len_out )
++{
++   const ULong* b;
++   Addr wsa;
++   SizeT len = 0;
++   Bool from_hanq = False;
++   if (!zos_dlcb_valid( dlcb, &b )) return False;
++   wsa = (Addr)b[5];
++   if (!wsa || (wsa & 7)) return False;
++
 +   /* Primary: LE 64-bit heap chunk header at wsa - 16 points to a
 +      page-aligned heap segment starting with EBCDIC "HANQ" (0xC8C1D5D8)
 +      and stores the total chunk size (including the 16-byte header) at
-+      wsa - 8. Works for any DLL regardless of ctor/dtor count. */
-+   if (wsa && !(wsa & 7) && VG_(zos_readable)( wsa - 16, 16 )) {
++      wsa - 8. Works for any module regardless of ctor/dtor count. */
++   if (wsa > 16 && VG_(zos_readable)( wsa - 16, 16 )) {
 +      const ULong* hdr = (const ULong*)(wsa - 16);
 +      Addr seg = (Addr)hdr[0];
 +      SizeT sz = (SizeT)hdr[1];
 +      if (seg && !(seg & 0xfff) && VG_(zos_readable)( seg, 8 )
-+          && (UInt)(*(const ULong*)seg >> 32) == 0xC8C1D5D8U
-+          && sz > 16 && sz < (1UL << 30))
-+         return sz - 16;
++          && (UInt)(*(const ULong*)seg >> 32) == HANQ_EYE
++          && sz > 16 && sz < (1UL << 30)) {
++         len = sz - 16;
++         from_hanq = True;
++      }
 +   }
 +   /* Fallback: scan early DLCB words for (wsa, len) pair */
-+   if (wsa && VG_(zos_readable)( (Addr)b, 97 * sizeof(ULong) )) {
++   if (!len && VG_(zos_readable)( dlcb, 97 * sizeof(ULong) )) {
 +      UInt i;
 +      for (i = 6; i < 96; i++)
 +         if (b[i] == wsa && b[i + 1] && b[i + 1] < (1UL << 28)
-+             && !(b[i + 1] & 7))
-+            return (SizeT)b[i + 1];
++             && !(b[i + 1] & 7)) {
++            len = (SizeT)b[i + 1];
++            break;
++         }
 +   }
-+   return 0;
++   /* Clamp against address wrap and unreadable tail pages */
++   if (len && (wsa + len < wsa || !VG_(zos_readable)( wsa, 8 )))
++      len = 0;
++   while (len > 8 && !VG_(zos_readable)( wsa + len - 8, 8 ))
++      len = len > 4096 ? len - 4096 : 0;
++   if (!len) return False;
++   if (from_hanq)
++      VG_(debugLog)(2, "syswrap", "z/OS: DLCB 0x%lx WSA 0x%lx len %lu (HANQ)\n",
++                    dlcb, wsa, len);
++   *wsa_out = wsa;
++   *len_out = len;
++   return True;
 +}
 +
 +static void keep ( Addr p )
@@ -5352,28 +5400,23 @@ index 0000000..13035cf
 +   if (client_dlcb) {
 +      Addr cur_a = client_dlcb;
 +      UInt steps = 0;
-+      while (cur_a && !(cur_a & 7) && steps++ < 512 && n < max) {
++      while (cur_a && steps++ < 512 && n < max) {
 +         const ULong* b;
 +         Addr wsa;
 +         SizeT len;
-+         Bool dup = False;
-+         if (!VG_(zos_readable)( cur_a, 20 * sizeof(ULong) )) break;
-+         b = (const ULong*)cur_a;
-+         if ((UInt)(b[19] >> 32) != 0xC4D3C3C2U) break;   /* "DLCB" */
-+         wsa = (Addr)b[5];
-+         if (wsa && !(wsa & 7)) {
-+            for (i = 0; i < n; i++)
-+               if (as[i] == wsa) { dup = True; break; }
++         if (!zos_dlcb_valid( cur_a, &b )) break;
++         if (VG_(zos_dlcb_wsa)( cur_a, &wsa, &len )) {
++            UInt j;
++            Bool dup = False;
++            for (j = 0; j < n; j++)
++               if (as[j] == wsa) { dup = True; break; }
 +            if (!dup) {
-+               len = zos_dlcb_wsa_len( b, wsa );
-+               if (len && VG_(zos_readable)( wsa, 8 )) {
-+                  as[n] = wsa;
-+                  ns[n] = len;
-+                  n++;
-+                  VG_(debugLog)(1, "syswrap", "z/OS: DLL leak root WSA "
-+                                "0x%lx (%lu bytes) from DLCB 0x%lx\n",
-+                                wsa, len, cur_a);
-+               }
++               as[n] = wsa;
++               ns[n] = len;
++               n++;
++               VG_(debugLog)(1, "syswrap", "z/OS: DLL leak root WSA "
++                             "0x%lx (%lu bytes) from DLCB 0x%lx\n",
++                             wsa, len, cur_a);
 +            }
 +         }
 +         cur_a = (Addr)b[0];   /* next DLCB */
@@ -5382,7 +5425,7 @@ index 0000000..13035cf
 +   return n;
 +}
 +
-+static HChar zos_path_e2a ( UChar c )
++static HChar zos_cp1047_to_ascii ( UChar c )
 +{
 +   if (c >= 0x81 && c <= 0x89) return (HChar)('a' + c - 0x81);
 +   if (c >= 0x91 && c <= 0x99) return (HChar)('j' + c - 0x91);
@@ -5394,89 +5437,110 @@ index 0000000..13035cf
 +   switch (c) {
 +      case 0x40: return ' ';
 +      case 0x4B: return '.';
++      case 0x4C: return '<';
 +      case 0x4D: return '(';
 +      case 0x4E: return '+';
++      case 0x4F: return '|';
++      case 0x50: return '&';
++      case 0x5A: return '!';
 +      case 0x5B: return '$';
++      case 0x5C: return '*';
 +      case 0x5D: return ')';
++      case 0x5E: return ';';
++      case 0x5F: return '^';
 +      case 0x60: return '-';
 +      case 0x61: return '/';
++      case 0x6A: return '|';
++      case 0x6B: return ',';
++      case 0x6C: return '%';
 +      case 0x6D: return '_';
++      case 0x6E: return '>';
++      case 0x6F: return '?';
++      case 0x79: return '`';
 +      case 0x7A: return ':';
 +      case 0x7B: return '#';
 +      case 0x7C: return '@';
 +      case 0x7D: return '\'';
++      case 0x7E: return '=';
++      case 0x7F: return '"';
 +      case 0xA1: return '~';
++      case 0xAD: case 0xBA: return '[';
++      case 0xBD: case 0xBB: return ']';
++      case 0xC0: return '{';
++      case 0xD0: return '}';
++      case 0xE0: return '\\';
 +      default:   return '?';
 +   }
 +}
 +
-+#define N_OBJ_CACHE 256
-+static struct {
-+   Addr  start;
-+   Addr  end;
-+   HChar name[256];
-+} obj_cache[N_OBJ_CACHE];
-+static UInt n_obj_cache;
-+static Addr obj_cache_tail;
++/* Append-only interned string table so pointers returned by VG_(zos_objname)
++   remain permanently valid (never overwritten in place). */
++#define N_INTERN_OBJNAMES 512
++static HChar* interned_objnames[N_INTERN_OBJNAMES];
++static UInt   n_interned_objnames;
 +
-+static void refresh_obj_cache ( void )
++static const HChar* intern_objname ( const HChar* s )
++{
++   UInt i;
++   for (i = 0; i < n_interned_objnames; i++)
++      if (VG_(strcmp)( interned_objnames[i], s ) == 0)
++         return interned_objnames[i];
++   if (n_interned_objnames < N_INTERN_OBJNAMES) {
++      HChar* copy = VG_(strdup)( "syswrap.objname", s );
++      interned_objnames[n_interned_objnames++] = copy;
++      return copy;
++   }
++   return NULL;
++}
++
++static Bool looks_ascii_path ( const UChar* p, UInt n )
++{
++   UInt i;
++   for (i = 0; i < n; i++)
++      if (p[i] < 0x20 || p[i] > 0x7E) return False;
++   return n > 0;
++}
++
++/* Walk LE's live DLCB chain so dlclose/reload changes are always seen
++   immediately (no stale cached ranges), and return a permanently
++   interned ASCII module name. */
++const HChar* VG_(zos_objname) ( Addr a )
 +{
 +   Addr cur_a = client_dlcb;
 +   UInt steps = 0;
-+   n_obj_cache = 0;
-+   obj_cache_tail = 0;
-+   while (cur_a && !(cur_a & 7) && steps++ < 512 && n_obj_cache < N_OBJ_CACHE) {
++   if (!cur_a) return NULL;
++   if (a & 1) a &= ~1UL;
++   else if ((a >> 32) == 0 && (a & 0x80000000UL)) a &= 0x7FFFFFFFUL;
++
++   while (cur_a && steps++ < 512) {
 +      const ULong* b;
-+      Addr load_a, name_a;
++      Addr load_a;
 +      SizeT load_len;
-+      UInt nlen, i;
-+      if (!VG_(zos_readable)( cur_a, 20 * sizeof(ULong) )) break;
-+      b = (const ULong*)cur_a;
-+      if ((UInt)(b[19] >> 32) != 0xC4D3C3C2U) break;   /* "DLCB" */
-+      obj_cache_tail = cur_a;
++      if (!zos_dlcb_valid( cur_a, &b )) break;
 +      load_a   = (Addr)b[2];
 +      load_len = (SizeT)(UInt)(b[4] >> 32);
-+      nlen     = (UInt)(b[11] >> 48);
-+      name_a   = (Addr)b[12];
-+      if (load_a && load_len && nlen && name_a
-+          && VG_(zos_readable)( name_a, nlen )) {
-+         const UChar* ep = (const UChar*)name_a;
-+         if (nlen >= sizeof(obj_cache[0].name))
-+            nlen = sizeof(obj_cache[0].name) - 1;
-+         obj_cache[n_obj_cache].start = load_a;
-+         obj_cache[n_obj_cache].end   = load_a + load_len;
-+         for (i = 0; i < nlen; i++)
-+            obj_cache[n_obj_cache].name[i] = zos_path_e2a(ep[i]);
-+         while (nlen > 0 && obj_cache[n_obj_cache].name[nlen - 1] == ' ')
-+            nlen--;
-+         obj_cache[n_obj_cache].name[nlen] = '\0';
-+         if (nlen > 0) n_obj_cache++;
++      if (load_a && load_len && load_len < (1UL << 30)
++          && load_a + load_len > load_a
++          && a >= load_a && a < load_a + load_len) {
++         UInt nlen = (UInt)(b[11] >> 48);
++         Addr name_a = (Addr)b[12];
++         HChar tmp[256];
++         if (nlen && name_a && VG_(zos_readable)( name_a, nlen )) {
++            const UChar* raw = (const UChar*)name_a;
++            Bool is_asc;
++            UInt i;
++            if (nlen >= sizeof(tmp)) nlen = sizeof(tmp) - 1;
++            is_asc = looks_ascii_path( raw, nlen );
++            for (i = 0; i < nlen; i++)
++               tmp[i] = is_asc ? (HChar)raw[i] : zos_cp1047_to_ascii( raw[i] );
++            while (nlen > 0 && tmp[nlen - 1] == ' ') nlen--;
++            tmp[nlen] = '\0';
++            if (nlen > 0) return intern_objname( tmp );
++         }
++         return NULL;
 +      }
 +      cur_a = (Addr)b[0];
 +   }
-+}
-+
-+const HChar* VG_(zos_objname) ( Addr a )
-+{
-+   UInt i;
-+   if (!client_dlcb) return NULL;
-+   a &= ~(Addr)1;
-+   for (i = 0; i < n_obj_cache; i++)
-+      if (a >= obj_cache[i].start && a < obj_cache[i].end)
-+         return obj_cache[i].name;
-+   /* Fast path on cache miss: if our recorded tail DLCB is still valid
-+      and still has next == NULL, no new DLL has been loaded since the
-+      last walk. */
-+   if (obj_cache_tail
-+       && VG_(zos_readable)( obj_cache_tail, 20 * sizeof(ULong) )) {
-+      const ULong* tb = (const ULong*)obj_cache_tail;
-+      if ((UInt)(tb[19] >> 32) == 0xC4D3C3C2U && tb[0] == 0)
-+         return NULL;
-+   }
-+   refresh_obj_cache();
-+   for (i = 0; i < n_obj_cache; i++)
-+      if (a >= obj_cache[i].start && a < obj_cache[i].end)
-+         return obj_cache[i].name;
 +   return NULL;
 +}
 +
@@ -5698,6 +5762,7 @@ index 0000000..13035cf
 +                 "from 0x%llx\n", tid, ip, zos_stub_offset(ip), regs[1], regs[14]);
 +   {
 +      Addr rw_buf = 0;
++      Int  rw_cnt = 0;
 +      const Int* rw_gotp = NULL;
 +      if ((ip == stub_write || ip == stub_read)
 +          && VG_(zos_readable)(regs[1], 5 * sizeof(ULong))) {
@@ -5706,11 +5771,12 @@ index 0000000..13035cf
 +             && VG_(zos_readable)(pl[3], sizeof(Int))) {
 +            Addr buf = *(const ULong*)pl[1];
 +            Int  cnt = *(const Int*)pl[3];
-+            if (ip == stub_read && VG_(zos_readable)(pl[4], sizeof(Int))) {
-+               rw_buf = buf;
-+               rw_gotp = (const Int*)pl[4];
-+            }
-+            if (cnt > 0) {
++            if (cnt > 0 && cnt <= (1 << 24)) {
++               if (ip == stub_read && VG_(zos_readable)(pl[4], sizeof(Int))) {
++                  rw_buf = buf;
++                  rw_cnt = cnt;
++                  rw_gotp = (const Int*)pl[4];
++               }
 +               /* Point guest_IA at LE's caller (R14) while reporting, so
 +                  the XPLINK stack trace walks out of LE's read()/write() */
 +               g->guest_IA = g->guest_r14;
@@ -5732,9 +5798,12 @@ index 0000000..13035cf
 +      VG_(acquire_BigLock)( tid, "VG_(zos_service)" );
 +      vg_assert(tst->status == VgTs_Runnable);
 +      VG_TRACK( zos_native_post, tid );
-+      if (rw_gotp && *rw_gotp > 0)
++      if (rw_gotp && *rw_gotp > 0) {
++         Int got = *rw_gotp;
++         if (got > rw_cnt) got = rw_cnt;
 +         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
-+                   rw_buf, (SizeT)*rw_gotp );
++                   rw_buf, (SizeT)got );
++      }
 +   }
 +   VG_(debugLog)(2, "syswrap-zos", "[%u] service 0x%lx back: R15 0x%llx\n",
 +                 tid, ip, regs[15]);
@@ -6134,10 +6203,10 @@ index 0000000..13035cf
 +/*--------------------------------------------------------------------*/
 diff --git a/coregrind/m_syswrap/syswrap-zos.c b/coregrind/m_syswrap/syswrap-zos.c
 new file mode 100644
-index 0000000..42f3bb2
+index 0000000..890a972
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-zos.c
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,153 @@
 +/*--------------------------------------------------------------------*/
 +/*--- z/OS-specific syscalls, etc.                     syswrap-zos.c ---*/
 +/*--------------------------------------------------------------------*/
@@ -6169,6 +6238,7 @@ index 0000000..42f3bb2
 +#include "pub_core_vki.h"
 +#include "pub_core_vkiscnums.h"
 +#include "pub_core_threadstate.h"
++#include "pub_core_aspacemgr.h"
 +#include "pub_core_debuglog.h"
 +#include "pub_core_libcbase.h"
 +#include "pub_core_libcassert.h"
@@ -6237,6 +6307,17 @@ index 0000000..42f3bb2
 +   }
 +   VG_(debugLog)(1, "syswrap-zos", "run_a_thread_NORETURN(tid=%u): "
 +                 "not last one standing\n", tid);
++   /* Reclaim the client thread's allocated stack while we still hold
++      the big lock (main thread's stack is owned until process exit). */
++   if (tid != 1 && tst->client_stack_highest_byte && tst->client_stack_szB) {
++      Addr stk_base = tst->client_stack_highest_byte + 1 - tst->client_stack_szB;
++      SizeT stk_sz  = tst->client_stack_szB;
++      Bool need_discard = False;
++      tst->client_stack_highest_byte = 0;
++      tst->client_stack_szB = 0;
++      (void)VG_(am_munmap_client)( &need_discard, stk_base, stk_sz );
++      VG_TRACK( die_mem_munmap, stk_base, stk_sz );
++   }
 +   code = tst->os_state.exitcode;   /* (before the slot can be reused) */
 +   VG_(exit_thread)(tid);   /* (lets the big lock go) */
 +   vg_assert(tst->status == VgTs_Zombie);
@@ -6722,10 +6803,10 @@ index f8a5c3a..9957cea 100644
  
  /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_syswrap.h b/coregrind/pub_core_syswrap.h
-index 0b6fa5d..324640a 100644
+index 0b6fa5d..176f3b6 100644
 --- a/coregrind/pub_core_syswrap.h
 +++ b/coregrind/pub_core_syswrap.h
-@@ -111,6 +111,30 @@ extern void fd_before_pp_Error (const Error*);
+@@ -111,6 +111,31 @@ extern void fd_before_pp_Error (const Error*);
  extern void fd_pp_Error (const Error*);
  extern UInt fd_update_extra (const Error*);
  
@@ -6745,11 +6826,12 @@ index 0b6fa5d..324640a 100644
 +   pointers LE keeps (up to max ranges, returned) */
 +extern void VG_(zos_add_root_area)   ( Addr a, SizeT n );
 +extern void VG_(zos_set_client_dlcb) ( Addr dlcb );
++extern Bool VG_(zos_dlcb_wsa)        ( Addr dlcb, Addr* wsa_out, SizeT* len_out );
 +extern UInt VG_(zos_leak_roots)      ( Addr* as, SizeT* ns, UInt max );
 +/* The name of the entry the core replaces at a (malloc...), or NULL */
 +extern const HChar* VG_(zos_intercept_name) ( Addr a );
 +/* The name of the loaded client executable or DLL containing code address a,
-+   from LE's live DLCB chain, or NULL */
++   from LE's live DLCB chain, or NULL (returned string is permanently interned) */
 +extern const HChar* VG_(zos_objname)        ( Addr a );
 +#endif
 +
@@ -7214,7 +7296,7 @@ index b0056b6..5fad5c8 100644
  
  static MC_Mempool *find_mp_of_chunk (MC_Chunk* mc_search)
 diff --git a/memcheck/mc_main.c b/memcheck/mc_main.c
-index 8e5a22d..e787e70 100644
+index 8e5a22d..e4be109 100644
 --- a/memcheck/mc_main.c
 +++ b/memcheck/mc_main.c
 @@ -30,6 +30,11 @@
@@ -7327,7 +7409,7 @@ index 8e5a22d..e787e70 100644
  
     /* Auxiliary primary maps */
     init_auxmap_L1_L2();
-@@ -8558,6 +8596,136 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
+@@ -8558,6 +8596,169 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
     return True;
  }
  
@@ -7339,23 +7421,32 @@ index 8e5a22d..e787e70 100644
 +   before the native call and diff after it. Any byte that changed was
 +   written by the native call; define its containing 8-byte aligned
 +   addressable word (so leading zero bytes of 64-bit ints/pointers like
-+   time_t are also defined). */
++   time_t are also defined). Note: if a native service writes back the
++   exact same byte value that was already in undefined memory, the diff
++   cannot observe the write. */
 +#define ZOS_MAX_MARKED 64
 +#define ZOS_SNAP_MAX   ((SizeT)256 << 10)
++#define ZOS_NEST_MAX   8
 +typedef struct { Addr a; SizeT n; SizeT off; } ZosRange;
++typedef struct { Int base_marked; SizeT base_snap; } ZosNest;
 +static ZosRange* zos_marked;   /* per thread: it may wait in the call */
 +static Int*      zos_n_marked;
 +static UChar**   zos_snaps;    /* per-thread snapshot buffer */
 +static SizeT*    zos_snap_used;
++static ZosNest*  zos_nest;     /* per-thread nesting stack (signal in service) */
++static Int*      zos_nest_depth;
 +
 +static void zos_mark_range ( ThreadId tid, Addr a, SizeT n )
 +{
 +   ZosRange* m = &zos_marked[tid * ZOS_MAX_MARKED];
 +   Int* nm = &zos_n_marked[tid];
 +   SizeT used = zos_snap_used[tid];
++   Int base = (zos_nest_depth[tid] > 0)
++                 ? zos_nest[tid * ZOS_NEST_MAX + zos_nest_depth[tid] - 1].base_marked
++                 : 0;
 +   Int k;
 +   if (!n) return;
-+   for (k = 0; k < *nm; k++)
++   for (k = base; k < *nm; k++)
 +      if (m[k].a == a) return;
 +   if (*nm == ZOS_MAX_MARKED || used >= ZOS_SNAP_MAX) return;
 +   if (n > ZOS_SNAP_MAX - used) n = ZOS_SNAP_MAX - used;
@@ -7400,16 +7491,24 @@ index 8e5a22d..e787e70 100644
 +   ThreadState* tst = VG_(get_ThreadState)(tid);
 +   Addr sp = regs[4] + 2048, top = tst->client_stack_highest_byte;
 +   Addr plist = regs[1];
-+   Int i;
++   Int i, d;
 +   if (!zos_marked) {
-+      zos_marked    = VG_(calloc)( "mc.zos_marked", VG_N_THREADS * ZOS_MAX_MARKED,
-+                                   sizeof(ZosRange) );
-+      zos_n_marked  = VG_(calloc)( "mc.zos_n_marked", VG_N_THREADS, sizeof(Int) );
-+      zos_snaps     = VG_(calloc)( "mc.zos_snaps", VG_N_THREADS, sizeof(UChar*) );
-+      zos_snap_used = VG_(calloc)( "mc.zos_snap_used", VG_N_THREADS, sizeof(SizeT) );
++      zos_marked     = VG_(calloc)( "mc.zos_marked", VG_N_THREADS * ZOS_MAX_MARKED,
++                                    sizeof(ZosRange) );
++      zos_n_marked   = VG_(calloc)( "mc.zos_n_marked", VG_N_THREADS, sizeof(Int) );
++      zos_snaps      = VG_(calloc)( "mc.zos_snaps", VG_N_THREADS, sizeof(UChar*) );
++      zos_snap_used  = VG_(calloc)( "mc.zos_snap_used", VG_N_THREADS, sizeof(SizeT) );
++      zos_nest       = VG_(calloc)( "mc.zos_nest", VG_N_THREADS * ZOS_NEST_MAX,
++                                    sizeof(ZosNest) );
++      zos_nest_depth = VG_(calloc)( "mc.zos_nest_depth", VG_N_THREADS, sizeof(Int) );
 +   }
-+   zos_n_marked[tid]  = 0;
-+   zos_snap_used[tid] = 0;
++   d = zos_nest_depth[tid];
++   if (d < ZOS_NEST_MAX) {
++      zos_nest[tid * ZOS_NEST_MAX + d].base_marked = zos_n_marked[tid];
++      zos_nest[tid * ZOS_NEST_MAX + d].base_snap   = zos_snap_used[tid];
++   }
++   zos_nest_depth[tid] = d + 1;
++   if (d >= ZOS_NEST_MAX) return;
 +   if (top && sp <= top && top - sp < tst->client_stack_szB) {
 +      SizeT stlen = top + 1 - sp;
 +      if (stlen > 65536) stlen = 65536;
@@ -7435,11 +7534,16 @@ index 8e5a22d..e787e70 100644
 +{
 +   ZosRange* m;
 +   UChar* snap;
-+   Int k;
-+   if (!zos_marked) return;
++   Int k, d, base;
++   SizeT base_snap;
++   if (!zos_marked || zos_nest_depth[tid] <= 0) return;
++   d = --zos_nest_depth[tid];
++   if (d >= ZOS_NEST_MAX) return;
++   base      = zos_nest[tid * ZOS_NEST_MAX + d].base_marked;
++   base_snap = zos_nest[tid * ZOS_NEST_MAX + d].base_snap;
 +   m = &zos_marked[tid * ZOS_MAX_MARKED];
 +   snap = zos_snaps[tid];
-+   for (k = 0; k < zos_n_marked[tid]; k++) {
++   for (k = base; k < zos_n_marked[tid]; k++) {
 +      Addr a = m[k].a;
 +      SizeT i, n = m[k].n;
 +      const UChar* old = snap + m[k].off;
@@ -7447,24 +7551,35 @@ index 8e5a22d..e787e70 100644
 +         if (*(const UChar*)(a + i) != old[i]
 +             && get_vabits2(a + i) == VA_BITS2_UNDEFINED) {
 +            /* Define the changed byte and any addressable UNDEFINED
-+               neighbours in the same 8-byte aligned word */
++               neighbours in the same 8-byte aligned word, coalesced. */
 +            Addr w = (a + i) & ~(Addr)7;
-+            Addr j;
-+            for (j = w; j < w + 8; j++)
-+               if (j >= a && j < a + n && get_vabits2(j) == VA_BITS2_UNDEFINED)
-+                  MC_(make_mem_defined)( j, 1 );
++            Addr lo = w < a ? a : w;
++            Addr hi = (w + 8) > (a + n) ? (a + n) : (w + 8);
++            Addr j = lo;
++            while (j < hi) {
++               if (get_vabits2(j) == VA_BITS2_UNDEFINED) {
++                  Addr r = j + 1;
++                  while (r < hi && get_vabits2(r) == VA_BITS2_UNDEFINED) r++;
++                  MC_(make_mem_defined)( j, r - j );
++                  j = r;
++               } else {
++                  j++;
++               }
++            }
++            /* Skip the rest of this already-processed 8-byte word */
++            i = (hi - a) - 1;
 +         }
 +      }
 +   }
-+   zos_n_marked[tid]  = 0;
-+   zos_snap_used[tid] = 0;
++   zos_n_marked[tid]  = base;
++   zos_snap_used[tid] = base_snap;
 +}
 +#endif
 +
  static void mc_pre_clo_init(void)
  {
     VG_(details_name)            ("Memcheck");
-@@ -8656,6 +8824,10 @@ static void mc_pre_clo_init(void)
+@@ -8656,6 +8857,10 @@ static void mc_pre_clo_init(void)
     VG_(track_post_mem_write)      ( mc_post_mem_write );
  
     VG_(track_post_reg_write)                  ( mc_post_reg_write );
@@ -7476,7 +7591,7 @@ index 8e5a22d..e787e70 100644
  
     if (MC_(clo_mc_level) >= 2) {
 diff --git a/memcheck/mc_malloc_wrappers.c b/memcheck/mc_malloc_wrappers.c
-index 737837d..2c8f06b 100644
+index 737837d..3f0df8f 100644
 --- a/memcheck/mc_malloc_wrappers.c
 +++ b/memcheck/mc_malloc_wrappers.c
 @@ -28,6 +28,10 @@
@@ -7503,7 +7618,22 @@ index 737837d..2c8f06b 100644
     return mc;
  }
  
-@@ -524,6 +531,14 @@ void MC_(handle_free) ( ThreadId tid, Addr p, UInt rzB, MC_AllocKind kind )
+@@ -484,6 +491,14 @@ void die_and_free_mem ( ThreadId tid, MC_Chunk* mc, SizeT rzB )
+ 
+    /* Note: make redzones noaccess again -- just in case user made them
+       accessible with a client request... */
++#if defined(VGO_zos)
++   if (MC_AllocCustom != mc->allockind)
++      /* z/OS VG_(cli_malloc) places the redzone after the block only (LE's
++         16-byte heap header sits directly before mc->data, and a live WSA
++         or preceding heap object can sit immediately before that). */
++      MC_(make_mem_noaccess)( mc->data, mc->szB + rzB );
++   else
++#endif
+    MC_(make_mem_noaccess)( mc->data-rzB, mc->szB + 2*rzB );
+ 
+    /* Record where freed */
+@@ -524,6 +539,14 @@ void MC_(handle_free) ( ThreadId tid, Addr p, UInt rzB, MC_AllocKind kind )
  
     mc = VG_(HT_remove) ( MC_(malloc_list), (UWord)p );
     if (mc == NULL) {
@@ -7518,7 +7648,7 @@ index 737837d..2c8f06b 100644
        MC_(record_free_error) ( tid, p );
     } else {
        /* check if it is a matching free() / delete / delete [] */
-@@ -603,6 +618,10 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
+@@ -603,6 +626,10 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
     /* Remove the old block */
     old_mc = VG_(HT_remove) ( MC_(malloc_list), (UWord)p_old );
     if (old_mc == NULL) {
@@ -7529,7 +7659,7 @@ index 737837d..2c8f06b 100644
        MC_(record_free_error) ( tid, (Addr)p_old );
        /* We return to the program regardless. */
        return NULL;
-@@ -824,9 +843,12 @@ void MC_(create_mempool)(Addr pool, UInt rzB, Bool is_zeroed,
+@@ -824,9 +851,12 @@ void MC_(create_mempool)(Addr pool, UInt rzB, Bool is_zeroed,
        management is working correctly, anything pointer returned by
        VG_(malloc) should be noaccess as far as the client is
        concerned. */

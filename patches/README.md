@@ -649,6 +649,38 @@ handlers, EBCDIC programs, and the multi-tool suite
   `callgrind-s390x-zos` on the shared z/OS core. `valgrind` defaults to
   Valgrind's own core (`--core=zvex` keeps zvex available as fallback).
 
+Milestone 8, done: real-world tool & IBM Python 3.12 hardening, live LE
+DLCB DLL leak roots and stack-trace object names (`coregrind/tests/run.sh
+MEMCHECK`: 27 of 27; 43+ in `buildenv`, 49 with gzip/jq/xz).
+- **Non-destructive native snapshot-and-diff** (`memcheck/mc_main.c`):
+  replaced `0xA5` pre-scribbling with a per-thread 256 KB snapshot buffer
+  (64 KB cap per range, R1 parameter-list pointees only, with a per-thread
+  nesting stack for signals delivered inside blocking services) that
+  defines only the containing 8-byte aligned words of bytes actually
+  changed by a native service â unblocks `git log` and avoids corrupting
+  client inputs.
+- **LE `errno` preservation & sigaction round-trip** (`m_syscall-zos.c`):
+  `VG_(zos_syscall)` and `VG_(zos_readable)` save and restore LE's shared
+  thread-local `errno` (with a self-healing non-blocking pipe drain loop
+  and overflow guard), fixing `BlockingIOError` (`EDC5112I` / `EAGAIN`)
+  in `readdir()` loops (IBM Python 3.12, `gfind`, `gls`). `do_sigaction`
+  caches exact `vki_sigaction` flags for `m_signals.c` round-trips
+  (unblocking `curl`).
+- **Live LE `DLCB` DLL WSA roots & `VG_(zos_objname)`** (`initimg-zos.c`,
+  `syswrap-s390x-zos.c`, `debuginfo.c`, `mc_leakcheck.c`): shared guarded
+  `VG_(zos_dlcb_wsa)` reads the LE 64-bit `"HANQ"` heap-chunk header at
+  `wsa - 16` (falling back to the early `DLCB` `(wsa, len)` pair and
+  clamping to readable storage) and walks LE's live `DLCB` chain starting
+  at `client_dlcb` for all implicit (direct, transitive, lazy) and
+  `dlopen`'d DLLs, excluding Valgrind's own `DLCB` and `dlclose`'d DLLs.
+  `VG_(zos_objname)` walks the live chain with CP-1047/ASCII detection and
+  permanent string interning, epoch-gated in `VG_(get_objname)`, so stack
+  traces display `(in libpython3.12.so)` and `(in /path/to/exe)`.
+- **Bounds & thread cleanup** (`syswrap-s390x-zos.c`, `syswrap-zos.c`):
+  clamped `BPX4WRT`/`BPX4RED` counts (`<= 16 MB`, `*rw_gotp <= cnt`) and
+  reclaimed exiting client worker threads' 4 MB stacks via
+  `VG_(am_munmap_client)`.
+
 `coregrind/zos-todo.c` names what is left (11 stubs, each a panic
 naming itself: Linux `do_syscall_for_client_WRK`, ELF/PDB debuginfo,
 coredumps, `pre_exec_check`, and Linux `index` redir).

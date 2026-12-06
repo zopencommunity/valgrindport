@@ -1,0 +1,15 @@
+diff --git a/VEX/pub/libvex.h b/VEX/pub/libvex.h
+index c7de627..ab2e0ac 100644
+--- a/VEX/pub/libvex.h
++++ b/VEX/pub/libvex.h
+@@ -471,6 +471,10 @@ typedef
+ 
+       /* MIPS32/MIPS64 GUESTS only: emulated FPU mode. */
+       UInt guest_mips_fp_mode;
++
++      /* S390X z/OS GUESTS only: translate effective addresses and
++         branches in AMODE-31 (31-bit addressing mode). */
++      Bool guest_s390x_amode31;
+    }
+    VexAbiInfo;
+ 

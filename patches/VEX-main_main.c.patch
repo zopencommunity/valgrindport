@@ -1,0 +1,12 @@
+diff --git a/VEX/priv/main_main.c b/VEX/priv/main_main.c
+index 5e3cb7a..280a98e 100644
+--- a/VEX/priv/main_main.c
++++ b/VEX/priv/main_main.c
+@@ -1663,6 +1663,7 @@ void LibVEX_default_VexAbiInfo ( /*OUT*/VexAbiInfo* vbi )
+    vbi->guest_ppc_zap_RZ_at_bl         = NULL;
+    vbi->guest__use_fallback_LLSC       = False;
+    vbi->host_ppc_calls_use_fndescrs    = False;
++   vbi->guest_s390x_amode31            = False;
+ }
+ 
+ 

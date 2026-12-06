@@ -30,6 +30,12 @@
    fun:i754type
 }
 {
+   LE: deci754 (strtod) keeps its decimal-to-IEEE-754 table for the life of the program
+   Memcheck:Leak
+   fun:malloc
+   fun:deci754
+}
+{
    LE: getpwuid keeps the struct passwd it returns, for the next call
    Memcheck:Leak
    fun:calloc

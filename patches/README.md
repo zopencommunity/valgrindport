@@ -650,9 +650,9 @@ handlers, EBCDIC programs, and the multi-tool suite
   Valgrind's own core (`--core=zvex` keeps zvex available as fallback).
 
 Milestone 8, done: real-world tool & IBM Python 3.12 hardening, live LE
-DLCB DLL leak roots, stack-trace object names, `fork()`, and ESA/390
-`BAL`/`BALR` (`coregrind/tests/run.sh MEMCHECK`: 28 of 28; 44+ in
-`buildenv`, 50 with gzip/jq/xz).
+DLCB DLL leak roots, stack-trace object names, `fork()`, ESA/390
+`BAL`/`BALR`, and AMODE-31 translation (`coregrind/tests/run.sh MEMCHECK`:
+30 of 30; 46+ in `buildenv`, 52 with gzip/jq/xz).
 - **Non-destructive native snapshot-and-diff** (`memcheck/mc_main.c`):
   replaced `0xA5` pre-scribbling with a per-thread 256 KB snapshot buffer
   (64 KB cap per range, R1 parameter-list pointees only, with a per-thread
@@ -701,6 +701,38 @@ DLCB DLL leak roots, stack-trace object names, `fork()`, and ESA/390
   `VG_(clstk_start_base)`/`VG_(clstk_end)` to register the real client
   stack. Verified clean on `fork_bal`, `ztrace-analyze`, `ztrace-diff`,
   and `zsl/zrun`.
+- **DeepSeek review hardening & LE heap / signal / thread fixes**
+  (`mc_malloc_wrappers.c`, `mc_leakcheck.c`, `m_syscall-zos.c`,
+  `sigframe-s390x-zos.c`, `m_translate.c`, `m_stacks.c`, `debuginfo.c`,
+  `zvex/le.supp`): removed the leading redzone from `MC_(realloc)` on
+  z/OS (LE's 16-byte header sits at `a_new - 16`); evicted stale
+  `MC_Chunk`s when LE natively frees per-thread buffers on thread exit
+  and later reuses the address; tightened `VG_(zos_le_size)` with the
+  `"HANQ"` segment eyecatcher (both 16-byte 64-bit and 8-byte 31-bit
+  `__malloc31` headers); replaced `pthread_t` folding with a lock-free
+  monotonic `lwpid` table (`zos_tids[1024]`) and real per-thread
+  `pthread_kill` for `__NR_tkill`; saved/restored `Slot::amode31` and
+  `Slot::n_ls` + populated real `ucontext_t` in `ZosSigFrame`; gated
+  `vg_SP_update_pass` on `VG_(zos_entry_of)(curr_IP) != 0` and suppressed
+  non-client-stack switch warnings (eliminating `SP change: ... --> 0x0`
+  noise); stripped AMODE-31 bit 31 in `VG_(zos_entry_of)`/`zos_ppa1_name`;
+  restored the core's program mask (`SPM`) in `slot_for()`; added
+  `deci754` suppression in `zvex/le.supp`.
+- **AMODE-31 execution support** (`VEX/pub/libvex.h`,
+  `VEX/priv/main_main.c`, `VEX/priv/guest_s390_toIR.c`, `m_translate.c`,
+  `syswrap-s390x-zos.c`): added `VexAbiInfo::guest_s390x_amode31`
+  propagated from `VG_(zos_in_amode31)(tid)` to mask effective addresses
+  (`load`/`store`/`LA`/`LAY`/`LAE`/`LAEY`/`MVCL`/`CLCL`/`MVCLE`/`CLCLE`/
+  `SRST`/`CLST`/`MVST`/`EX`/`SS_native`) and branch targets/links
+  (`BASR`/`BAS`/`BRAS`/`BRASL`/`BASSM`/`BSM`) to 31 bits with zero
+  overhead on 64-bit blocks; moved `slot_for()`'s native-instruction slot
+  below the 2 GB bar (`__malloc31`) so `SAM31` -> 31-bit `SVC`/`PC`/
+  `BPX1` (`BASR 14,15`) -> `SAM64` stays at a valid 31-bit PSW IA; added
+  `ESTA` (`0xB24A`) and `MSTA` (`0xB247`) to the emulated linkage stack.
+  Unblocks `zsl/zrun` running static s390x Linux ELF binaries (`hello`)
+  and advances IBM Binder (`iewbndd6.so`) through `__iew_openW` and
+  31-bit `BPX1` I/O (stopping only at z/OS Access-Register mode
+  dataspaces, `SAC 512` + `DSPSERV`/`ALESERV`).
 
 `coregrind/zos-todo.c` names what is left (11 stubs, each a panic
 naming itself: Linux `do_syscall_for_client_WRK`, ELF/PDB debuginfo,

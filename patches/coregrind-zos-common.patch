@@ -530,7 +530,7 @@ index 485213d..aa40819 100644
     if (regno == 11) { *a = regs->fp; return True; }
  #  elif defined(VGP_mips32_linux) || defined(VGP_nanomips_linux)
 diff --git a/coregrind/m_debuginfo/debuginfo.c b/coregrind/m_debuginfo/debuginfo.c
-index 6f3c281..aa1987e 100644
+index 6f3c281..8a8d8e0 100644
 --- a/coregrind/m_debuginfo/debuginfo.c
 +++ b/coregrind/m_debuginfo/debuginfo.c
 @@ -31,7 +31,9 @@
@@ -589,7 +589,7 @@ index 6f3c281..aa1987e 100644
  
  #if defined(VGO_darwin) && DARWIN_VERS >= DARWIN_11_00
  // Special version of VG_(di_notify_mmap) specifically to read debug info from the DYLD Shared Cache (DSC)
-@@ -2310,6 +2312,112 @@ static void sym_name_cache__invalidate ( void ) {
+@@ -2310,6 +2312,114 @@ static void sym_name_cache__invalidate ( void ) {
     Also, the returned string is owned by "somebody else". Callers must
     not free it or modify it. */
  static
@@ -634,6 +634,7 @@ index 6f3c281..aa1987e 100644
 +   UInt h;
 +   Addr m, lo, entry = 0;
 +   NSegment const* seg;
++   if ((a >> 32) == 0 && (a & 0x80000000UL)) a &= 0x7FFFFFFFUL;
 +   a &= ~(Addr)1;   /* (a stack trace's return addresses are less 1) */
 +   h = (UInt)((a >> 1) % ZOS_N_ENTRIES);
 +   if (zos_entries[h].pc == a) return zos_entries[h].entry;
@@ -661,6 +662,7 @@ index 6f3c281..aa1987e 100644
 +   const UChar* ppa1;
 +   HChar nm[132];
 +   UInt h, off;
++   if ((a >> 32) == 0 && (a & 0x80000000UL)) a &= 0x7FFFFFFFUL;
 +   const HChar* in = VG_(zos_intercept_name)(a & ~(Addr)1);
 +   if (in) {   /* (malloc, free...: memcheck's, at LE's entries) */
 +      *name = in;
@@ -702,7 +704,7 @@ index 6f3c281..aa1987e 100644
  Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
                      Bool do_below_main_renaming,
                      DiEpoch ep, Addr a, const HChar** buf,
-@@ -2336,9 +2444,17 @@ Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
+@@ -2336,9 +2446,17 @@ Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
        se->sym_epoch = ep;
        se->sym_avma = a;
        se->isText = findText;
@@ -722,7 +724,7 @@ index 6f3c281..aa1987e 100644
           vg_assert(di->symtab[sno].pri_name);
           se->sym_name = di->symtab[sno].pri_name;
           se->offset = a - di->symtab[sno].avmas.main;
-@@ -2562,7 +2678,7 @@ Vg_FnNameKind VG_(get_fnname_kind) ( const HChar* name )
+@@ -2562,7 +2680,7 @@ Vg_FnNameKind VG_(get_fnname_kind) ( const HChar* name )
        return Vg_FnNameMain;
  
     } else if (
@@ -731,7 +733,7 @@ index 6f3c281..aa1987e 100644
         VG_STREQ("__libc_start_main",  name) ||  // glibc glibness
         VG_STREQ("__libc_start_call_main",  name) ||  // glibc glibness
         VG_STREQN(18, "__libc_start_main.", name) || // gcc optimization
-@@ -2659,6 +2775,13 @@ Bool VG_(get_objname) ( DiEpoch ep, Addr a, const HChar** objname )
+@@ -2659,6 +2777,13 @@ Bool VG_(get_objname) ( DiEpoch ep, Addr a, const HChar** objname )
        *objname = filename;
        return True;
     }
@@ -2919,10 +2921,10 @@ index 628a032..05abb91 100644
     new signal frames are mapped to something.  Return a Bool
 diff --git a/coregrind/m_sigframe/sigframe-s390x-zos.c b/coregrind/m_sigframe/sigframe-s390x-zos.c
 new file mode 100644
-index 0000000..5ca9e89
+index 0000000..0525014
 --- /dev/null
 +++ b/coregrind/m_sigframe/sigframe-s390x-zos.c
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,152 @@
 +/*--------------------------------------------------------------------*/
 +/*--- Create/destroy signal delivery frames on z/OS (XPLINK-64).   ---*/
 +/*---                                       sigframe-s390x-zos.c   ---*/
@@ -2951,21 +2953,25 @@ index 0000000..5ca9e89
 +#include "pub_core_sigframe.h"
 +#include "pub_core_signals.h"
 +#include "pub_core_syscall.h"
++#include "pub_core_syswrap.h"
 +#include "pub_core_tooliface.h"
 +
 +#include <signal.h>
++#include <ucontext.h>
 +
 +#define ZOS_SIGFRAME_MAGIC 0x5A534947U   /* "ZSIG" */
 +
 +typedef struct {
 +   UInt               magic;
 +   Int                sigNo;         /* Linux signal number */
++   Bool               saved_amode31; /* Slot::amode31 across handler */
++   Int                saved_n_ls;    /* Slot::n_ls across handler */
 +   vki_sigset_t       mask;          /* saved tst->sig_mask */
 +   VexGuestS390XState vex;
 +   VexGuestS390XState vex_shadow1;
 +   VexGuestS390XState vex_shadow2;
 +   siginfo_t          zsi;           /* z/OS siginfo_t for SA_SIGINFO */
-+   UChar              zuc[1024];     /* zeroed ucontext_t buffer */
++   ucontext_t         zuc;           /* z/OS ucontext_t for SA_SIGINFO */
 +} ZosSigFrame;
 +
 +/* Dummy function whose entry address serves as the intercepted return
@@ -3006,6 +3012,7 @@ index 0000000..5ca9e89
 +
 +   frame->magic       = ZOS_SIGFRAME_MAGIC;
 +   frame->sigNo       = siginfo->si_signo;
++   VG_(zos_slot_sig_save)( tid, &frame->saved_amode31, &frame->saved_n_ls );
 +   frame->mask        = *mask;
 +   frame->vex         = tst->arch.vex;
 +   frame->vex_shadow1 = tst->arch.vex_shadow1;
@@ -3013,6 +3020,13 @@ index 0000000..5ca9e89
 +   VG_(memset)( &frame->zsi, 0, sizeof(frame->zsi) );
 +   VG_(memset)( &frame->zuc, 0, sizeof(frame->zuc) );
 +   VG_(zos_siginfo_to_zos)( siginfo, &frame->zsi );
++   /* Populate z/OS mcontext_t GPRs (offset 128) and PSW IA (offset 560)
++      so SA_SIGINFO handlers inspecting uc_mcontext see guest registers. */
++   if (sizeof(frame->zuc.uc_mcontext) >= 568) {
++      UChar* mc = (UChar*)&frame->zuc.uc_mcontext;
++      VG_(memcpy)( mc + 128, &tst->arch.vex.guest_r0, 16 * sizeof(ULong) );
++      VG_(memcpy)( mc + 560, &tst->arch.vex.guest_IA, sizeof(ULong) );
++   }
 +
 +   /* Call handler(zsig, &zsi, &zuc) using XPLINK-64 conventions.
 +      Returning via B 2(,R7) lands at VG_(zos_sigreturn_addr)(). */
@@ -3040,7 +3054,12 @@ index 0000000..5ca9e89
 +   Int sigNo;
 +   (void)isRT;
 +
-+   vg_assert(frame->magic == ZOS_SIGFRAME_MAGIC);
++   if (!VG_(zos_readable)((Addr)frame, sizeof(ZosSigFrame))
++       || frame->magic != ZOS_SIGFRAME_MAGIC) {
++      VG_(debugLog)(0, "sigframe", "z/OS sigframe_destroy tid=%u: "
++                    "invalid/unreadable frame %p\n", tid, frame);
++      vg_assert(0);
++   }
 +   sigNo = frame->sigNo;
 +   VG_(debugLog)(1, "sigframe", "z/OS sigframe_destroy tid=%u lsig=%d "
 +                 "resume IA=%#llx\n", tid, sigNo, frame->vex.guest_IA);
@@ -3050,6 +3069,7 @@ index 0000000..5ca9e89
 +   tst->arch.vex_shadow2 = frame->vex_shadow2;
 +   tst->sig_mask         = frame->mask;
 +   tst->tmp_sig_mask     = frame->mask;
++   VG_(zos_slot_sig_restore)( tid, frame->saved_amode31, frame->saved_n_ls );
 +
 +   VG_TRACK( die_mem_stack_signal, handler_r4 + 2048,
 +             (Addr)(frame + 1) - (handler_r4 + 2048) );
@@ -3187,6 +3207,36 @@ index 17069df..cf8cf71 100644
        if (info->si_code == VKI_SI_TKILL)
           qtid = tid;    /* directed to us specifically */
  #     endif
+diff --git a/coregrind/m_stacks.c b/coregrind/m_stacks.c
+index 821ef3e..7e5b0ce 100644
+--- a/coregrind/m_stacks.c
++++ b/coregrind/m_stacks.c
+@@ -422,12 +422,25 @@ static void complaints_stack_switch (Addr old_SP, Addr new_SP)
+       }                                                                 \
+    }
+ 
++#if defined(VGO_zos)
++/* z/OS LE glue temporarily switches R4 to LE's own DSA stacks or 0 across
++   OS-linkage boundaries; suppress spurious stack-switch warnings when
++   either endpoint is outside all registered client stacks. */
++#define IF_BIG_DELTA_complaints_AND_RETURN                              \
++   if (UNLIKELY(delta < -VG_(clo_max_stackframe)                        \
++                || VG_(clo_max_stackframe) < delta)) {                  \
++      if (find_stack_by_addr(old_SP) && find_stack_by_addr(new_SP))     \
++         complaints_stack_switch(old_SP, new_SP);                       \
++      return;                                                           \
++   }
++#else
+ #define IF_BIG_DELTA_complaints_AND_RETURN                              \
+    if (UNLIKELY(delta < -VG_(clo_max_stackframe)                        \
+                 || VG_(clo_max_stackframe) < delta)) {                  \
+       complaints_stack_switch(old_SP, new_SP);                          \
+       return;                                                           \
+    }
++#endif
+ 
+ #define IF_SMALLER_STACK_die_mem_stack_AND_RETURN                       \
+    if (delta > 0) {                                                     \
 diff --git a/coregrind/m_stacktrace.c b/coregrind/m_stacktrace.c
 index b9cf0e6..9b136fb 100644
 --- a/coregrind/m_stacktrace.c
@@ -3333,10 +3383,10 @@ index b9cf0e6..9b136fb 100644
        involving checking syscall arguments. So when processing a syscall just
 diff --git a/coregrind/m_syscall-zos.c b/coregrind/m_syscall-zos.c
 new file mode 100644
-index 0000000..584e1b2
+index 0000000..e17a9c0
 --- /dev/null
 +++ b/coregrind/m_syscall-zos.c
-@@ -0,0 +1,1098 @@
+@@ -0,0 +1,1186 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The core's system calls on z/OS: Linux's, done with LE's.    ---*/
 +/*---                                                 m_syscall-zos.c ---*/
@@ -4211,6 +4261,14 @@ index 0000000..584e1b2
 +   return p;
 +}
 +
++void* VG_(zos_le_malloc31) ( SizeT n )
++{
++   ThreadId tid = le_heap_enter();
++   void* p = __malloc31(n);
++   le_heap_leave(tid);
++   return p;
++}
++
 +void* VG_(zos_le_realloc) ( void* p, SizeT n )
 +{
 +   ThreadId tid = le_heap_enter();
@@ -4226,15 +4284,92 @@ index 0000000..584e1b2
 +   le_heap_leave(tid);
 +}
 +
-+/* The length of LE's heap element at p (its header, 16 bytes before
-+   it: the segment's address, then the element's length with the
-+   header), or 0 */
++/* The length of LE's heap element at p (16-byte header for 64-bit heap
++   or 8-byte header for 31-bit __malloc31 heap, both pointing at a "HANQ"
++   segment eyecatcher), or 0 */
 +SizeT VG_(zos_le_size) ( void* p )
 +{
-+   const ULong* h = (const ULong*)((Addr)p - 16);
-+   if (((Addr)p & 7) || !VG_(zos_readable)((Addr)h, 16)) return 0;
-+   if (!h[0] || h[0] > (ULong)h || h[1] < 32 || h[1] >= (1UL << 40)) return 0;
-+   return (SizeT)(h[1] - 16);
++   Addr a = (Addr)p;
++   if (a & 7) return 0;
++   if (a >= 0x80000000UL) {
++      const ULong* h = (const ULong*)(a - 16);
++      if (!VG_(zos_readable)((Addr)h, 16)) return 0;
++      if (!h[0] || h[0] > (ULong)h || h[1] < 32 || h[1] >= (1UL << 40)) return 0;
++      if (!VG_(zos_readable)((Addr)h[0], 4)
++          || *(const UInt*)(Addr)h[0] != 0xC8C1D5D8U) /* EBCDIC "HANQ" */
++         return 0;
++      return (SizeT)(h[1] - 16);
++   } else if (a >= 16) {
++      const UInt* h = (const UInt*)(a - 8);
++      if (!VG_(zos_readable)((Addr)h, 8)) return 0;
++      if (!h[0] || (Addr)h[0] > (Addr)h || h[1] < 16 || h[1] >= 0x40000000U) return 0;
++      if (!VG_(zos_readable)((Addr)h[0], 4)
++          || *(const UInt*)(Addr)h[0] != 0xC8C1D5D8U) /* EBCDIC "HANQ" */
++         return 0;
++      return (SizeT)(h[1] - 8);
++   }
++   return 0;
++}
++
++/* Lock-free monotonic lwpid table (1..ZOS_MAX_TIDS) mapping each live
++   pthread_t to a unique non-zero lwpid for BigLock sema ownership and
++   per-thread __NR_tkill via pthread_kill. */
++#define ZOS_MAX_TIDS 1024
++static struct {
++   volatile Int state;   /* 0 = free, 1 = claiming, 2 = active */
++   pthread_t    pt;
++} zos_tids[ZOS_MAX_TIDS];
++
++static Int zos_gettid ( void )
++{
++   pthread_t self = pthread_self();
++   Int i;
++   for (i = 0; i < ZOS_MAX_TIDS; i++) {
++      if (zos_tids[i].state == 2 && pthread_equal(zos_tids[i].pt, self))
++         return i + 1;
++   }
++   for (i = 0; i < ZOS_MAX_TIDS; i++) {
++      if (zos_tids[i].state == 0
++          && __sync_bool_compare_and_swap(&zos_tids[i].state, 0, 1)) {
++         zos_tids[i].pt = self;
++         __sync_synchronize();
++         zos_tids[i].state = 2;
++         return i + 1;
++      }
++   }
++   return 1;
++}
++
++void VG_(zos_tid_rebind) ( Int lwpid )
++{
++   pthread_t self = pthread_self();
++   if (lwpid >= 1 && lwpid <= ZOS_MAX_TIDS
++       && zos_tids[lwpid - 1].state == 2
++       && !pthread_equal(zos_tids[lwpid - 1].pt, self)) {
++      zos_tids[lwpid - 1].pt = self;
++      __sync_synchronize();
++   }
++}
++
++void VG_(zos_tid_unregister) ( Int lwpid )
++{
++   if (lwpid >= 1 && lwpid <= ZOS_MAX_TIDS) {
++      __sync_synchronize();
++      zos_tids[lwpid - 1].state = 0;
++   }
++}
++
++void VG_(zos_tid_after_fork) ( Int keep_lwpid )
++{
++   pthread_t self = pthread_self();
++   Int i;
++   for (i = 0; i < ZOS_MAX_TIDS; i++)
++      zos_tids[i].state = 0;
++   if (keep_lwpid >= 1 && keep_lwpid <= ZOS_MAX_TIDS) {
++      zos_tids[keep_lwpid - 1].pt = self;
++      __sync_synchronize();
++      zos_tids[keep_lwpid - 1].state = 2;
++   }
 +}
 +
 +/* Can the core read [a, a+n)? (z/OS has no list of what is mapped,
@@ -4262,6 +4397,8 @@ index 0000000..584e1b2
 +      if (pipe(fds) == -1) { errno = saved_errno; return False; }
 +      fcntl(fds[0], F_SETFL, O_NONBLOCK);
 +      fcntl(fds[1], F_SETFL, O_NONBLOCK);
++      fcntl(fds[0], F_SETFD, FD_CLOEXEC);
++      fcntl(fds[1], F_SETFD, FD_CLOEXEC);
 +      fds_pid = cur_pid;
 +   }
 +   for (p = a & ~(Addr)4095; p < a + n; p += 4096) {
@@ -4356,15 +4493,8 @@ index 0000000..584e1b2
 +      case __NR_getppid:    return res( getppid() );
 +      case __NR_getpgrp:    return res( getpgrp() );
 +      case __NR_getpgid:    return res( getpgid( (pid_t)a1 ) );
-+      case __NR_gettid: {   /* (a thread's own: from its pthread_t, never 0) */
-+         pthread_t t = pthread_self();
-+         UInt hi = 0, lo = 0, v;
-+         VG_(memcpy)( &hi, (const UChar*)&t, 4 );
-+         VG_(memcpy)( &lo, (const UChar*)&t + sizeof(t) - 4, 4 );
-+         v = (lo ? lo : hi) & 0x7fffffff;
-+         if (!v) v = 1;
-+         return VG_(mk_SysRes_Success)( v );
-+      }
++      case __NR_gettid:
++         return VG_(mk_SysRes_Success)( zos_gettid() );
 +      case __NR_getuid:     return res( getuid() );
 +      case __NR_geteuid:    return res( geteuid() );
 +      case __NR_getgid:     return res( getgid() );
@@ -4376,7 +4506,15 @@ index 0000000..584e1b2
 +      }
 +      case __NR_tkill: {
 +         int z = sig_to_zos((int)a2);
-+         return z < 0 ? err(VKI_EINVAL) : res( kill( getpid(), z ) );
++         Int lwpid = (Int)a1;
++         if (z < 0) return err(VKI_EINVAL);
++         if (lwpid >= 1 && lwpid <= ZOS_MAX_TIDS
++             && zos_tids[lwpid - 1].state == 2) {
++            int r = pthread_kill( zos_tids[lwpid - 1].pt, z );
++            return r == 0 ? VG_(mk_SysRes_Success)(0)
++                          : err(l_errno(r));
++         }
++         return res( kill( getpid(), z ) );
 +      }
 +      case __NR_rt_sigaction:
 +         return do_sigaction( a1, (const struct vki_sigaction*)a2,
@@ -4854,10 +4992,10 @@ index 0000000..4bd5ad0
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..1a3a785
+index 0000000..b8a3616
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,1442 @@
+@@ -0,0 +1,1555 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -4968,7 +5106,8 @@ index 0000000..1a3a785
 +static UInt n_stubs;
 +static const UInt* stub_vec;   /* the services' vector */
 +static Addr stub_read, stub_write, stub_fork;   /* BPX4RED (+176), BPX4WRT (+220), BPX4FRK (+240) */
-+static Bool zos_in_amode31 ( ThreadId tid );
++/* VG_(zos_in_amode31) is declared in pub_core_syswrap.h */
++static UInt native_insn ( ThreadId tid, const UChar* insn, Int len );
 +/* LE's functions, by their descriptors: entry and environment. Some
 +   share their entry (LE's glue code) and differ by environment (R5),
 +   so a function is both */
@@ -5115,7 +5254,8 @@ index 0000000..1a3a785
 +      nt = &new_threads[ctid];
 +      nt->tid = ctid;
 +      nt->start = a3;
-+      nt->arg = *(const ULong*)(g->guest_r4 + 2200);
++      nt->arg = VG_(zos_readable)(g->guest_r4 + 2200, 8)
++                ? *(const ULong*)(g->guest_r4 + 2200) : 0;
 +      nt->sp0 = top - 8192;   /* (R4, biased by 2048) */
 +      VG_(release_BigLock)( tid, VgTs_WaitSys, "pthread_create" );
 +      rc = pthread_create( &pt, (pthread_attr_t*)a2, thread_main, nt );
@@ -5694,7 +5834,7 @@ index 0000000..1a3a785
 +   /* In AMODE-31, 31-bit branches (BASR/BALR/BR) can leave the MVS bit-31
 +      mode flag (0x80000000) or high-word garbage in guest_IA; hardware
 +      ignores bits 0..32 on instruction fetch. Mask and re-dispatch. */
-+   if (zos_in_amode31(tid) && (ip & ~0x7FFFFFFFUL) != 0) {
++   if (VG_(zos_in_amode31)(tid) && (ip & ~0x7FFFFFFFUL) != 0) {
 +      g->guest_IA = ip & 0x7FFFFFFFUL;
 +      return True;
 +   }
@@ -5767,10 +5907,13 @@ index 0000000..1a3a785
 +      }
 +      else if (AT(putenv))
 +         r = putenv( (char*)g->guest_r1 );
-+      else
++      else {
++         size_t sz = VG_(zos_readable)(g->guest_r4 + 2200, sizeof(size_t))
++                     ? *(const size_t*)(g->guest_r4 + 2200) : 0;
 +         r = setvbuf( (FILE*)g->guest_r1, (char*)g->guest_r2, (int)g->guest_r3,
 +                      /* (XPLINK: the 4th argument at 2200(R4)) */
-+                      *(const size_t*)(g->guest_r4 + 2200) );
++                      sz );
++      }
 +      VG_(acquire_BigLock)( tid, "VG_(zos_service) LE" );
 +      if (AT(setspecific)) {
 +         ULong key = g->guest_r1;
@@ -5791,8 +5934,20 @@ index 0000000..1a3a785
 +      return False;
 +
 +   VG_(memcpy)( regs, &g->guest_r0, 16 * sizeof(ULong) );
-+   VG_(debugLog)(2, "syswrap-zos", "[%u] service 0x%lx (vector +%d) R1 0x%llx "
-+                 "from 0x%llx\n", tid, ip, zos_stub_offset(ip), regs[1], regs[14]);
++   if (VG_(debugLog_getLevel)() >= 2)
++      VG_(debugLog)(2, "syswrap-zos", "[%u] service 0x%lx (vector +%d) R1 0x%llx "
++                    "from 0x%llx\n", tid, ip, zos_stub_offset(ip), regs[1], regs[14]);
++   if (VG_(zos_in_amode31)(tid) && ip != stub_fork) {
++      /* 31-bit caller invoking a BPX1 callable service: run BASR R14,R15
++         inside the below-the-bar native slot so the stub enters in AMODE-31. */
++      static const UChar basr_ef[2] = { 0x0D, 0xEF };
++      ULong saved_r14 = g->guest_r14;
++      g->guest_r15 = ip;
++      native_insn( tid, basr_ef, 2 );
++      g->guest_r14 = saved_r14;
++      g->guest_IA  = saved_r14 & 0x7FFFFFFFUL;
++      return True;
++   }
 +   {
 +      Addr rw_buf = 0;
 +      Int  rw_cnt = 0;
@@ -5829,24 +5984,40 @@ index 0000000..1a3a785
 +      {
 +         Bool is_fork = (ip == stub_fork);
 +         Int  pid_before = VG_(getpid)();
++         const Int* fork_pidp = NULL;
++         if (is_fork && VG_(zos_readable)(regs[1], sizeof(ULong))) {
++            Addr p0 = *(const ULong*)regs[1];
++            if (VG_(zos_readable)(p0, sizeof(Int)))
++               fork_pidp = (const Int*)p0;
++         }
 +         VG_TRACK( zos_native_pre, tid, regs );
 +         if (is_fork)
 +            VG_(do_atfork_pre)( tid );
 +         else
 +            VG_(release_BigLock)( tid, VgTs_WaitSys, "VG_(zos_service)" );
 +         VG_(zos_native_call)( (ULong)ip, regs );
-+         if (VG_(getpid)() != pid_before) {
-+            if (!is_fork) {
-+               tst->status = VgTs_Runnable;
-+               VG_(running_tid) = tid;
++         {
++            Int fpid = fork_pidp ? *fork_pidp : -2;
++            Bool is_child = (is_fork && fpid == 0)
++                            || (VG_(getpid)() != pid_before);
++            if (is_child) {
++               if (!is_fork) {
++                  tst->status = VgTs_Runnable;
++                  VG_(running_tid) = tid;
++               }
++               VG_(zos_tid_after_fork)( tst->os_state.lwpid );
++               VG_(do_atfork_child)( tid );
++            } else if (is_fork) {
++               VG_(zos_tid_rebind)( tst->os_state.lwpid );
++               if (fpid > 0 || fpid == -2)
++                  VG_(do_atfork_parent)( tid );
++            } else {
++               /* LE's post-fork thread re-init can assign a new pthread_t;
++                  rebind before acquiring the BigLock so VG_(gettid)() matches. */
++               VG_(zos_tid_rebind)( tst->os_state.lwpid );
++               VG_(acquire_BigLock)( tid, "VG_(zos_service)" );
 +            }
-+            VG_(do_atfork_child)( tid );
-+         } else if (is_fork) {
-+            VG_(do_atfork_parent)( tid );
-+         } else {
-+            VG_(acquire_BigLock)( tid, "VG_(zos_service)" );
 +         }
-+         /* LE's post-fork thread re-init can assign a new pthread_t */
 +         tst->os_state.lwpid = VG_(gettid)();
 +         vg_assert(tst->status == VgTs_Runnable);
 +         VG_TRACK( zos_native_post, tid );
@@ -5893,20 +6064,43 @@ index 0000000..1a3a785
 +   ULong* cc;
 +   ULong* ccword;
 +   ULong* gvr;
++   ULong* hostpm;
 +   UChar* vsave;
 +   ULong  desc[2];
 +   Bool   amode31;   /* the guest's addressing mode: 31-bit (and 24) */
 +   /* the guest's own linkage stack (BAKR, PR, EREG) */
 +#  define LS_MAX 256
 +   Int    n_ls;
-+   struct { ULong gpr[16]; UInt ar[16]; Addr ret; Int cc; Bool amode31; } ls[LS_MAX];
++   struct { ULong gpr[16]; UInt ar[16]; UInt mod[2]; Addr ret; Int cc; Bool amode31; } ls[LS_MAX];
 +} Slot;
 +
 +static Slot** slots;   /* VG_N_THREADS of them (--max-threads) */
 +
-+static Bool zos_in_amode31 ( ThreadId tid )
++Bool VG_(zos_in_amode31) ( ThreadId tid )
 +{
 +   return slots && tid < VG_N_THREADS && slots[tid] && slots[tid]->amode31;
++}
++
++void VG_(zos_slot_sig_save) ( ThreadId tid, Bool* amode31, Int* n_ls )
++{
++   if (slots && tid < VG_N_THREADS && slots[tid]) {
++      *amode31 = slots[tid]->amode31;
++      *n_ls    = slots[tid]->n_ls;
++      /* Signal handler enters in XPLINK-64 mode */
++      slots[tid]->amode31 = False;
++   } else {
++      *amode31 = False;
++      *n_ls    = 0;
++   }
++}
++
++void VG_(zos_slot_sig_restore) ( ThreadId tid, Bool amode31, Int n_ls )
++{
++   if (slots && tid < VG_N_THREADS && slots[tid]) {
++      slots[tid]->amode31 = amode31;
++      if (n_ls >= 0 && n_ls <= LS_MAX)
++         slots[tid]->n_ls = n_ls;
++   }
 +}
 +
 +static UChar* ril ( UChar* p, UChar op1, UChar op2, Int r, const void* target )
@@ -5959,21 +6153,29 @@ index 0000000..1a3a785
 +      return s;
 +   }
 +   s = VG_(calloc)( "syswrap-zos.slot", 1, sizeof(Slot) );
-+   sres = VG_(am_mmap_anon_float_valgrind)( 4096 );
-+   if (sr_isError(sres))
-+      VG_(core_panic)("z/OS: no executable storage for a native slot");
-+   at = (UChar*)sr_Res(sres);
++   /* Allocate the native instruction slot below the 2 GB bar (__malloc31)
++      so SAM31 -> <31-bit SVC/PC> -> SAM64 stays at a valid 31-bit PSW IA. */
++   {
++      void* raw = VG_(zos_le_malloc31)( 4096 + 16 );
++      if (!raw || ((Addr)raw + 4096 + 16) >= 0x80000000UL)
++         VG_(core_panic)("z/OS: no 31-bit storage for a native slot");
++      at = (UChar*)(((Addr)raw + 15) & ~(Addr)15);
++   }
++   (void)sres;
 +   s->code   = at;
 +   s->regs   = (ULong*)(at + 1024);
 +   s->save   = s->regs + 16;
 +   s->cc     = s->save + 12;
 +   s->ccword = s->cc + 1;
 +   s->gvr    = s->ccword + 1;
++   s->hostpm = s->gvr + 1;
 +   s->vsave  = at + 1536;                     /* 512 bytes, then the FPC */
 +   *s->gvr   = (ULong)&G(tid)->guest_v0;
 +
 +   p = at;
 +   for (r = 4; r <= 15; r++) p = ril(p, 0xC4, STGRL, r, &s->save[r - 4]);
++   p = put(p, ipm0, 4);                       /* save core's program mask */
++   p = ril(p, 0xC4, STGRL, 0, s->hostpm);
 +   p = ril(p, 0xC0, 0x0, 1, s->vsave);        /* LARL R1 */
 +   p = vregs(p, True, 0, 512);
 +   p = ril(p, 0xC4, LGRL, 1, s->gvr);
@@ -5987,6 +6189,8 @@ index 0000000..1a3a785
 +   for (r = 0; r <= 15; r++) p = ril(p, 0xC4, STGRL, r, &s->regs[r]);
 +   p = put(p, ipm0, 4);
 +   p = ril(p, 0xC4, STGRL, 0, s->cc);
++   p = ril(p, 0xC4, LGRL, 1, s->hostpm);      /* restore core's program mask */
++   p = put(p, spm1, 2);
 +   p = ril(p, 0xC4, LGRL, 1, s->gvr);
 +   p = vregs(p, True, 0, gfpc);
 +   p = ril(p, 0xC0, 0x0, 1, s->vsave);
@@ -6131,21 +6335,25 @@ index 0000000..1a3a785
 +         VG_(core_panic)("z/OS: the guest's linkage stack is full");
 +      VG_(memcpy)( s->ls[s->n_ls].gpr, gr, sizeof(s->ls[0].gpr) );
 +      VG_(memcpy)( s->ls[s->n_ls].ar, ar, sizeof(s->ls[0].ar) );
-+      s->ls[s->n_ls].ret = r1 ? strip_mode(gr[r1]) : g->guest_IA + 4;
++      s->ls[s->n_ls].mod[0] = 0;
++      s->ls[s->n_ls].mod[1] = 0;
++      s->ls[s->n_ls].ret = r1 ? ((gr[r1] & 1) ? (gr[r1] & ~1UL)
++                                 : (s->amode31 || (gr[r1] & 0x80000000UL))
++                                   ? (gr[r1] & 0x7FFFFFFFUL) : gr[r1])
++                              : g->guest_IA + 4;
 +      s->ls[s->n_ls].amode31
 +         = r1 ? ((gr[r1] & 1) ? False
-+                 : ((gr[r1] >> 32) == 0 && (gr[r1] & 0x80000000UL)) ? True
-+                 : s->amode31)
++                 : ((gr[r1] & 0x80000000UL) ? True : s->amode31))
 +              : s->amode31;
 +      s->ls[s->n_ls].cc = (Int)s390_calculate_cc( g->guest_CC_OP, g->guest_CC_DEP1,
 +                                                  g->guest_CC_DEP2, g->guest_CC_NDEP );
 +      s->n_ls++;
-+      g->guest_IA = r2 ? strip_mode(gr[r2]) : g->guest_IA + 4;
++      g->guest_IA = r2 ? (s->amode31 ? (gr[r2] & 0x7FFFFFFFUL) : strip_mode(gr[r2]))
++                       : g->guest_IA + 4;
 +      return True;
 +   }
 +   if (p[0] == 0x01 && p[1] == 0x01) {   /* PR */
-+      if (!s->n_ls)
-+         VG_(core_panic)("z/OS: PR with no linkage stack entry of the guest's");
++      if (!s->n_ls) return False;   /* (hits never_native -> SIGILL cleanly) */
 +      s->n_ls--;
 +      for (r = 2; r <= 14; r++) { gr[r] = s->ls[s->n_ls].gpr[r]; ar[r] = s->ls[s->n_ls].ar[r]; }
 +      regs_written( tid, OFF(guest_r2), 13 * 8 );
@@ -6164,6 +6372,43 @@ index 0000000..1a3a785
 +         if (rr == r2) break;
 +      }
 +      regs_written( tid, OFF(guest_r0), 16 * 8 );
++      g->guest_IA += 4;
++      return True;
++   }
++   if (p[0] == 0xB2 && p[1] == 0x4A) {   /* ESTA R1,R2 (Extract Stacked State) */
++      UInt r1 = (p[3] >> 4) & 0xE, r2 = p[3] & 0xF;
++      UInt code = (UInt)(gr[r2] & 0xFF);
++      UInt w0 = 0, w1 = 0;
++      if (!s->n_ls) return False;
++      if (code == 0) {
++         /* Stacked PSW (31-bit): word 0 = mask/cc, word 1 = amode|ret */
++         w0 = ((UInt)s->ls[s->n_ls - 1].cc << 12);
++         w1 = (UInt)(s->ls[s->n_ls - 1].ret & 0x7FFFFFFFUL)
++              | (s->ls[s->n_ls - 1].amode31 ? 0x80000000U : 0U);
++      } else if (code == 3) {
++         w0 = s->ls[s->n_ls - 1].mod[0];
++         w1 = s->ls[s->n_ls - 1].mod[1];
++      }
++      if (code == 4) {
++         /* 64-bit stacked PSW */
++         gr[r1]     = ((ULong)s->ls[s->n_ls - 1].cc << 44)
++                      | (s->ls[s->n_ls - 1].amode31 ? 0x0000000080000000UL
++                                                    : 0x0000000180000000UL);
++         gr[r1 + 1] = s->ls[s->n_ls - 1].ret;
++      } else {
++         gr[r1]     = (gr[r1]     & 0xFFFFFFFF00000000UL) | w0;
++         gr[r1 + 1] = (gr[r1 + 1] & 0xFFFFFFFF00000000UL) | w1;
++      }
++      regs_written( tid, OFF(guest_r0) + 8 * r1, 16 );
++      set_cc( tid, 0 );   /* 0 = branch-state entry */
++      g->guest_IA += 4;
++      return True;
++   }
++   if (p[0] == 0xB2 && p[1] == 0x47) {   /* MSTA R1 (Modify Stacked State) */
++      UInt r1 = (p[3] >> 4) & 0xE;
++      if (!s->n_ls) return False;
++      s->ls[s->n_ls - 1].mod[0] = (UInt)gr[r1];
++      s->ls[s->n_ls - 1].mod[1] = (UInt)gr[r1 + 1];
 +      g->guest_IA += 4;
 +      return True;
 +   }
@@ -6189,12 +6434,18 @@ index 0000000..1a3a785
 +      ULong* gr = &g->guest_r0;
 +      ULong target = gr[r2];
 +      ULong mode = s->amode31 ? 0x80000000UL : 1;
-+      if (p[0] == 0x0C) gr[r1] = (g->guest_IA + 2) | mode;   /* BASSM: link */
-+      else if (r1) gr[r1] = s->amode31 ? (gr[r1] & ~1UL) | mode : gr[r1] | 1;
++      if (p[0] == 0x0C) {   /* BASSM: link */
++         if (s->amode31)
++            gr[r1] = (gr[r1] & 0xFFFFFFFF00000000UL)
++                   | (((g->guest_IA + 2) & 0x7FFFFFFFUL) | 0x80000000UL);
++         else
++            gr[r1] = (g->guest_IA + 2) | 1;
++      } else if (r1)
++         gr[r1] = s->amode31 ? (gr[r1] & ~1UL) | mode : gr[r1] | 1;
 +      if (r1) regs_written( tid, OFF(guest_r0) + 8 * r1, 8 );
 +      if (r2) {
 +         s->amode31 = !(target & 1);
-+         g->guest_IA = strip_mode(target);
++         g->guest_IA = s->amode31 ? (target & 0x7FFFFFFFUL) : (target & ~1UL);
 +      } else
 +         g->guest_IA += 2;
 +      return True;
@@ -6302,10 +6553,10 @@ index 0000000..1a3a785
 +/*--------------------------------------------------------------------*/
 diff --git a/coregrind/m_syswrap/syswrap-zos.c b/coregrind/m_syswrap/syswrap-zos.c
 new file mode 100644
-index 0000000..890a972
+index 0000000..d89a0b7
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-zos.c
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,157 @@
 +/*--------------------------------------------------------------------*/
 +/*--- z/OS-specific syscalls, etc.                     syswrap-zos.c ---*/
 +/*--------------------------------------------------------------------*/
@@ -6418,7 +6669,11 @@ index 0000000..890a972
 +      VG_TRACK( die_mem_munmap, stk_base, stk_sz );
 +   }
 +   code = tst->os_state.exitcode;   /* (before the slot can be reused) */
-+   VG_(exit_thread)(tid);   /* (lets the big lock go) */
++   {
++      Int lwpid = tst->os_state.lwpid;
++      VG_(exit_thread)(tid);   /* (lets the big lock go) */
++      VG_(zos_tid_unregister)(lwpid);
++   }
 +   vg_assert(tst->status == VgTs_Zombie);
 +   tst->status = VgTs_Empty;
 +   return code;
@@ -6476,10 +6731,56 @@ index 1362cd1..b7587eb 100644
  DEF0(track_stop_client_code,      ThreadId, ULong)
  
 diff --git a/coregrind/m_translate.c b/coregrind/m_translate.c
-index 4f1c287..c2a43d1 100644
+index 4f1c287..7d41fdc 100644
 --- a/coregrind/m_translate.c
 +++ b/coregrind/m_translate.c
-@@ -785,6 +785,14 @@ static Bool translations_allowable_from_seg ( NSegment const* seg, Addr addr )
+@@ -45,6 +45,9 @@
+ #include "pub_core_signals.h"    // VG_(synth_fault_{perms,mapping}
+ #include "pub_core_stacks.h"     // VG_(unknown_SP_update*)()
+ #include "pub_core_tooliface.h"  // VG_(tdict)
++#if defined(VGP_s390x_zos)
++#include "pub_core_syswrap.h"    // VG_(zos_in_amode31)
++#endif
+ 
+ #include "pub_core_translate.h"
+ #include "pub_core_transtab.h"
+@@ -407,6 +410,10 @@ IRSB* vg_SP_update_pass ( void*             closureV,
+ 
+    clear_SP_aliases();
+ 
++#  if defined(VGO_zos)
++   Bool zos_is_xplink = True;
++#  endif
++
+    for (i = 0; i <  sb_in->stmts_used; i++) {
+ 
+       st = sb_in->stmts[i];
+@@ -414,7 +421,24 @@ IRSB* vg_SP_update_pass ( void*             closureV,
+       if (st->tag == Ist_IMark) {
+          curr_IP_known = True;
+          curr_IP       = st->Ist.IMark.addr;
++#        if defined(VGO_zos)
++         zos_is_xplink = (VG_(zos_entry_of)(curr_IP) != 0);
++#        endif
++      }
++#     if defined(VGO_zos)
++      /* Non-XPLINK LE/OS-linkage code uses R4 as a general-purpose scratch
++         register, not as the XPLINK stack pointer. Skip SP tracking there. */
++      if (!zos_is_xplink) {
++         if (st->tag == Ist_Put) {
++            Int fp = st->Ist.Put.offset;
++            Int lp = fp + sizeofIRType(typeOfIRExpr(bb->tyenv, st->Ist.Put.data)) - 1;
++            if (!(lp < offset_SP || offset_SP + sizeof_SP - 1 < fp))
++               clear_SP_aliases();
++         }
++         addStmtToIRSB( bb, st );
++         continue;
+       }
++#     endif
+ 
+       /* t = Get(sp):   curr = t, delta = 0 */
+       if (st->tag != Ist_WrTmp) goto case2;
+@@ -785,6 +809,14 @@ static Bool translations_allowable_from_seg ( NSegment const* seg, Addr addr )
     Bool allowR = True;
  #  else
     Bool allowR = False;
@@ -6494,7 +6795,7 @@ index 4f1c287..c2a43d1 100644
  #  endif
     return seg != NULL
            && (seg->kind == SkAnonC || seg->kind == SkFileC || seg->kind == SkShmC)
-@@ -1682,7 +1690,11 @@ Bool VG_(translate) ( ThreadId tid,
+@@ -1682,7 +1714,11 @@ Bool VG_(translate) ( ThreadId tid,
        the guest and host ABIs. */
  
     LibVEX_default_VexAbiInfo( &vex_abiinfo );
@@ -6506,6 +6807,17 @@ index 4f1c287..c2a43d1 100644
  
  #  if defined(VGP_amd64_linux)
     vex_abiinfo.guest_amd64_assume_fs_is_const = True;
+@@ -1754,6 +1790,10 @@ Bool VG_(translate) ( ThreadId tid,
+    vex_abiinfo.guest__use_fallback_LLSC = True;
+ #  endif
+ 
++#  if defined(VGP_s390x_zos)
++   vex_abiinfo.guest_s390x_amode31 = VG_(zos_in_amode31)(tid);
++#  endif
++
+    /* Set up closure args. */
+    closure.tid    = tid;
+    closure.nraddr = nraddr;
 diff --git a/coregrind/m_ume/elf.c b/coregrind/m_ume/elf.c
 index 3213874..638d421 100644
 --- a/coregrind/m_ume/elf.c
@@ -6877,10 +7189,10 @@ index a272404..bda4c17 100644
  
  /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_syscall.h b/coregrind/pub_core_syscall.h
-index f8a5c3a..9957cea 100644
+index f8a5c3a..a0fee4e 100644
 --- a/coregrind/pub_core_syscall.h
 +++ b/coregrind/pub_core_syscall.h
-@@ -126,6 +126,20 @@ extern SysRes VG_(mk_SysRes_SuccessEx)   ( UWord val, UWord valEx );
+@@ -126,6 +126,25 @@ extern SysRes VG_(mk_SysRes_SuccessEx)   ( UWord val, UWord valEx );
  
  extern const HChar* VG_(strerror) ( UWord errnum );
  
@@ -6890,22 +7202,27 @@ index f8a5c3a..9957cea 100644
 +extern SysRes VG_(zos_syscall) ( UWord sysno, UWord a1, UWord a2, UWord a3,
 +                                 UWord a4, UWord a5, UWord a6 );
 +/* LE's heap, natively (the client's blocks are LE's) */
-+extern void* VG_(zos_le_malloc)  ( SizeT n );
-+extern void* VG_(zos_le_realloc) ( void* p, SizeT n );
++extern void* VG_(zos_le_malloc)   ( SizeT n );
++extern void* VG_(zos_le_malloc31) ( SizeT n );
++extern void* VG_(zos_le_realloc)  ( void* p, SizeT n );
 +extern void  VG_(zos_le_free)    ( void* p );
 +extern SizeT VG_(zos_le_size)    ( void* p );
 +/* Can the core read [a, a+n)? (memory it has not seen) */
 +extern Bool VG_(zos_readable) ( Addr a, SizeT n );
++/* Per-thread monotonic lwpid table maintenance (m_syscall-zos.c) */
++extern void VG_(zos_tid_rebind)     ( Int lwpid );
++extern void VG_(zos_tid_unregister) ( Int lwpid );
++extern void VG_(zos_tid_after_fork) ( Int keep_lwpid );
 +#endif
 +
  #endif   // __PUB_CORE_SYSCALL_H
  
  /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_syswrap.h b/coregrind/pub_core_syswrap.h
-index 0b6fa5d..176f3b6 100644
+index 0b6fa5d..bcd24e4 100644
 --- a/coregrind/pub_core_syswrap.h
 +++ b/coregrind/pub_core_syswrap.h
-@@ -111,6 +111,31 @@ extern void fd_before_pp_Error (const Error*);
+@@ -111,6 +111,36 @@ extern void fd_before_pp_Error (const Error*);
  extern void fd_pp_Error (const Error*);
  extern UInt fd_update_extra (const Error*);
  
@@ -6932,6 +7249,11 @@ index 0b6fa5d..176f3b6 100644
 +/* The name of the loaded client executable or DLL containing code address a,
 +   from LE's live DLCB chain, or NULL (returned string is permanently interned) */
 +extern const HChar* VG_(zos_objname)        ( Addr a );
++/* Save/restore per-thread addressing mode and linkage stack depth across
++   translated signal handlers (sigframe-s390x-zos.c) */
++extern void VG_(zos_slot_sig_save)    ( ThreadId tid, Bool* amode31, Int* n_ls );
++extern void VG_(zos_slot_sig_restore) ( ThreadId tid, Bool amode31, Int n_ls );
++extern Bool VG_(zos_in_amode31)       ( ThreadId tid );
 +#endif
 +
  #endif   // __PUB_CORE_SYSWRAP_H
@@ -7363,21 +7685,22 @@ index 0000000..31b28da
 +/*--- end                                              vki-scnums-zos.h ---*/
 +/*--------------------------------------------------------------------*/
 diff --git a/memcheck/mc_leakcheck.c b/memcheck/mc_leakcheck.c
-index b0056b6..5fad5c8 100644
+index b0056b6..4ca6c2b 100644
 --- a/memcheck/mc_leakcheck.c
 +++ b/memcheck/mc_leakcheck.c
-@@ -27,6 +27,10 @@
+@@ -27,6 +27,11 @@
  */
  
  #include "pub_tool_basics.h"
 +#if defined(VGO_zos)
 +#include "pub_core_basics.h"
++#include "pub_core_syscall.h"   /* VG_(zos_le_size) */
 +#include "pub_core_syswrap.h"   /* VG_(zos_leak_roots) */
 +#endif
  #include "pub_tool_vki.h"
  #include "pub_tool_aspacehl.h"
  #include "pub_tool_aspacemgr.h"
-@@ -2033,6 +2037,16 @@ static void scan_memory_root_set(Addr searched, SizeT szB)
+@@ -2033,6 +2038,16 @@ static void scan_memory_root_set(Addr searched, SizeT szB)
                       searched, szB);
     }
     VG_(free)(seg_starts);
@@ -7394,8 +7717,28 @@ index b0056b6..5fad5c8 100644
  }
  
  static MC_Mempool *find_mp_of_chunk (MC_Chunk* mc_search)
+@@ -2161,6 +2176,19 @@ void MC_(detect_memory_leaks) ( ThreadId tid, LeakCheckParams* lcp)
+          }
+          lc_n_chunks--;
+ 
++#     if defined(VGO_zos)
++      } else if (!isCustom1 && !isCustom2) {
++         /* z/OS shares LE's heap: LE can free a block natively (e.g.
++            per-thread TLS on thread exit) and split/coalesce it into a
++            later allocation. Drop the stale entry instead of aborting. */
++         SizeT s1 = VG_(zos_le_size)((void*)ch1->data);
++         Int drop = (s1 && s1 >= ch1->szB) ? (i + 1) : i;
++         for (j = drop; j < lc_n_chunks - 1; j++)
++            lc_chunks[j] = lc_chunks[j + 1];
++         lc_n_chunks--;
++         i--;
++#     endif
++
+       } else {
+          // Overlap is allowed ONLY when one of the two candicates is a block
+          // from a memory pool that has the metapool attribute set.
 diff --git a/memcheck/mc_main.c b/memcheck/mc_main.c
-index 8e5a22d..765f897 100644
+index 8e5a22d..d0d2bfa 100644
 --- a/memcheck/mc_main.c
 +++ b/memcheck/mc_main.c
 @@ -30,6 +30,11 @@
@@ -7456,7 +7799,7 @@ index 8e5a22d..765f897 100644
     tl_assert(szB == 16); // s390 doesn't have > 128 bit SIMD
     /* OK if all loaded bytes are from the same page. */
     Bool alignedOK = ((a & 0xfff) <= 0x1000 - szB);
-@@ -3632,21 +3649,43 @@ static void VG_REGPARM(1) mc_die_mem_stack_160(Addr new_SP)
+@@ -3632,21 +3649,46 @@ static void VG_REGPARM(1) mc_die_mem_stack_160(Addr new_SP)
  
  /*--------------- adjustment by N bytes ---------------*/
  
@@ -7468,8 +7811,11 @@ index 8e5a22d..765f897 100644
 +static Bool zos_client_stack ( Addr a, SizeT len )
 +{
 +   ThreadId tid = VG_(get_running_tid)();
-+   Addr  max = VG_(thread_get_stack_max)(tid);
-+   SizeT sz  = VG_(thread_get_stack_size)(tid);
++   Addr  max;
++   SizeT sz;
++   if (tid == VG_INVALID_THREADID) return False;
++   max = VG_(thread_get_stack_max)(tid);
++   sz  = VG_(thread_get_stack_size)(tid);
 +   return sz && sz <= max && a >= max - sz && a <= max && len <= max - a;
 +}
 +#  define ZOS_STACK_ONLY(a, len) \
@@ -7500,7 +7846,7 @@ index 8e5a22d..765f897 100644
     PROF_EVENT(MCPE_DIE_MEM_STACK);
     MC_(make_mem_noaccess) ( -VG_STACK_REDZONE_SZB + a, len );
  }
-@@ -5935,7 +5974,7 @@ static void init_shadow_memory ( void )
+@@ -5935,7 +5977,7 @@ static void init_shadow_memory ( void )
     /* These entries gradually get overwritten as the used address
        space expands. */
     for (i = 0; i < N_PRIMARY_MAP; i++)
@@ -7509,7 +7855,7 @@ index 8e5a22d..765f897 100644
  
     /* Auxiliary primary maps */
     init_auxmap_L1_L2();
-@@ -8558,6 +8597,169 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
+@@ -8558,6 +8600,169 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
     return True;
  }
  
@@ -7679,7 +8025,7 @@ index 8e5a22d..765f897 100644
  static void mc_pre_clo_init(void)
  {
     VG_(details_name)            ("Memcheck");
-@@ -8656,6 +8858,10 @@ static void mc_pre_clo_init(void)
+@@ -8656,6 +8861,10 @@ static void mc_pre_clo_init(void)
     VG_(track_post_mem_write)      ( mc_post_mem_write );
  
     VG_(track_post_reg_write)                  ( mc_post_reg_write );
@@ -7691,7 +8037,7 @@ index 8e5a22d..765f897 100644
  
     if (MC_(clo_mc_level) >= 2) {
 diff --git a/memcheck/mc_malloc_wrappers.c b/memcheck/mc_malloc_wrappers.c
-index 737837d..3f0df8f 100644
+index 737837d..01f532b 100644
 --- a/memcheck/mc_malloc_wrappers.c
 +++ b/memcheck/mc_malloc_wrappers.c
 @@ -28,6 +28,10 @@
@@ -7718,7 +8064,23 @@ index 737837d..3f0df8f 100644
     return mc;
  }
  
-@@ -484,6 +491,14 @@ void die_and_free_mem ( ThreadId tid, MC_Chunk* mc, SizeT rzB )
+@@ -387,6 +394,15 @@ void* MC_(new_block) ( ThreadId tid,
+    // Only update stats if allocation succeeded.
+    cmalloc_n_mallocs ++;
+    cmalloc_bs_mallocd += (ULong)szB;
++#  if defined(VGO_zos)
++   /* LE can free a per-thread buffer natively (e.g. on thread exit) and
++      later hand out the same address again; evict any stale chunk first. */
++   if (kind != MC_AllocCustom) {
++      MC_Chunk* stale;
++      while ((stale = VG_(HT_remove)( table, (UWord)p )) != NULL)
++         delete_MC_Chunk(stale);
++   }
++#  endif
+    mc = create_MC_Chunk (tid, p, szB, orig_alignB, kind);
+    VG_(HT_add_node)( table, mc );
+ 
+@@ -484,6 +500,14 @@ void die_and_free_mem ( ThreadId tid, MC_Chunk* mc, SizeT rzB )
  
     /* Note: make redzones noaccess again -- just in case user made them
        accessible with a client request... */
@@ -7733,7 +8095,7 @@ index 737837d..3f0df8f 100644
     MC_(make_mem_noaccess)( mc->data-rzB, mc->szB + 2*rzB );
  
     /* Record where freed */
-@@ -524,6 +539,14 @@ void MC_(handle_free) ( ThreadId tid, Addr p, UInt rzB, MC_AllocKind kind )
+@@ -524,6 +548,14 @@ void MC_(handle_free) ( ThreadId tid, Addr p, UInt rzB, MC_AllocKind kind )
  
     mc = VG_(HT_remove) ( MC_(malloc_list), (UWord)p );
     if (mc == NULL) {
@@ -7748,7 +8110,7 @@ index 737837d..3f0df8f 100644
        MC_(record_free_error) ( tid, p );
     } else {
        /* check if it is a matching free() / delete / delete [] */
-@@ -603,6 +626,10 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
+@@ -603,6 +635,10 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
     /* Remove the old block */
     old_mc = VG_(HT_remove) ( MC_(malloc_list), (UWord)p_old );
     if (old_mc == NULL) {
@@ -7759,7 +8121,34 @@ index 737837d..3f0df8f 100644
        MC_(record_free_error) ( tid, (Addr)p_old );
        /* We return to the program regardless. */
        return NULL;
-@@ -824,9 +851,12 @@ void MC_(create_mempool)(Addr pool, UInt rzB, Bool is_zeroed,
+@@ -632,6 +668,13 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
+ 
+       // Allocate a new chunk.
+       // Re-allocation does not conserve alignment.
++#     if defined(VGO_zos)
++      {
++         MC_Chunk* stale;
++         while ((stale = VG_(HT_remove)( MC_(malloc_list), (UWord)a_new )) != NULL)
++            delete_MC_Chunk(stale);
++      }
++#     endif
+       new_mc = create_MC_Chunk( tid, a_new, new_szB, 0U, MC_AllocMalloc );
+ 
+       // Now insert the new mc (with a new 'data' field) into malloc_list.
+@@ -640,8 +683,12 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
+       /* Retained part is copied, red zones set as normal */
+ 
+       /* Redzone at the front */
++#if !defined(VGO_zos)
++      /* z/OS VG_(cli_malloc) uses a trailing redzone only (LE's 16-byte
++         heap header sits right before a_new). */
+       MC_(make_mem_noaccess)( a_new-MC_(Malloc_Redzone_SzB), 
+                               MC_(Malloc_Redzone_SzB) );
++#endif
+ 
+       /* payload */
+       if (old_szB >= new_szB) {
+@@ -824,9 +871,12 @@ void MC_(create_mempool)(Addr pool, UInt rzB, Bool is_zeroed,
        management is working correctly, anything pointer returned by
        VG_(malloc) should be noaccess as far as the client is
        concerned. */

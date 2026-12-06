@@ -63,6 +63,12 @@ check "errno_snap: clean" 'grep -q "errno_snap: ok entries=" errno_snap.out && g
 clang -m64 -fzos-le-char-mode=ascii -o fork_bal "$here/fork_bal.c" || exit 2
 "$MC" --leak-check=full ./fork_bal > fork_bal.out 2>&1
 check "fork_bal: clean" 'grep -q "fork_bal: fp=123.456 child_rc=7" fork_bal.out && [ "$(grep -c "ERROR SUMMARY: 0 errors" fork_bal.out)" -eq 2 ]'
+clang -m64 -fzos-le-char-mode=ascii -o realloc_sig "$here/realloc_sig.c" || exit 2
+"$MC" --leak-check=full ./realloc_sig > realloc_sig.out 2>&1
+check "realloc_sig: clean" 'grep -q "realloc_sig: sum=.* hits=2 uc=1 w=1" realloc_sig.out && grep -q "ERROR SUMMARY: 0 errors" realloc_sig.out'
+clang -m64 -fzos-le-char-mode=ascii -o amode31 "$here/amode31.c" || exit 2
+"$MC" --leak-check=full ./amode31 > amode31.out 2>&1
+check "amode31: clean" 'grep -q "amode31: res=0x6688aacc" amode31.out && grep -q "ERROR SUMMARY: 0 errors" amode31.out'
 if clang -m64 -fzos-le-char-mode=ascii -fPIC -shared -o libimpdll2.so "$here/impdll2.c" \
    && [ -s libimpdll2.x ] \
    && clang -m64 -fzos-le-char-mode=ascii -fPIC -shared -o libimpdll1.so "$here/impdll1.c" libimpdll2.x \

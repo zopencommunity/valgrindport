@@ -100,6 +100,7 @@ m_scheduler/sched-lock-generic.c
 m_scheduler/scheduler.c
 m_scheduler/sema.c
 m_sigframe/sigframe-common.c
+m_sigframe/sigframe-s390x-zos.c
 m_syswrap/syswrap-main.c
 m_syswrap/syswrap-generic.c
 m_libcsetjmp.c

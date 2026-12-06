@@ -1227,10 +1227,10 @@ index de0991c..3c78dc5 100644
  
 diff --git a/coregrind/m_initimg/initimg-zos.c b/coregrind/m_initimg/initimg-zos.c
 new file mode 100644
-index 0000000..ff4edab
+index 0000000..9fef54a
 --- /dev/null
 +++ b/coregrind/m_initimg/initimg-zos.c
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,390 @@
 +/*--------------------------------------------------------------------*/
 +/*--- Startup: create initial process image on z/OS                ---*/
 +/*---                                                 initimg-zos.c ---*/
@@ -1267,6 +1267,8 @@ index 0000000..ff4edab
 +
 +#if defined(VGO_zos)
 +
++#define _OPEN_SYS_FILE_EXT 1
++
 +#include "pub_core_basics.h"
 +#include "pub_core_vki.h"
 +#include "pub_core_debuglog.h"
@@ -1290,7 +1292,9 @@ index 0000000..ff4edab
 +#include "pub_core_libcfile.h"
 +
 +#include <dlfcn.h>
++#include <fcntl.h>
 +#include <stdlib.h>   /* exit */
++#include <unistd.h>   /* __atoe_l */
 +
 +/* the XPLINK entry point marker, at entry-16 */
 +static const UChar epm[8] = { 0x00, 0xC3, 0x00, 0xC5, 0x00, 0xC5, 0x00, 0xF1 };
@@ -1364,8 +1368,21 @@ index 0000000..ff4edab
 +   return 0;
 +}
 +
++/* Is the XPLINK function at entry compiled in EBCDIC mode?
++   IBM LE Vendor Interfaces: PPA2+20 bit 0x04 is set for ASCII CUs. */
++static Bool is_ebcdic_entry ( Addr entry )
++{
++   const UChar* ppa1 = (const UChar*)(entry - 16 + *(const Int*)(entry - 8));
++   const UChar* ppa2;
++   if (ppa1[1] != 0xCE) return False;
++   ppa2 = ppa1 + *(const Int*)(ppa1 + 4);
++   return (ppa2[20] & 0x04) == 0;
++}
++
 +/* What ii_create_image found, for ii_finalise_image */
 +static Addr   client_r12;         /* LE's anchor (CAA): the core's */
++static HChar** client_envp;       /* envp on the client stack */
++static Bool    client_ebcdic;     /* True if main CU is EBCDIC */
 +static Addr   client_ret;         /* where main returns: exit(R3) */
 +static Addr   client_wsa;
 +static SizeT  client_wsa_len;
@@ -1492,21 +1509,46 @@ index 0000000..ff4edab
 +      client_ret = top - 2;   /* (XPLINK returns to R7+2) */
 +   }
 +
-+   /* the arguments: argv[0] the program, then the client's */
-+   argc = 1 + VG_(sizeXA)( VG_(args_for_client) );
-+   strs = VG_(strlen)(exe) + 1;
-+   for (i = 1; i < argc; i++)
-+      strs += VG_(strlen)(* (HChar**)VG_(indexXA)( VG_(args_for_client), i - 1 )) + 1;
-+   s = (HChar*)(top - VG_ROUNDUP(strs, 8));
-+   argv = (HChar**)((Addr)s - (argc + 1) * sizeof(HChar*));
-+   for (i = 0; i < argc; i++) {
-+      const HChar* arg = i == 0 ? exe
-+                         : * (HChar**)VG_(indexXA)( VG_(args_for_client), i - 1 );
-+      argv[i] = s;
-+      VG_(strcpy)( s, arg );
-+      s += VG_(strlen)(arg) + 1;
++   /* the arguments and environment (converted to IBM-1047 if the client
++      was compiled in EBCDIC mode, detected via main's PPA2 ASCII flag) */
++   {
++      Bool ebcdic = is_ebcdic_entry(entry);
++      Int envc = 0;
++      HChar** envp;
++      if (iicii.envp)
++         for (envc = 0; iicii.envp[envc]; envc++)
++            strs += VG_(strlen)(iicii.envp[envc]) + 1;
++      argc = 1 + VG_(sizeXA)( VG_(args_for_client) );
++      strs += VG_(strlen)(exe) + 1;
++      for (i = 1; i < argc; i++)
++         strs += VG_(strlen)(* (HChar**)VG_(indexXA)( VG_(args_for_client), i - 1 )) + 1;
++      s = (HChar*)(top - VG_ROUNDUP(strs, 8));
++      envp = (HChar**)((Addr)s - (envc + 1) * sizeof(HChar*));
++      argv = (HChar**)((Addr)envp - (argc + 1) * sizeof(HChar*));
++      for (i = 0; i < argc; i++) {
++         const HChar* arg = i == 0 ? exe
++                            : * (HChar**)VG_(indexXA)( VG_(args_for_client), i - 1 );
++         SizeT n = VG_(strlen)(arg);
++         argv[i] = s;
++         VG_(memcpy)( s, arg, n + 1 );
++         if (ebcdic && n) __atoe_l( s, n );
++         s += n + 1;
++      }
++      argv[argc] = NULL;
++      for (i = 0; i < envc; i++) {
++         const HChar* ev = iicii.envp[i];
++         SizeT n = VG_(strlen)(ev);
++         envp[i] = s;
++         VG_(memcpy)( s, ev, n + 1 );
++         if (ebcdic && n) __atoe_l( s, n );
++         s += n + 1;
++      }
++      envp[envc] = NULL;
++      client_envp = envp;
++      client_ebcdic = ebcdic;
++      VG_(debugLog)(1, "initimg", "z/OS: client mode %s (argc=%d, envc=%d)\n",
++                    ebcdic ? "EBCDIC" : "ASCII", argc, envc);
 +   }
-+   argv[argc] = NULL;
 +
 +   /* The stack pointer (R4 + 2048): room above it for the caller's
 +      frame, which main may store into (its arguments' area) */
@@ -1536,6 +1578,7 @@ index 0000000..ff4edab
 +      where to return (to R7+2), R12 LE's anchor */
 +   arch->vex.guest_r1  = (ULong)iifii.client_argc;
 +   arch->vex.guest_r2  = (ULong)iifii.client_argv;
++   arch->vex.guest_r3  = (ULong)client_envp;
 +   arch->vex.guest_r4  = iifii.initial_client_SP;
 +   arch->vex.guest_r5  = iifii.initial_client_ENV;
 +   arch->vex.guest_r6  = iifii.initial_client_IP;
@@ -1549,6 +1592,21 @@ index 0000000..ff4edab
 +   VG_(memset)(&arch->vex_shadow2, 0x00, sizeof(VexGuestS390XState));
 +   VG_TRACK( post_reg_write, Vg_CoreStartup, /*tid*/1, /*offset*/0,
 +             sizeof(VexGuestArchState));
++
++   /* For an EBCDIC client, switch stdin/stdout program CCSID to 1047
++      so z/OS does not double-convert the client's IBM-1047 I/O (leaving
++      stderr / the core's dup'd log fd in ASCII 819). */
++   if (client_ebcdic) {
++      Int fd;
++      for (fd = 0; fd <= 1; fd++) {
++         struct f_cnvrt cv = { QUERYCVT, 0, 0 };
++         if (fcntl(fd, F_CONTROL_CVT, &cv) == 0 && cv.pccsid == 819) {
++            cv.cvtcmd = SETCVTON;
++            cv.pccsid = 1047;
++            (void)fcntl(fd, F_CONTROL_CVT, &cv);
++         }
++      }
++   }
 +
 +   /* The program's static data and the WSA are the client's */
 +   VG_TRACK( new_mem_startup, client_load, client_load_len,
@@ -2309,7 +2367,7 @@ index 15227ef..0511734 100644
        || defined(VGP_x86_solaris) || defined(VGP_amd64_solaris) \
        || defined(VGP_nanomips_linux) || defined(VGP_riscv64_linux)
 diff --git a/coregrind/m_main.c b/coregrind/m_main.c
-index 9a6bf04..ec025fe 100644
+index 9a6bf04..efdc363 100644
 --- a/coregrind/m_main.c
 +++ b/coregrind/m_main.c
 @@ -124,7 +124,7 @@ static void usage_NORETURN ( int need_help )
@@ -2466,7 +2524,23 @@ index 9a6bf04..ec025fe 100644
  
     if (VG_(clo_xml)) {
        HChar buf[50];    // large enough
-@@ -2463,7 +2473,7 @@ void shutdown_actions_NORETURN( ThreadId tid,
+@@ -2123,6 +2133,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+      }
+ 
+      /* Also the assembly helpers. */
++#    if !defined(VGO_zos)
+      VG_TRACK( new_mem_startup,
+                (Addr)&VG_(trampoline_stuff_start),
+                (Addr)&VG_(trampoline_stuff_end)
+@@ -2131,6 +2142,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+                False, /* writable? */
+                True   /* executable? */,
+                0 /* di_handle: no associated debug info */ );
++#    endif
+ 
+ #if defined(VGO_darwin)
+      VG_(mach_record_system_memory)();
+@@ -2463,7 +2475,7 @@ void shutdown_actions_NORETURN( ThreadId tid,
  */
  static void final_tidyup(ThreadId tid)
  {
@@ -2475,7 +2549,7 @@ index 9a6bf04..ec025fe 100644
     Addr freeres_wrapper = VG_(client_freeres_wrapper);
  
     vg_assert(VG_(is_running_thread)(tid));
-@@ -2936,7 +2946,7 @@ asm("\n"
+@@ -2936,7 +2948,7 @@ asm("\n"
      "\tnop\n"
      "\ttrap\n"
  );
@@ -2484,7 +2558,7 @@ index 9a6bf04..ec025fe 100644
  /*
      This is the canonical entry point, usually the first thing in the text
      segment. Most registers' values are unspecified, except for:
-@@ -3227,6 +3237,44 @@ void _start_in_C_linux ( UWord* pArgc )
+@@ -3227,6 +3239,44 @@ void _start_in_C_linux ( UWord* pArgc )
  }
  
  
@@ -2815,6 +2889,146 @@ index 628a032..05abb91 100644
  
  /* Extend the stack segment downwards if needed so as to ensure the
     new signal frames are mapped to something.  Return a Bool
+diff --git a/coregrind/m_sigframe/sigframe-s390x-zos.c b/coregrind/m_sigframe/sigframe-s390x-zos.c
+new file mode 100644
+index 0000000..5ca9e89
+--- /dev/null
++++ b/coregrind/m_sigframe/sigframe-s390x-zos.c
+@@ -0,0 +1,134 @@
++/*--------------------------------------------------------------------*/
++/*--- Create/destroy signal delivery frames on z/OS (XPLINK-64).   ---*/
++/*---                                       sigframe-s390x-zos.c   ---*/
++/*--------------------------------------------------------------------*/
++
++/*
++   This file is part of Valgrind, a dynamic binary instrumentation
++   framework.
++
++   This program is free software; you can redistribute it and/or
++   modify it under the terms of the GNU General Public License as
++   published by the Free Software Foundation; either version 3 of the
++   License, or (at your option) any later version.
++*/
++
++#if defined(VGP_s390x_zos)
++
++#include "pub_core_basics.h"
++#include "pub_core_vki.h"
++#include "pub_core_threadstate.h"
++#include "pub_core_debuglog.h"
++#include "pub_core_libcassert.h"
++#include "pub_core_libcbase.h"
++#include "pub_core_machine.h"
++#include "pub_core_options.h"
++#include "pub_core_sigframe.h"
++#include "pub_core_signals.h"
++#include "pub_core_syscall.h"
++#include "pub_core_tooliface.h"
++
++#include <signal.h>
++
++#define ZOS_SIGFRAME_MAGIC 0x5A534947U   /* "ZSIG" */
++
++typedef struct {
++   UInt               magic;
++   Int                sigNo;         /* Linux signal number */
++   vki_sigset_t       mask;          /* saved tst->sig_mask */
++   VexGuestS390XState vex;
++   VexGuestS390XState vex_shadow1;
++   VexGuestS390XState vex_shadow2;
++   siginfo_t          zsi;           /* z/OS siginfo_t for SA_SIGINFO */
++   UChar              zuc[1024];     /* zeroed ucontext_t buffer */
++} ZosSigFrame;
++
++/* Dummy function whose entry address serves as the intercepted return
++   target (sigreturn trampoline) for translated guest signal handlers */
++static void zos_sigreturn_stub ( void ) {}
++
++Addr VG_(zos_sigreturn_addr) ( void )
++{
++   void (*fn)(void) = zos_sigreturn_stub;
++   return ((const ULong*)(void*)fn)[1];
++}
++
++void VG_(sigframe_create) ( ThreadId tid,
++                            Bool on_altstack,
++                            Addr sp_top_of_frame,
++                            const vki_siginfo_t *siginfo,
++                            const struct vki_ucontext *uc,
++                            void *handler,
++                            UInt flags,
++                            const vki_sigset_t *mask,
++                            void *restorer )
++{
++   ThreadState* tst = VG_(get_ThreadState)(tid);
++   VexGuestS390XState* g = &tst->arch.vex;
++   const ULong* desc = (const ULong*)handler;
++   Addr frame_addr = (sp_top_of_frame - sizeof(ZosSigFrame)) & ~(Addr)31;
++   Addr handler_r4 = frame_addr - 4096;
++   ZosSigFrame* frame = (ZosSigFrame*)frame_addr;
++   Int zsig = VG_(zos_sig_to_zos)(siginfo->si_signo);
++   (void)on_altstack; (void)uc; (void)restorer;
++
++   VG_(debugLog)(1, "sigframe", "z/OS sigframe_create tid=%u lsig=%d zsig=%d "
++                 "handler=%p (ent=%#llx) frame=%p\n",
++                 tid, siginfo->si_signo, zsig, handler, desc[1], frame);
++
++   VG_TRACK( new_mem_stack_signal, handler_r4 + 2048,
++             (Addr)(frame + 1) - (handler_r4 + 2048), tid );
++
++   frame->magic       = ZOS_SIGFRAME_MAGIC;
++   frame->sigNo       = siginfo->si_signo;
++   frame->mask        = *mask;
++   frame->vex         = tst->arch.vex;
++   frame->vex_shadow1 = tst->arch.vex_shadow1;
++   frame->vex_shadow2 = tst->arch.vex_shadow2;
++   VG_(memset)( &frame->zsi, 0, sizeof(frame->zsi) );
++   VG_(memset)( &frame->zuc, 0, sizeof(frame->zuc) );
++   VG_(zos_siginfo_to_zos)( siginfo, &frame->zsi );
++
++   /* Call handler(zsig, &zsi, &zuc) using XPLINK-64 conventions.
++      Returning via B 2(,R7) lands at VG_(zos_sigreturn_addr)(). */
++   g->guest_r1 = (ULong)(zsig > 0 ? zsig : siginfo->si_signo);
++   g->guest_r2 = (flags & VKI_SA_SIGINFO) ? (Addr)&frame->zsi : 0;
++   g->guest_r3 = (flags & VKI_SA_SIGINFO) ? (Addr)&frame->zuc : 0;
++   g->guest_r4 = handler_r4;
++   g->guest_r5 = desc[0];
++   g->guest_r6 = desc[1];
++   g->guest_r7 = VG_(zos_sigreturn_addr)() - 2;
++   g->guest_IA = desc[1];
++
++   /* Handler enters with defined registers and signal frame */
++   VG_(memset)( &tst->arch.vex_shadow1, 0, sizeof(tst->arch.vex_shadow1) );
++   VG_(memset)( &tst->arch.vex_shadow2, 0, sizeof(tst->arch.vex_shadow2) );
++   VG_TRACK( post_reg_write, Vg_CoreSignal, tid, 0, sizeof(VexGuestArchState) );
++   VG_TRACK( post_mem_write, Vg_CoreSignal, tid, frame_addr, sizeof(ZosSigFrame) );
++}
++
++void VG_(sigframe_destroy) ( ThreadId tid, Bool isRT )
++{
++   ThreadState* tst = VG_(get_ThreadState)(tid);
++   Addr handler_r4 = tst->arch.vex.guest_r4;
++   ZosSigFrame* frame = (ZosSigFrame*)(handler_r4 + 4096);
++   Int sigNo;
++   (void)isRT;
++
++   vg_assert(frame->magic == ZOS_SIGFRAME_MAGIC);
++   sigNo = frame->sigNo;
++   VG_(debugLog)(1, "sigframe", "z/OS sigframe_destroy tid=%u lsig=%d "
++                 "resume IA=%#llx\n", tid, sigNo, frame->vex.guest_IA);
++
++   tst->arch.vex         = frame->vex;
++   tst->arch.vex_shadow1 = frame->vex_shadow1;
++   tst->arch.vex_shadow2 = frame->vex_shadow2;
++   tst->sig_mask         = frame->mask;
++   tst->tmp_sig_mask     = frame->mask;
++
++   VG_TRACK( die_mem_stack_signal, handler_r4 + 2048,
++             (Addr)(frame + 1) - (handler_r4 + 2048) );
++   VG_TRACK( post_deliver_signal, tid, sigNo );
++}
++
++#endif /* defined(VGP_s390x_zos) */
 diff --git a/coregrind/m_signals.c b/coregrind/m_signals.c
 index 17069df..cf8cf71 100644
 --- a/coregrind/m_signals.c
@@ -3091,10 +3305,10 @@ index b9cf0e6..9b136fb 100644
        involving checking syscall arguments. So when processing a syscall just
 diff --git a/coregrind/m_syscall-zos.c b/coregrind/m_syscall-zos.c
 new file mode 100644
-index 0000000..5f0dcca
+index 0000000..b89d47e
 --- /dev/null
 +++ b/coregrind/m_syscall-zos.c
-@@ -0,0 +1,1011 @@
+@@ -0,0 +1,1049 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The core's system calls on z/OS: Linux's, done with LE's.    ---*/
 +/*---                                                 m_syscall-zos.c ---*/
@@ -3132,6 +3346,7 @@ index 0000000..5f0dcca
 +#include "pub_core_vkiscnums.h"
 +#include "pub_core_debuglog.h"
 +#include "pub_core_libcbase.h"
++#include "pub_core_signals.h"
 +#include "pub_core_syscall.h"
 +#include "pub_core_threadstate.h"
 +#include "pub_core_scheduler.h"
@@ -3550,6 +3765,43 @@ index 0000000..5f0dcca
 +         lold->sa_flags |= VKI_SA_SIGINFO;
 +   }
 +   return VG_(mk_SysRes_Success)( 0 );
++}
++
++Int VG_(zos_sig_to_zos) ( Int lsig ) { return sig_to_zos(lsig); }
++Int VG_(zos_sig_from_zos) ( Int zsig ) { return sig_from_zos(zsig); }
++void VG_(zos_sigset_to_zos) ( const vki_sigset_t* l, void* z )
++{
++   sigset_to_zos( l, (sigset_t*)z );
++}
++void VG_(zos_sigset_from_zos) ( const void* z, vki_sigset_t* l )
++{
++   sigset_from_zos( (const sigset_t*)z, l );
++}
++void VG_(zos_siginfo_to_zos) ( const vki_siginfo_t* l, void* z )
++{
++   siginfo_t* zi = (siginfo_t*)z;
++   Int zsig;
++   VG_(memset)( zi, 0, sizeof(*zi) );
++   if (!l) return;
++   zsig = sig_to_zos(l->si_signo);
++   zi->si_signo = zsig > 0 ? zsig : l->si_signo;
++   zi->si_errno = l->si_errno;
++   zi->si_code  = l->si_code;
++   switch (l->si_signo) {
++      case VKI_SIGSEGV: case VKI_SIGBUS: case VKI_SIGILL: case VKI_SIGFPE:
++      case VKI_SIGTRAP:
++         zi->si_addr = l->_sifields._sigfault._addr;
++         break;
++      case VKI_SIGCHLD:
++         zi->si_pid    = l->_sifields._sigchld._pid;
++         zi->si_uid    = l->_sifields._sigchld._uid;
++         zi->si_status = l->_sifields._sigchld._status;
++         break;
++      default:
++         zi->si_pid = l->_sifields._kill._pid;
++         zi->si_uid = l->_sifields._kill._uid;
++         break;
++   }
 +}
 +
 +static int how_to_zos ( UWord how )
@@ -4515,10 +4767,10 @@ index 0000000..4bd5ad0
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..b43aaa1
+index 0000000..220d921
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,920 @@
+@@ -0,0 +1,1131 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -4578,6 +4830,9 @@ index 0000000..b43aaa1
 +#include "pub_core_mallocfree.h"
 +#include "pub_core_machine.h"
 +#include "pub_core_scheduler.h"
++#include "pub_core_syscall.h"
++#include "pub_core_sigframe.h"
++#include "pub_core_signals.h"
 +#include "pub_core_syswrap.h"
 +#include "pub_core_stacks.h"
 +#include "pub_core_tooliface.h"
@@ -4587,7 +4842,9 @@ index 0000000..b43aaa1
 +#include <stdio.h>    /* fflush */
 +#include <stdlib.h>   /* exit */
 +#include <unistd.h>   /* _exit */
++#include <errno.h>
 +#include <pthread.h>
++#include <signal.h>
 +#include "pub_core_replacemalloc.h"
 +
 +/* VG_(zos_native_call)(entry, regs): dispatch-s390x-zos.s */
@@ -4623,6 +4880,7 @@ index 0000000..b43aaa1
 +static UInt stubs[N_STUBS];   /* sorted */
 +static UInt n_stubs;
 +static const UInt* stub_vec;   /* the services' vector */
++static Addr stub_read, stub_write;   /* BPX4RED (+176), BPX4WRT (+220) */
 +/* LE's functions, by their descriptors: entry and environment. Some
 +   share their entry (LE's glue code) and differ by environment (R5),
 +   so a function is both */
@@ -4640,6 +4898,14 @@ index 0000000..b43aaa1
 +static Int  exit_code;
 +static Addr ent_malloc, ent_calloc, ent_realloc, ent_free;
 +static Addr ent_setspecific, ent_putenv, ent_setvbuf;
++static Addr ent_sigaction, env_sigaction;
++static Addr ent_signal, env_signal;
++static Addr ent_sigprocmask, env_sigprocmask;
++static Addr ent_pthread_sigmask, env_pthread_sigmask;
++static Addr ent_raise, env_raise;
++static Addr ent_kill, env_kill;
++static Addr ent_pthread_kill, env_pthread_kill;
++static Addr ent_sigreturn;
 +
 +/* ---------------------------------------------------------------------
 +   Threads. pthread_create makes a thread of the core's (a thread
@@ -4794,6 +5060,152 @@ index 0000000..b43aaa1
 +   return False;
 +}
 +
++static Bool signal_calls ( ThreadId tid, Addr ip, Addr r5 )
++{
++   VexGuestS390XState* g = G(tid);
++   ULong a1 = g->guest_r1, a2 = g->guest_r2, a3 = g->guest_r3;
++
++   if (ip == ent_sigreturn) {
++      VG_(sigframe_destroy)( tid, True );
++      return True;
++   }
++   if (ip == ent_sigaction && r5 == env_sigaction) {
++      Int lsig = VG_(zos_sig_from_zos)((Int)a1);
++      const struct sigaction* zact = (const struct sigaction*)a2;
++      struct sigaction* zold = (struct sigaction*)a3;
++      vki_sigaction_toK_t kact;
++      vki_sigaction_fromK_t kold;
++      SysRes sr;
++      if (lsig <= 0) {
++         errno = EINVAL;
++         g->guest_r3 = (ULong)-1;
++         regs_written( tid, OFF(guest_r3), 8 );
++         g->guest_IA = g->guest_r7 + 2;
++         return True;
++      }
++      if (zact) {
++         VG_(memset)( &kact, 0, sizeof(kact) );
++         /* On z/OS, sa_handler and sa_sigaction are separate struct fields */
++         { void* h = (zact->sa_flags & SA_SIGINFO)
++                     ? (void*)zact->sa_sigaction : (void*)zact->sa_handler;
++           if (h == (void*)SIG_DFL)      kact.ksa_handler = VKI_SIG_DFL;
++           else if (h == (void*)SIG_IGN) kact.ksa_handler = VKI_SIG_IGN;
++           else                          kact.ksa_handler = (__vki_sighandler_t)h; }
++         VG_(zos_sigset_from_zos)( &zact->sa_mask, &kact.sa_mask );
++         if (zact->sa_flags & SA_ONSTACK)   kact.sa_flags |= VKI_SA_ONSTACK;
++         if (zact->sa_flags & SA_RESTART)   kact.sa_flags |= VKI_SA_RESTART;
++         if (zact->sa_flags & SA_NODEFER)   kact.sa_flags |= VKI_SA_NODEFER;
++         if (zact->sa_flags & SA_RESETHAND) kact.sa_flags |= VKI_SA_RESETHAND;
++         if (zact->sa_flags & SA_NOCLDSTOP) kact.sa_flags |= VKI_SA_NOCLDSTOP;
++         if (zact->sa_flags & SA_SIGINFO)   kact.sa_flags |= VKI_SA_SIGINFO;
++      }
++      sr = VG_(do_sys_sigaction)( lsig, zact ? &kact : NULL, zold ? &kold : NULL );
++      if (!sr_isError(sr) && zold) {
++         VG_(memset)( zold, 0, sizeof(*zold) );
++         if (kold.ksa_handler == VKI_SIG_DFL)      zold->sa_handler = SIG_DFL;
++         else if (kold.ksa_handler == VKI_SIG_IGN) zold->sa_handler = SIG_IGN;
++         else if (kold.sa_flags & VKI_SA_SIGINFO)  zold->sa_sigaction = (void(*)(int, siginfo_t*, void*))kold.ksa_handler;
++         else                                      zold->sa_handler = (void(*)(int))kold.ksa_handler;
++         VG_(zos_sigset_to_zos)( &kold.sa_mask, &zold->sa_mask );
++         if (kold.sa_flags & VKI_SA_ONSTACK)   zold->sa_flags |= SA_ONSTACK;
++         if (kold.sa_flags & VKI_SA_RESTART)   zold->sa_flags |= SA_RESTART;
++         if (kold.sa_flags & VKI_SA_NODEFER)   zold->sa_flags |= SA_NODEFER;
++         if (kold.sa_flags & VKI_SA_RESETHAND) zold->sa_flags |= SA_RESETHAND;
++         if (kold.sa_flags & VKI_SA_NOCLDSTOP) zold->sa_flags |= SA_NOCLDSTOP;
++         if (kold.sa_flags & VKI_SA_SIGINFO)   zold->sa_flags |= SA_SIGINFO;
++         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid, (Addr)zold, sizeof(*zold) );
++      }
++      if (sr_isError(sr)) errno = EINVAL;
++      g->guest_r3 = sr_isError(sr) ? (ULong)-1 : 0;
++      regs_written( tid, OFF(guest_r3), 8 );
++      g->guest_IA = g->guest_r7 + 2;
++      return True;
++   }
++   if (ip == ent_signal && r5 == env_signal) {
++      Int lsig = VG_(zos_sig_from_zos)((Int)a1);
++      void (*h)(int) = (void(*)(int))a2;
++      vki_sigaction_toK_t kact;
++      vki_sigaction_fromK_t kold;
++      SysRes sr;
++      if (lsig <= 0) {
++         errno = EINVAL;
++         g->guest_r3 = (ULong)SIG_ERR;
++         regs_written( tid, OFF(guest_r3), 8 );
++         g->guest_IA = g->guest_r7 + 2;
++         return True;
++      }
++      VG_(memset)( &kact, 0, sizeof(kact) );
++      if (h == SIG_DFL)      kact.ksa_handler = VKI_SIG_DFL;
++      else if (h == SIG_IGN) kact.ksa_handler = VKI_SIG_IGN;
++      else                   kact.ksa_handler = (__vki_sighandler_t)h;
++      kact.sa_flags = VKI_SA_RESTART;
++      sr = VG_(do_sys_sigaction)( lsig, &kact, &kold );
++      if (sr_isError(sr)) {
++         errno = EINVAL;
++         g->guest_r3 = (ULong)SIG_ERR;
++      } else if (kold.ksa_handler == VKI_SIG_DFL) {
++         g->guest_r3 = (ULong)SIG_DFL;
++      } else if (kold.ksa_handler == VKI_SIG_IGN) {
++         g->guest_r3 = (ULong)SIG_IGN;
++      } else {
++         g->guest_r3 = (ULong)kold.ksa_handler;
++      }
++      regs_written( tid, OFF(guest_r3), 8 );
++      g->guest_IA = g->guest_r7 + 2;
++      return True;
++   }
++   if ((ip == ent_sigprocmask && r5 == env_sigprocmask)
++       || (ip == ent_pthread_sigmask && r5 == env_pthread_sigmask)) {
++      Bool is_pthr = (ip == ent_pthread_sigmask && r5 == env_pthread_sigmask);
++      Int lhow = ((Int)a1 == SIG_BLOCK) ? VKI_SIG_BLOCK
++               : ((Int)a1 == SIG_UNBLOCK) ? VKI_SIG_UNBLOCK
++               : ((Int)a1 == SIG_SETMASK) ? VKI_SIG_SETMASK : -1;
++      const sigset_t* zset = (const sigset_t*)a2;
++      sigset_t* zold = (sigset_t*)a3;
++      vki_sigset_t lset, lold;
++      SysRes sr;
++      if (zset) VG_(zos_sigset_from_zos)( zset, &lset );
++      sr = VG_(do_sys_sigprocmask)( tid, lhow, zset ? &lset : NULL,
++                                    zold ? &lold : NULL );
++      if (!sr_isError(sr) && zold) {
++         VG_(zos_sigset_to_zos)( &lold, zold );
++         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid, (Addr)zold, sizeof(*zold) );
++      }
++      if (sr_isError(sr)) {
++         if (is_pthr) g->guest_r3 = EINVAL;
++         else { errno = EINVAL; g->guest_r3 = (ULong)-1; }
++      } else {
++         g->guest_r3 = 0;
++      }
++      regs_written( tid, OFF(guest_r3), 8 );
++      g->guest_IA = g->guest_r7 + 2;
++      if (!sr_isError(sr) && zset && lhow != VKI_SIG_BLOCK)
++         VG_(poll_signals)( tid );
++      return True;
++   }
++   if ((ip == ent_raise && r5 == env_raise)
++       || (ip == ent_kill && r5 == env_kill)
++       || (ip == ent_pthread_kill && r5 == env_pthread_kill)) {
++      Long rc;
++      if (ip == ent_raise && r5 == env_raise)
++         rc = raise( (int)a1 );
++      else if (ip == ent_kill && r5 == env_kill)
++         rc = kill( (pid_t)a1, (int)a2 );
++      else {
++         pthread_t t;
++         VG_(memcpy)( &t, &a1, sizeof(t) );
++         rc = pthread_kill( t, (int)a2 );
++      }
++      g->guest_r3 = (ULong)rc;
++      regs_written( tid, OFF(guest_r3), 8 );
++      g->guest_IA = g->guest_r7 + 2;
++      /* Deliver immediately if we signalled ourselves */
++      VG_(poll_signals)( tid );
++      return True;
++   }
++   return False;
++}
++
 +/* The leak search's roots on z/OS, besides the client's segments and
 +   registers: its static area (WSA), and the pointers only LE keeps
 +   (pthread_setspecific's values, putenv's strings, setvbuf's buffers),
@@ -4846,6 +5258,8 @@ index 0000000..b43aaa1
 +   const UInt* vec = (const UInt*)(Addr)*(const UInt*)(csrt + 24);
 +   UInt i, j;
 +   stub_vec = vec;
++   stub_read  = (Addr)(vec[44] & 0x7fffffffu);
++   stub_write = (Addr)(vec[55] & 0x7fffffffu);
 +   for (i = 0; i < 1500 && n_stubs < N_STUBS; i++)
 +      if (vec[i] && vec[i] < 0x80000000u)
 +         stubs[n_stubs++] = vec[i] & 0x7fffffffu;
@@ -4916,6 +5330,21 @@ index 0000000..b43aaa1
 +     ent_pthread_exit   = ((const ULong*)pe)[1]; env_pthread_exit   = ((const ULong*)pe)[0]; }
 +   { int (*ae)(void (*)(void)) = atexit;
 +     ent_atexit = ((const ULong*)(void*)ae)[1]; env_atexit = ((const ULong*)(void*)ae)[0]; }
++   { int (*sa)(int, const struct sigaction*, struct sigaction*) = sigaction;
++     void (*(*sg)(int, void(*)(int)))(int) = signal;
++     int (*sp)(int, const sigset_t*, sigset_t*) = sigprocmask;
++     int (*ps)(int, const sigset_t*, sigset_t*) = pthread_sigmask;
++     int (*ra)(int) = raise;
++     int (*ki)(pid_t, int) = kill;
++     int (*pk)(pthread_t, int) = pthread_kill;
++     ent_sigaction       = ((const ULong*)(void*)sa)[1]; env_sigaction       = ((const ULong*)(void*)sa)[0];
++     ent_signal          = ((const ULong*)(void*)sg)[1]; env_signal          = ((const ULong*)(void*)sg)[0];
++     ent_sigprocmask     = ((const ULong*)(void*)sp)[1]; env_sigprocmask     = ((const ULong*)(void*)sp)[0];
++     ent_pthread_sigmask = ((const ULong*)(void*)ps)[1]; env_pthread_sigmask = ((const ULong*)(void*)ps)[0];
++     ent_raise           = ((const ULong*)(void*)ra)[1]; env_raise           = ((const ULong*)(void*)ra)[0];
++     ent_kill            = ((const ULong*)(void*)ki)[1]; env_kill            = ((const ULong*)(void*)ki)[0];
++     ent_pthread_kill    = ((const ULong*)(void*)pk)[1]; env_pthread_kill    = ((const ULong*)(void*)pk)[0];
++     ent_sigreturn       = VG_(zos_sigreturn_addr)(); }
 +   VG_(debugLog)(1, "syswrap-zos", "%u callable service stubs; exit at "
 +                 "0x%lx, _exit at 0x%lx\n", n_stubs, ent_exit, ent__exit);
 +}
@@ -4997,6 +5426,8 @@ index 0000000..b43aaa1
 +   }
 +   if (pthread_calls( tid, ip, r5 ))
 +      return True;
++   if (signal_calls( tid, ip, r5 ))
++      return True;
 +   if (AT(setspecific) || AT(putenv) || AT(setvbuf)) {
 +      /* natively (one LE environment, and the guest's thread is the
 +         core's), keeping the pointer for the leak search */
@@ -5035,14 +5466,46 @@ index 0000000..b43aaa1
 +   VG_(memcpy)( regs, &g->guest_r0, 16 * sizeof(ULong) );
 +   VG_(debugLog)(2, "syswrap-zos", "[%u] service 0x%lx (vector +%d) R1 0x%llx "
 +                 "from 0x%llx\n", tid, ip, zos_stub_offset(ip), regs[1], regs[14]);
-+   /* (it may wait: the big lock is let go meanwhile, as for a system
-+      call) */
-+   VG_TRACK( zos_native_pre, tid, regs );
-+   VG_(release_BigLock)( tid, VgTs_WaitSys, "VG_(zos_service)" );
-+   VG_(zos_native_call)( (ULong)ip, regs );
-+   VG_(acquire_BigLock)( tid, "VG_(zos_service)" );
-+   vg_assert(tst->status == VgTs_Runnable);
-+   VG_TRACK( zos_native_post, tid );
++   {
++      Addr rw_buf = 0;
++      const Int* rw_gotp = NULL;
++      if ((ip == stub_write || ip == stub_read)
++          && VG_(zos_readable)(regs[1], 5 * sizeof(ULong))) {
++         const ULong* pl = (const ULong*)regs[1];
++         if (VG_(zos_readable)(pl[1], sizeof(ULong))
++             && VG_(zos_readable)(pl[3], sizeof(Int))) {
++            Addr buf = *(const ULong*)pl[1];
++            Int  cnt = *(const Int*)pl[3];
++            if (ip == stub_read && VG_(zos_readable)(pl[4], sizeof(Int))) {
++               rw_buf = buf;
++               rw_gotp = (const Int*)pl[4];
++            }
++            if (cnt > 0) {
++               /* Point guest_IA at LE's caller (R14) while reporting, so
++                  the XPLINK stack trace walks out of LE's read()/write() */
++               g->guest_IA = g->guest_r14;
++               if (ip == stub_write)
++                  VG_TRACK( pre_mem_read, Vg_CoreSysCall, tid,
++                            "write(buf)", buf, (SizeT)cnt );
++               else
++                  VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                            "read(buf)", buf, (SizeT)cnt );
++               g->guest_IA = ip;
++            }
++         }
++      }
++      /* (it may wait: the big lock is let go meanwhile, as for a system
++         call) */
++      VG_TRACK( zos_native_pre, tid, regs );
++      VG_(release_BigLock)( tid, VgTs_WaitSys, "VG_(zos_service)" );
++      VG_(zos_native_call)( (ULong)ip, regs );
++      VG_(acquire_BigLock)( tid, "VG_(zos_service)" );
++      vg_assert(tst->status == VgTs_Runnable);
++      VG_TRACK( zos_native_post, tid );
++      if (rw_gotp && *rw_gotp > 0)
++         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
++                   rw_buf, (SizeT)*rw_gotp );
++   }
 +   VG_(debugLog)(2, "syswrap-zos", "[%u] service 0x%lx back: R15 0x%llx\n",
 +                 tid, ip, regs[15]);
 +
@@ -5983,6 +6446,26 @@ index cd4969b..f4fade1 100644
     void  (*mallinfo2)              (ThreadId tid, struct vg_mallinfo2* mi);
  #endif
     Bool	clo_trace_malloc;
+diff --git a/coregrind/pub_core_signals.h b/coregrind/pub_core_signals.h
+index a272404..bda4c17 100644
+--- a/coregrind/pub_core_signals.h
++++ b/coregrind/pub_core_signals.h
+@@ -85,6 +85,15 @@ extern Bool VG_(extend_stack)(ThreadId tid, Addr addr);
+    before using that signal to kill the process. */
+ extern void VG_(set_default_handler)(Int sig);
+ 
++#if defined(VGO_zos)
++extern Int  VG_(zos_sig_to_zos)      ( Int lsig );
++extern Int  VG_(zos_sig_from_zos)    ( Int zsig );
++extern void VG_(zos_sigset_to_zos)   ( const vki_sigset_t* l, void* z );
++extern void VG_(zos_sigset_from_zos) ( const void* z, vki_sigset_t* l );
++extern void VG_(zos_siginfo_to_zos)  ( const vki_siginfo_t* l, void* z );
++extern Addr VG_(zos_sigreturn_addr)  ( void );
++#endif
++
+ #endif   // __PUB_CORE_SIGNALS_H
+ 
+ /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_syscall.h b/coregrind/pub_core_syscall.h
 index f8a5c3a..9957cea 100644
 --- a/coregrind/pub_core_syscall.h
@@ -6085,10 +6568,10 @@ index 45626eb..db62a08 100644
  #endif
 diff --git a/coregrind/zos-todo.c b/coregrind/zos-todo.c
 new file mode 100644
-index 0000000..d200c9e
+index 0000000..cc65b5b
 --- /dev/null
 +++ b/coregrind/zos-todo.c
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,164 @@
 +/*--------------------------------------------------------------------*/
 +/*--- z/OS: what the core has no z/OS implementation of yet.        ---*/
 +/*---                                                    zos-todo.c ---*/
@@ -6185,11 +6668,6 @@ index 0000000..d200c9e
 +
 +
 +/* --- sigframe --- */
-+
-+void VG_(sigframe_create)(ThreadId tid, Bool on_altstack, Addr sp_top_of_frame, const vki_siginfo_t *siginfo, const struct vki_ucontext *uc, void *handler, UInt flags, const vki_sigset_t *mask, void *restorer)
-+{
-+   ZOS_TODO("VG_(sigframe_create)");
-+}
 +
 +
 +/* --- debuginfo --- */

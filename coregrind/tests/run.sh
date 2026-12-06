@@ -14,7 +14,7 @@ cat "$LIB"/le.supp "$LIB"/zoslib.supp > "$T/default.supp" 2>/dev/null
 export VALGRIND_LAUNCHER=valgrind VALGRIND_LIB=$T
 check() { if eval "$2"; then echo "[ ok ] $1"; else echo "[DIFFERENT] $1"; fi; }
 cd "$T"
-for p in mcbugs svcdef threads; do
+for p in mcbugs svcdef threads writeuninit; do
   clang -m64 -fzos-le-char-mode=ascii -D_XOPEN_SOURCE=600 -D_EXT -o $p "$here/$p.c" || exit 2
 done
 "$MC" --leak-check=full ./mcbugs > mcbugs.out 2>&1
@@ -44,3 +44,16 @@ if command -v xz >/dev/null; then
   check "xz -T4: output" 'xz -dc xzdata.xz | cmp -s - xzdata.txt'
   check "xz -T4: clean" '! grep -q "Invalid\|uninitialised" xz.err'
 fi
+"$MC" ./writeuninit > writeuninit.out 2>&1
+check "writeuninit: param" 'grep -q "Syscall param write(buf) points to uninitialised" writeuninit.out'
+check "writeuninit: 1 error" 'grep -q "ERROR SUMMARY: 1 errors" writeuninit.out'
+if [ -f "$LIB/sig.c" ]; then
+  clang -m64 -fzos-le-char-mode=ascii -D_ALL_SOURCE=1 -o sig "$LIB/sig.c" || exit 2
+  "$MC" --leak-check=full ./sig > sig.out 2>&1
+  check "sig: handlers" 'grep -q "sig: usr1 .*, alrm .*, spun yes" sig.out'
+  check "sig: atexit" 'grep -q "sig: atexit handler ran" sig.out'
+fi
+clang -m64 -fzos-le-char-mode=ebcdic -o ebcdic "$here/ebcdic.c" || exit 2
+VG_EBC_TEST=ok "$MC" --leak-check=full ./ebcdic hello > ebcdic.out 2> ebcdic.err
+check "ebcdic: output" 'grep -q "ebcdic: argc=2 arg1=hello env=ok p=hi" ebcdic.out'
+check "ebcdic: clean" 'grep -q "ERROR SUMMARY: 0 errors" ebcdic.err'

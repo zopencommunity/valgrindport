@@ -620,13 +620,29 @@ and thread tests all run clean under valgrind's own core and memcheck
   carved page-aligned from 64 MB memory objects instead of allocating a
   1 MB memory object each; native pre-marking caps at 1 MB per block.
 
-Next, each from zvex's counterpart:
+Milestone 7, done: service read/write checking, translated signal
+handlers, and EBCDIC programs (`coregrind/tests/run.sh MEMCHECK`:
+18 of 18; 40 of 40 in `buildenv`).
+- **What services read and write** (`syswrap-s390x-zos.c`): `BPX4WRT`
+  (vector `+220`) checks `write(buf)` via `VG_TRACK(pre_mem_read)`
+  with `guest_IA` pointing at LE's caller (`R14`) for a clean XPLINK
+  stack trace; `BPX4RED` (vector `+176`) checks `pre_mem_write` and
+  marks the bytes read defined via `post_mem_write`.
+- **Translated signal handlers** (`m_sigframe/sigframe-s390x-zos.c`,
+  `syswrap-s390x-zos.c`, `m_syscall-zos.c`): client calls to
+  `sigaction` (handling z/OS's separate `sa_handler`/`sa_sigaction`
+  fields), `signal`, `sigprocmask`, `pthread_sigmask`, `raise`, `kill`
+  and `pthread_kill` are wired into `m_signals.c`.
+  `VG_(sigframe_create)` pushes an XPLINK signal frame (saving guest
+  state, memcheck shadows, mask, and z/OS `siginfo_t`) and returns
+  through an intercepted sigreturn trampoline to
+  `VG_(sigframe_destroy)`.
+- **EBCDIC programs** (`initimg-zos.c`): `main`'s `PPA2+20` bit `0x04`
+  distinguishes ASCII vs EBCDIC compile units. For EBCDIC programs,
+  `argv` and `envp` (passed in `R3`) are converted to IBM-1047 via
+  `__atoe_l`, and `stdin`/`stdout` program CCSID is switched to `1047`
+  via `fcntl(F_CONTROL_CVT)` while keeping Valgrind's log fd in ASCII.
 
-| Piece | From zvex |
-|---|---|
-| what services read | write()'s buffer checked for undefined bytes (the stub found by a probe) |
-| `m_sigframe/sigframe-s390x-zos.c` | `run_handler`; signals translated |
-| EBCDIC programs | the arguments and environment in EBCDIC |
-
-`coregrind/zos-todo.c` names what is left (12 stubs, each a panic
-naming itself).
+`coregrind/zos-todo.c` names what is left (11 stubs, each a panic
+naming itself: Linux `do_syscall_for_client_WRK`, ELF/PDB debuginfo,
+coredumps, `pre_exec_check`, and Linux `index` redir).

@@ -3318,10 +3318,10 @@ index b9cf0e6..9b136fb 100644
        involving checking syscall arguments. So when processing a syscall just
 diff --git a/coregrind/m_syscall-zos.c b/coregrind/m_syscall-zos.c
 new file mode 100644
-index 0000000..e27743e
+index 0000000..ea8c29f
 --- /dev/null
 +++ b/coregrind/m_syscall-zos.c
-@@ -0,0 +1,1063 @@
+@@ -0,0 +1,1078 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The core's system calls on z/OS: Linux's, done with LE's.    ---*/
 +/*---                                                 m_syscall-zos.c ---*/
@@ -4228,24 +4228,39 @@ index 0000000..e27743e
 +Bool VG_(zos_readable) ( Addr a, SizeT n )
 +{
 +   static int fds[2] = { -1, -1 };
-+   char buf[64];
++   int saved_errno = errno;
++   char buf[1];
 +   Addr p;
++   Bool ok = True;
 +   if (fds[0] < 0) {
-+      if (pipe(fds) == -1) return False;
++      if (pipe(fds) == -1) { errno = saved_errno; return False; }
 +      fcntl(fds[0], F_SETFL, O_NONBLOCK);
 +      fcntl(fds[1], F_SETFL, O_NONBLOCK);
 +   }
 +   for (p = a & ~(Addr)4095; p < a + n; p += 4096) {
 +      Addr q = p < a ? a : p;
 +      ssize_t w = write(fds[1], (const void*)q, 1);
-+      if (w != 1) return False;
-+      while (read(fds[0], buf, sizeof(buf)) > 0) ;
++      if (w != 1) { ok = False; break; }
++      (void)read(fds[0], buf, 1);
 +   }
-+   return True;
++   errno = saved_errno;
++   return ok;
 +}
++
++static SysRes zos_syscall_body ( UWord sysno, UWord a1, UWord a2, UWord a3,
++                                 UWord a4, UWord a5, UWord a6 );
 +
 +SysRes VG_(zos_syscall) ( UWord sysno, UWord a1, UWord a2, UWord a3,
 +                          UWord a4, UWord a5, UWord a6 )
++{
++   int saved_errno = errno;
++   SysRes sr = zos_syscall_body( sysno, a1, a2, a3, a4, a5, a6 );
++   errno = saved_errno;
++   return sr;
++}
++
++static SysRes zos_syscall_body ( UWord sysno, UWord a1, UWord a2, UWord a3,
++                                 UWord a4, UWord a5, UWord a6 )
 +{
 +   struct stat zs;
 +   switch (sysno) {
@@ -7007,7 +7022,7 @@ index b0056b6..2d6f4cc 100644
  
  static MC_Mempool *find_mp_of_chunk (MC_Chunk* mc_search)
 diff --git a/memcheck/mc_main.c b/memcheck/mc_main.c
-index 8e5a22d..9592c94 100644
+index 8e5a22d..e787e70 100644
 --- a/memcheck/mc_main.c
 +++ b/memcheck/mc_main.c
 @@ -30,6 +30,11 @@
@@ -7120,48 +7135,49 @@ index 8e5a22d..9592c94 100644
  
     /* Auxiliary primary maps */
     init_auxmap_L1_L2();
-@@ -8558,6 +8596,121 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
+@@ -8558,6 +8596,136 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
     return True;
  }
  
 +#if defined(VGO_zos)
 +/* z/OS: what native code writes for the guest (a callable service, PC,
-+   SVC), as zvex finds it. Memory memcheck does not see written stays
-+   as it was: undefined, if it is a new frame or a new block. Without a
-+   wrapper for each service saying what it writes: before it runs, the
-+   undefined bytes it could write (the live stack, and the blocks its
-+   registers and parameter list point to) are filled with a marker;
-+   after, each that no longer is the marker was written, and is
-+   defined. (An undefined byte has no value a correct program can use,
-+   so changing it is safe. A byte written with the marker itself stays
-+   undefined: putting the old byte back would undo a real write.) */
-+#define ZOS_MARK       0xA5
++   SVC). Rather than scribbling a sentinel into client memory (which
++   corrupts live inputs whenever an earlier untracked write left their
++   shadow undefined), snapshot the candidate ranges non-destructively
++   before the native call and diff after it. Any byte that changed was
++   written by the native call; define its containing 8-byte aligned
++   addressable word (so leading zero bytes of 64-bit ints/pointers like
++   time_t are also defined). */
 +#define ZOS_MAX_MARKED 64
-+typedef struct { Addr a; SizeT n; } ZosRange;
++#define ZOS_SNAP_MAX   ((SizeT)256 << 10)
++typedef struct { Addr a; SizeT n; SizeT off; } ZosRange;
 +static ZosRange* zos_marked;   /* per thread: it may wait in the call */
 +static Int*      zos_n_marked;
++static UChar**   zos_snaps;    /* per-thread snapshot buffer */
++static SizeT*    zos_snap_used;
 +
 +static void zos_mark_range ( ThreadId tid, Addr a, SizeT n )
 +{
 +   ZosRange* m = &zos_marked[tid * ZOS_MAX_MARKED];
 +   Int* nm = &zos_n_marked[tid];
-+   SizeT i;
++   SizeT used = zos_snap_used[tid];
 +   Int k;
++   if (!n) return;
 +   for (k = 0; k < *nm; k++)
 +      if (m[k].a == a) return;
-+   if (*nm == ZOS_MAX_MARKED) return;
-+   m[*nm].a = a;
-+   m[*nm].n = n;
++   if (*nm == ZOS_MAX_MARKED || used >= ZOS_SNAP_MAX) return;
++   if (n > ZOS_SNAP_MAX - used) n = ZOS_SNAP_MAX - used;
++   if (!zos_snaps[tid])
++      zos_snaps[tid] = VG_(malloc)( "mc.zos_snap", ZOS_SNAP_MAX );
++   VG_(memcpy)( zos_snaps[tid] + used, (const void*)a, n );
++   m[*nm].a   = a;
++   m[*nm].n   = n;
++   m[*nm].off = used;
 +   (*nm)++;
-+   for (i = 0; i < n; i++)
-+      if (get_vabits2(a + i) == VA_BITS2_UNDEFINED)
-+         *(UChar*)(a + i) = ZOS_MARK;
++   zos_snap_used[tid] = used + n;
 +}
 +
-+/* (at most 1 MB of a block, from the pointer: a service writes from
-+   where it is pointed, and marking all of a big block on every call
-+   makes z/OS back all of it with real storage) */
-+#define ZOS_MARK_MAX ((SizeT)1 << 20)
++#define ZOS_MARK_MAX ((SizeT)64 << 10)
 +static void zos_mark_pointee ( ThreadId tid, Addr c )
 +{
 +   MC_Chunk* mc;
@@ -7179,7 +7195,7 @@ index 8e5a22d..9592c94 100644
 +      while ((mc = VG_(HT_Next)( MC_(malloc_list) )) != NULL) {
 +         if (c >= mc->data && c < mc->data + mc->szB) {
 +            SizeT rem = mc->data + mc->szB - c;
-+            if (rem > 65536) rem = 65536;
++            if (rem > ZOS_MARK_MAX) rem = ZOS_MARK_MAX;
 +            zos_mark_range( tid, c, rem );
 +            return;
 +         }
@@ -7194,16 +7210,20 @@ index 8e5a22d..9592c94 100644
 +   Addr plist = regs[1];
 +   Int i;
 +   if (!zos_marked) {
-+      zos_marked = VG_(calloc)( "mc.zos_marked", VG_N_THREADS * ZOS_MAX_MARKED,
-+                                sizeof(ZosRange) );
-+      zos_n_marked = VG_(calloc)( "mc.zos_n_marked", VG_N_THREADS, sizeof(Int) );
++      zos_marked    = VG_(calloc)( "mc.zos_marked", VG_N_THREADS * ZOS_MAX_MARKED,
++                                   sizeof(ZosRange) );
++      zos_n_marked  = VG_(calloc)( "mc.zos_n_marked", VG_N_THREADS, sizeof(Int) );
++      zos_snaps     = VG_(calloc)( "mc.zos_snaps", VG_N_THREADS, sizeof(UChar*) );
++      zos_snap_used = VG_(calloc)( "mc.zos_snap_used", VG_N_THREADS, sizeof(SizeT) );
 +   }
-+   zos_n_marked[tid] = 0;
-+   if (top && sp <= top && top - sp < tst->client_stack_szB)
-+      zos_mark_range( tid, sp, top + 1 - sp );
-+   /* OS-linkage callable services receive all buffer pointers via the
-+      parameter list in R1 (not callee-saved R2..R12, which may hold
-+      unrelated live heap pointers). */
++   zos_n_marked[tid]  = 0;
++   zos_snap_used[tid] = 0;
++   if (top && sp <= top && top - sp < tst->client_stack_szB) {
++      SizeT stlen = top + 1 - sp;
++      if (stlen > 65536) stlen = 65536;
++      zos_mark_range( tid, sp, stlen );
++   }
++   /* OS-linkage callable services receive buffer pointers via R1 plist */
 +   if (plist && !(plist & 7))
 +      for (i = 0; i < 12; i++) {
 +         ULong raw, p;
@@ -7222,27 +7242,37 @@ index 8e5a22d..9592c94 100644
 +static void mc_zos_native_post ( ThreadId tid )
 +{
 +   ZosRange* m;
++   UChar* snap;
 +   Int k;
 +   if (!zos_marked) return;
 +   m = &zos_marked[tid * ZOS_MAX_MARKED];
++   snap = zos_snaps[tid];
 +   for (k = 0; k < zos_n_marked[tid]; k++) {
-+      Addr a = m[k].a, run = 0;
++      Addr a = m[k].a;
 +      SizeT i, n = m[k].n;
-+      for (i = 0; i <= n; i++) {   /* (runs of written bytes, defined) */
-+         Bool w = i < n && get_vabits2(a + i) == VA_BITS2_UNDEFINED
-+                  && *(const UChar*)(a + i) != ZOS_MARK;
-+         if (w && !run) run = a + i;
-+         if (!w && run) { MC_(make_mem_defined)( run, a + i - run ); run = 0; }
++      const UChar* old = snap + m[k].off;
++      for (i = 0; i < n; i++) {
++         if (*(const UChar*)(a + i) != old[i]
++             && get_vabits2(a + i) == VA_BITS2_UNDEFINED) {
++            /* Define the changed byte and any addressable UNDEFINED
++               neighbours in the same 8-byte aligned word */
++            Addr w = (a + i) & ~(Addr)7;
++            Addr j;
++            for (j = w; j < w + 8; j++)
++               if (j >= a && j < a + n && get_vabits2(j) == VA_BITS2_UNDEFINED)
++                  MC_(make_mem_defined)( j, 1 );
++         }
 +      }
 +   }
-+   zos_n_marked[tid] = 0;
++   zos_n_marked[tid]  = 0;
++   zos_snap_used[tid] = 0;
 +}
 +#endif
 +
  static void mc_pre_clo_init(void)
  {
     VG_(details_name)            ("Memcheck");
-@@ -8656,6 +8809,10 @@ static void mc_pre_clo_init(void)
+@@ -8656,6 +8824,10 @@ static void mc_pre_clo_init(void)
     VG_(track_post_mem_write)      ( mc_post_mem_write );
  
     VG_(track_post_reg_write)                  ( mc_post_reg_write );

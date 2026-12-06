@@ -622,7 +622,7 @@ and thread tests all run clean under valgrind's own core and memcheck
 
 Milestone 7, done: service read/write checking, translated signal
 handlers, EBCDIC programs, and the multi-tool suite
-(`coregrind/tests/run.sh MEMCHECK`: 22 of 22; 44 of 44 in `buildenv`).
+(`coregrind/tests/run.sh MEMCHECK`: 22 of 22; 38+ in `buildenv` (44 with gzip/jq/xz)).
 - **What services read and write** (`syswrap-s390x-zos.c`): `BPX4WRT`
   (vector `+220`) checks `write(buf)` via `VG_TRACK(pre_mem_read)`
   with `guest_IA` pointing at LE's caller (`R14`) for a clean XPLINK

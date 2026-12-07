@@ -772,6 +772,44 @@ DLCB DLL leak roots, stack-trace object names, `fork()`, ESA/390
   default-action crash reporter. Covered by
   `coregrind/tests/rwlock_segv.c` and `zvex/crash` (34/34 in `run.sh`,
   56/56 in `zopen_vg_check`).
+- **Memcheck granularity improvements (heap underflow, stack-return
+  poisoning, and 10 more `BPX4` syscalls)**:
+  - **16-byte leading heap redzone**: `VG_(cli_malloc)` poisons LE's
+    16-byte `"HANQ"` chunk header `[p-16, p)` (`NOACCESS`) alongside the
+    trailing redzone, `die_and_free_mem` re-poisons `[data-16, data+szB+rzB)`,
+    and `VG_(cli_free)` restores `[p-16, p+n)` before returning to LE,
+    catching 1..16 B heap underflows (`p[-1]`..`p[-16]`).
+  - **Initial-stack and stack-return `UNDEFINED` poisoning**: fixed
+    `m_main.c` (`die_mem_brk` + `new_mem_brk`), `pthread_create`, and
+    `sigframe-s390x-zos.c` so stack memory below `SP - VG_STACK_REDZONE_SZB`
+    is `NOACCESS` and `[SP - VG_STACK_REDZONE_SZB, SP + 2048)` is filled
+    with `0xA5` + marked `UNDEFINED`; updated `mc_die_mem_stack` to fill
+    and poison popped XPLINK-64 frames `[a+2048, a+2048+len)` (`0xA5` +
+    `UNDEFINED`, with stack-allocation origin tags under `--track-origins=yes`)
+    so uninitialized stack-slot reuse and stack use-after-return reads are
+    caught at 1-byte granularity and `0`-writes by `BPX4*` services into
+    stack output variables are detected by `mc_zos_native_post`. Deferred
+    `PUT(R4)` to the end of `s390_irgen_LMG` (`VEX-guest_s390_toIR.c.patch`)
+    so XPLINK epilogues (`lmg %r4,%r14,2048(%r4)`) finish loading `R5..R14`
+    before `mc_die_mem_stack` runs; dispatched known constant `R4 += delta`
+    pops directly in `m_translate.c` and guarded unknown `R4` increases in
+    `m_stacks.c` with a 32-byte-aligned XPLINK backchain check so OS-linkage
+    helpers (`CEEMAMIB`) reusing `R4` as a scratch pointer do not poison live
+    caller frames. Also moved `tsd_values`/`kept` leak roots to LE storage
+    (`VG_(zos_le_realloc)`) and added base `pthread_setspecific` so
+    `lc_scan_memory` scans them reliably, and suppressed LE `mktemp`'s
+    uninitialized-stack entropy hash in `zvex/le.supp`.
+  - **Expanded `BPX4` pre/post tracking**: added exact byte-level
+    pre-read/pre-write/post-write tracking in `syswrap-s390x-zos.c` for
+    `BPX4FST` (`fstat`, `vec[26]`), `BPX4LST` (`lstat`, `vec[33]`),
+    `BPX4STA` (`stat`, `vec[48]`), `BPX4ACP` (`accept`, `vec[127]`),
+    `BPX4GNM` (`getpeername`/`getsockname`, `vec[131]`), `BPX4OPT`
+    (`getsockopt`/`setsockopt`, `vec[132]`), `BPX4SEL` (`select`,
+    `vec[138]`), `BPX4POL` (`poll`, `vec[233]`), `BPX4RMS` (`recvmsg`,
+    `vec[244]`), and `BPX4SMS` (`sendmsg`, `vec[245]`).
+  - Covered by `coregrind/tests/granularity.c` (38/38 in `run.sh`,
+    58/58 in `zopen_vg_check`; live `curl -I https://example.com` at
+    `0 errors from 0 contexts`).
 
 `coregrind/zos-todo.c` names what is left (10 stubs, each a panic
 naming itself: Linux `do_syscall_for_client_WRK`, ELF/PDB debuginfo,

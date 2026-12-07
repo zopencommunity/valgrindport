@@ -1258,10 +1258,10 @@ index de0991c..3c78dc5 100644
  
 diff --git a/coregrind/m_initimg/initimg-zos.c b/coregrind/m_initimg/initimg-zos.c
 new file mode 100644
-index 0000000..39e08cb
+index 0000000..1ff7862
 --- /dev/null
 +++ b/coregrind/m_initimg/initimg-zos.c
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,392 @@
 +/*--------------------------------------------------------------------*/
 +/*--- Startup: create initial process image on z/OS                ---*/
 +/*---                                                 initimg-zos.c ---*/
@@ -1583,8 +1583,9 @@ index 0000000..39e08cb
 +   }
 +
 +   /* The stack pointer (R4 + 2048): room above it for the caller's
-+      frame, which main may store into (its arguments' area) */
-+   sp = ((Addr)argv - 4096) & ~(Addr)15;
++      frame, which main may store into (its arguments' area); 32-byte
++      aligned per XPLINK-64 ABI. */
++   sp = ((Addr)argv - 4096) & ~(Addr)31;
 +
 +   __asm__ __volatile__( " LGR %0,12\n" : "=r"(r12) );
 +   client_r12 = r12;
@@ -2399,7 +2400,7 @@ index 15227ef..0511734 100644
        || defined(VGP_x86_solaris) || defined(VGP_amd64_solaris) \
        || defined(VGP_nanomips_linux) || defined(VGP_riscv64_linux)
 diff --git a/coregrind/m_main.c b/coregrind/m_main.c
-index 9a6bf04..3b35713 100644
+index 9a6bf04..d1159a4 100644
 --- a/coregrind/m_main.c
 +++ b/coregrind/m_main.c
 @@ -124,7 +124,7 @@ static void usage_NORETURN ( int need_help )
@@ -2556,19 +2557,26 @@ index 9a6bf04..3b35713 100644
  
     if (VG_(clo_xml)) {
        HChar buf[50];    // large enough
-@@ -2112,7 +2122,11 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+@@ -2112,17 +2122,26 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
  	  to be on the safe side. */
         inaccessible_len = the_iifii.initial_client_SP - VG_STACK_REDZONE_SZB
                            - seg->start;
 +#      if defined(VGO_zos)
 +       if (inaccessible_len < 0) inaccessible_len = 0;
++       if (inaccessible_len > 0)
++          /* Use die_mem_brk (no redzone subtraction) so ZOS_STACK_ONLY
++             does not reject seg->start - VG_STACK_REDZONE_SZB. */
++          VG_TRACK( die_mem_brk, seg->start, (SizeT)inaccessible_len );
 +#      else
         vg_assert(inaccessible_len >= 0);
-+#      endif
         if (inaccessible_len > 0)
            VG_TRACK( die_mem_stack,
                      seg->start,
-@@ -2123,6 +2137,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+                     inaccessible_len );
++#      endif
+        VG_(debugLog)(2, "main", "mark stack inaccessible %010lx-%010lx\n",
+                         seg->start,
+                         the_iifii.initial_client_SP-1 - VG_STACK_REDZONE_SZB);
       }
  
       /* Also the assembly helpers. */
@@ -2576,7 +2584,7 @@ index 9a6bf04..3b35713 100644
       VG_TRACK( new_mem_startup,
                 (Addr)&VG_(trampoline_stuff_start),
                 (Addr)&VG_(trampoline_stuff_end)
-@@ -2131,6 +2146,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+@@ -2131,6 +2150,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
                 False, /* writable? */
                 True   /* executable? */,
                 0 /* di_handle: no associated debug info */ );
@@ -2584,7 +2592,28 @@ index 9a6bf04..3b35713 100644
  
  #if defined(VGO_darwin)
       VG_(mach_record_system_memory)();
-@@ -2463,7 +2479,7 @@ void shutdown_actions_NORETURN( ThreadId tid,
+@@ -2173,6 +2193,20 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+      VG_(running_tid) = tid_main;
+ 
+      VG_(ii_finalise_image)( the_iifii );
++#    if defined(VGO_zos)
++     /* Fill and mark the initial XPLINK redzone [SP - REDZONE, SP + 2048)
++        UNDEFINED (0xA5 sentinel lets mc_zos_native_post detect 0-writes by
++        BPX4* services into stack output variables like Return_value). */
++     {
++        NSegment const* seg = VG_(am_find_nsegment)( the_iifii.initial_client_SP );
++        if (seg && the_iifii.initial_client_SP >= seg->start + VG_STACK_REDZONE_SZB) {
++           Addr  lo  = the_iifii.initial_client_SP - VG_STACK_REDZONE_SZB;
++           SizeT len = (SizeT)VG_STACK_REDZONE_SZB + 2048;
++           VG_(memset)( (void*)lo, 0xA5, len );
++           VG_TRACK( new_mem_brk, lo, len, tid_main );
++        }
++     }
++#    endif
+ 
+      /* Clear the running thread indicator */
+      VG_(running_tid) = VG_INVALID_THREADID;
+@@ -2463,7 +2497,7 @@ void shutdown_actions_NORETURN( ThreadId tid,
  */
  static void final_tidyup(ThreadId tid)
  {
@@ -2593,7 +2622,7 @@ index 9a6bf04..3b35713 100644
     Addr freeres_wrapper = VG_(client_freeres_wrapper);
  
     vg_assert(VG_(is_running_thread)(tid));
-@@ -2936,7 +2952,7 @@ asm("\n"
+@@ -2936,7 +2970,7 @@ asm("\n"
      "\tnop\n"
      "\ttrap\n"
  );
@@ -2602,7 +2631,7 @@ index 9a6bf04..3b35713 100644
  /*
      This is the canonical entry point, usually the first thing in the text
      segment. Most registers' values are unspecified, except for:
-@@ -3227,6 +3243,44 @@ void _start_in_C_linux ( UWord* pArgc )
+@@ -3227,6 +3261,44 @@ void _start_in_C_linux ( UWord* pArgc )
  }
  
  
@@ -2753,7 +2782,7 @@ index 0c43731..b54afc7 100644
        // added in rsponse to BZ 327943
        add_hardwired_spec("ld64.so.1", "index",
 diff --git a/coregrind/m_replacemalloc/replacemalloc_core.c b/coregrind/m_replacemalloc/replacemalloc_core.c
-index 2bef110..df251fe 100644
+index 2bef110..c438e58 100644
 --- a/coregrind/m_replacemalloc/replacemalloc_core.c
 +++ b/coregrind/m_replacemalloc/replacemalloc_core.c
 @@ -34,6 +34,7 @@
@@ -2795,7 +2824,7 @@ index 2bef110..df251fe 100644
        }
     }
     else if VG_XACT_CLO(arg, "--xtree-memory=none",
-@@ -98,6 +104,45 @@ SizeT VG_(malloc_effective_client_redzone_size)(void)
+@@ -98,6 +104,56 @@ SizeT VG_(malloc_effective_client_redzone_size)(void)
  /*--- Useful functions                                     ---*/
  /*------------------------------------------------------------*/
  
@@ -2812,8 +2841,16 @@ index 2bef110..df251fe 100644
 +   if (align > 16)
 +      VG_(core_panic)("z/OS: an allocation aligned past 16 bytes");
 +   p = VG_(zos_le_malloc)( nbytes + rz );
-+   if (p && rz)
-+      VG_TRACK( die_mem_brk, (Addr)p + nbytes, rz );
++   if (p) {
++      /* Poison LE's 16-byte "HANQ" chunk header directly before p as a
++         leading redzone (catches 1..16 B heap underflows; LE's own
++         malloc/free/pthread_* run natively and bypass Memcheck), and
++         poison the trailing redzone after p+nbytes. */
++      if ((Addr)p >= 16)
++         VG_TRACK( die_mem_brk, (Addr)p - 16, 16 );
++      if (rz)
++         VG_TRACK( die_mem_brk, (Addr)p + nbytes, rz );
++   }
 +   return p;
 +}
 +
@@ -2825,8 +2862,11 @@ index 2bef110..df251fe 100644
 +void VG_(cli_free) ( void* p )
 +{
 +   SizeT n = VG_(zos_le_size)( p );
-+   if (n)
-+      VG_TRACK( new_mem_startup, (Addr)p, n, True, True, False, 0 );
++   if (n) {
++      Addr  start = ((Addr)p >= 16) ? (Addr)p - 16 : (Addr)p;
++      SizeT total = n + ((Addr)p - start);
++      VG_TRACK( new_mem_startup, start, total, True, True, False, 0 );
++   }
 +   VG_(zos_le_free)( p );
 +}
 +
@@ -2841,7 +2881,7 @@ index 2bef110..df251fe 100644
  void* VG_(cli_malloc) ( SizeT align, SizeT nbytes )
  {
     // 'align' should be valid (ie. big enough and a power of two) by now.
-@@ -126,6 +171,7 @@ SizeT VG_(cli_malloc_usable_size) ( void* p )
+@@ -126,6 +182,7 @@ SizeT VG_(cli_malloc_usable_size) ( void* p )
  {
     return VG_(arena_malloc_usable_size)(VG_AR_CLIENT, p);
  }
@@ -2957,10 +2997,10 @@ index 628a032..05abb91 100644
     new signal frames are mapped to something.  Return a Bool
 diff --git a/coregrind/m_sigframe/sigframe-s390x-zos.c b/coregrind/m_sigframe/sigframe-s390x-zos.c
 new file mode 100644
-index 0000000..0525014
+index 0000000..733726d
 --- /dev/null
 +++ b/coregrind/m_sigframe/sigframe-s390x-zos.c
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,167 @@
 +/*--------------------------------------------------------------------*/
 +/*--- Create/destroy signal delivery frames on z/OS (XPLINK-64).   ---*/
 +/*---                                       sigframe-s390x-zos.c   ---*/
@@ -3035,6 +3075,9 @@ index 0000000..0525014
 +   const ULong* desc = (const ULong*)handler;
 +   Addr frame_addr = (sp_top_of_frame - sizeof(ZosSigFrame)) & ~(Addr)31;
 +   Addr handler_r4 = frame_addr - 4096;
++   Addr stack_base = tst->client_stack_highest_byte + 1 - tst->client_stack_szB;
++   Addr rz_lo      = (handler_r4 >= stack_base + VG_STACK_REDZONE_SZB)
++                     ? (handler_r4 - VG_STACK_REDZONE_SZB) : stack_base;
 +   ZosSigFrame* frame = (ZosSigFrame*)frame_addr;
 +   Int zsig = VG_(zos_sig_to_zos)(siginfo->si_signo);
 +   (void)on_altstack; (void)uc; (void)restorer;
@@ -3043,8 +3086,11 @@ index 0000000..0525014
 +                 "handler=%p (ent=%#llx) frame=%p\n",
 +                 tid, siginfo->si_signo, zsig, handler, desc[1], frame);
 +
-+   VG_TRACK( new_mem_stack_signal, handler_r4 + 2048,
-+             (Addr)(frame + 1) - (handler_r4 + 2048), tid );
++   /* Make the signal handler's 512 KB XPLINK redzone and signal frame
++      addressable (0xA5 sentinel lets mc_zos_native_post detect 0-writes). */
++   if (frame_addr > rz_lo)
++      VG_(memset)( (void*)rz_lo, 0xA5, frame_addr - rz_lo );
++   VG_TRACK( new_mem_stack_signal, rz_lo, (Addr)(frame + 1) - rz_lo, tid );
 +
 +   frame->magic       = ZOS_SIGFRAME_MAGIC;
 +   frame->sigNo       = siginfo->si_signo;
@@ -3107,8 +3153,17 @@ index 0000000..0525014
 +   tst->tmp_sig_mask     = frame->mask;
 +   VG_(zos_slot_sig_restore)( tid, frame->saved_amode31, frame->saved_n_ls );
 +
-+   VG_TRACK( die_mem_stack_signal, handler_r4 + 2048,
-+             (Addr)(frame + 1) - (handler_r4 + 2048) );
++   {
++      Addr stack_base = tst->client_stack_highest_byte + 1 - tst->client_stack_szB;
++      Addr rz_lo = (handler_r4 >= stack_base + VG_STACK_REDZONE_SZB)
++                   ? (handler_r4 - VG_STACK_REDZONE_SZB) : stack_base;
++      Addr restored_rz = (tst->arch.vex.guest_r4 >= stack_base + VG_STACK_REDZONE_SZB)
++                         ? (tst->arch.vex.guest_r4 - VG_STACK_REDZONE_SZB) : stack_base;
++      Addr die_hi = (Addr)(frame + 1);
++      if (die_hi > restored_rz) die_hi = restored_rz;
++      if (die_hi > rz_lo)
++         VG_TRACK( die_mem_stack_signal, rz_lo, die_hi - rz_lo );
++   }
 +   VG_TRACK( post_deliver_signal, tid, sigNo );
 +}
 +
@@ -3244,10 +3299,21 @@ index 17069df..cf8cf71 100644
           qtid = tid;    /* directed to us specifically */
  #     endif
 diff --git a/coregrind/m_stacks.c b/coregrind/m_stacks.c
-index 821ef3e..7e5b0ce 100644
+index 821ef3e..bf0bfe5 100644
 --- a/coregrind/m_stacks.c
 +++ b/coregrind/m_stacks.c
-@@ -422,12 +422,25 @@ static void complaints_stack_switch (Addr old_SP, Addr new_SP)
+@@ -34,6 +34,10 @@
+ #include "pub_core_aspacemgr.h"
+ #include "pub_core_options.h"
+ #include "pub_core_stacks.h"
++#if defined(VGO_zos)
++#include "pub_core_machine.h"   /* VG_STACK_REDZONE_SZB */
++#include "pub_core_syscall.h"   /* VG_(zos_readable) */
++#endif
+ #include "pub_core_tooliface.h"
+ #include "pub_core_inner.h"
+ #if defined(ENABLE_INNER_CLIENT_REQUEST)
+@@ -422,18 +426,51 @@ static void complaints_stack_switch (Addr old_SP, Addr new_SP)
        }                                                                 \
     }
  
@@ -3269,10 +3335,37 @@ index 821ef3e..7e5b0ce 100644
        complaints_stack_switch(old_SP, new_SP);                          \
        return;                                                           \
     }
+-
 +#endif
- 
++
++#if defined(VGO_zos)
++/* Unknown R4 increases in non-XPLINK LE helpers (e.g. CEEMAMIB using R4 as
++   a scratch pointer into the caller's stack) must not poison live caller
++   frames. Only call die_mem_stack when old_SP -> new_SP is a verified
++   32-byte-aligned XPLINK backchain restore; otherwise only update the
++   -VG_STACK_REDZONE_SZB noaccess boundary via die_mem_brk. */
++#define IF_SMALLER_STACK_die_mem_stack_AND_RETURN                       \
++   if (delta > 0) {                                                     \
++      if ((old_SP & 31) == 0 && (new_SP & 31) == 0                      \
++          && VG_(zos_readable)(old_SP + 2048, sizeof(Addr))             \
++          && *(const Addr*)(old_SP + 2048) == new_SP) {                 \
++         VG_TRACK( die_mem_stack, old_SP, delta );                      \
++      } else if (old_SP >= (Addr)VG_STACK_REDZONE_SZB                   \
++                 && find_stack_by_addr(old_SP - VG_STACK_REDZONE_SZB)) {\
++         VG_TRACK( die_mem_brk, old_SP - VG_STACK_REDZONE_SZB, delta ); \
++      }                                                                 \
++      return;                                                           \
++   }
++#else
  #define IF_SMALLER_STACK_die_mem_stack_AND_RETURN                       \
     if (delta > 0) {                                                     \
+       VG_TRACK( die_mem_stack, old_SP,  delta );                        \
+       return;                                                           \
+    }
++#endif
+ 
+   
+ VG_REGPARM(3)
 diff --git a/coregrind/m_stacktrace.c b/coregrind/m_stacktrace.c
 index b9cf0e6..9b136fb 100644
 --- a/coregrind/m_stacktrace.c
@@ -5002,10 +5095,10 @@ index 3342ff3..4fc84f2 100644
     in_setup_to_restart
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos-pthr.c b/coregrind/m_syswrap/syswrap-s390x-zos-pthr.c
 new file mode 100644
-index 0000000..831575e
+index 0000000..54fdf70
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos-pthr.c
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,31 @@
 +/*--------------------------------------------------------------------*/
 +/*--- LE's base pthread functions, for the core on z/OS.           ---*/
 +/*---                                     syswrap-s390x-zos-pthr.c ---*/
@@ -5034,13 +5127,15 @@ index 0000000..831575e
 +   (void*)pthread_mutex_init,      (void*)pthread_mutex_destroy,
 +   (void*)pthread_cond_init,       (void*)pthread_cond_destroy,
 +};
++
++void* const vgModuleLocal_zos_pthread_setspecific_base = (void*)pthread_setspecific;
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..a863167
+index 0000000..add9fc2
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,1822 @@
+@@ -0,0 +1,2144 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -5154,6 +5249,10 @@ index 0000000..a863167
 +static Addr stub_readv, stub_writev;                     /* BPX4RDV (+536), BPX4WRV (+580) */
 +static Addr stub_recv, stub_send;                        /* BPX4RCV (+540), BPX4SND (+556) */
 +static Addr stub_recvfrom, stub_sendto;                  /* BPX4RFM (+544), BPX4STO (+564) */
++static Addr stub_fstat, stub_lstat, stub_stat;           /* BPX4FST (+104), BPX4LST (+132), BPX4STA (+192) */
++static Addr stub_accept, stub_getname, stub_sockopt;     /* BPX4ACP (+508), BPX4GNM (+524), BPX4OPT (+528) */
++static Addr stub_select, stub_poll;                      /* BPX4SEL (+552), BPX4POL (+932) */
++static Addr stub_recvmsg, stub_sendmsg;                  /* BPX4RMS (+976), BPX4SMS (+980) */
 +/* VG_(zos_in_amode31) is declared in pub_core_syswrap.h */
 +static UInt native_insn ( ThreadId tid, const UChar* insn, Int len );
 +/* LE's functions, by their descriptors: entry and environment. Some
@@ -5161,7 +5260,7 @@ index 0000000..a863167
 +   so a function is both */
 +static Addr ent_exit, ent__exit;
 +static Addr env_exit, env__exit, env_malloc, env_calloc, env_realloc, env_free;
-+static Addr env_setspecific, env_putenv, env_setvbuf, env_atexit;
++static Addr env_setspecific, env_setspecific_base, env_putenv, env_setvbuf, env_atexit;
 +static Addr ent_atexit;
 +/* The guest's atexit handlers (their descriptors), run translated by
 +   exit() here: LE's own exit would run them natively, and LE's
@@ -5172,7 +5271,7 @@ index 0000000..a863167
 +static Bool exiting;
 +static Int  exit_code;
 +static Addr ent_malloc, ent_calloc, ent_realloc, ent_free;
-+static Addr ent_setspecific, ent_putenv, ent_setvbuf;
++static Addr ent_setspecific, ent_setspecific_base, ent_putenv, ent_setvbuf;
 +static Addr ent_sigaction, env_sigaction;
 +static Addr ent_signal, env_signal;
 +static Addr ent_sigprocmask, env_sigprocmask;
@@ -5198,6 +5297,7 @@ index 0000000..a863167
 +       S_RW_WRLOCK, S_RW_TRYWRLOCK, S_RW_UNLOCK,
 +       S_MTX_INIT, S_MTX_DESTROY, S_CND_INIT, S_CND_DESTROY, S_N };
 +extern void* const vgModuleLocal_zos_pthread_base[S_N];   /* (-pthr.c) */
++extern void* const vgModuleLocal_zos_pthread_setspecific_base; /* (-pthr.c) */
 +static Addr ent_sync[2][S_N], env_sync[2][S_N];   /* base, UNIX03 */
 +static Addr ent_pthread_create, env_pthread_create;
 +static Addr ent_pthread_exit, env_pthread_exit;
@@ -5350,9 +5450,15 @@ index 0000000..a863167
 +      nt->arg = VG_(zos_readable)(g->guest_r4 + 2200, 8)
 +                ? *(const ULong*)(g->guest_r4 + 2200) : 0;
 +      nt->sp0 = top - 8192;   /* (R4, biased by 2048) */
-+      /* XPLINK-64 dummy bottom-of-stack DSA sentinel so LE stack walkers
-+         (CEEHDSFX/CELQTBCK, e.g. C++ throw) terminate cleanly on worker threads. */
-+      *(ULong*)(nt->sp0 + 2072) = 0x1111111111111111UL;
++      /* Match main stack permissions: NOACCESS below redzone, 0xA5+UNDEFINED
++         across [sp0 - VG_STACK_REDZONE_SZB, sp0 + 2048). */
++      if (nt->sp0 > sr_Res(sres) + VG_STACK_REDZONE_SZB) {
++         Addr  lo  = nt->sp0 - VG_STACK_REDZONE_SZB;
++         SizeT len = (SizeT)VG_STACK_REDZONE_SZB + 2048;
++         VG_TRACK( die_mem_brk, sr_Res(sres), lo - sr_Res(sres) );
++         VG_(memset)( (void*)lo, 0xA5, len );
++         VG_TRACK( new_mem_brk, lo, len, tid );
++      }
 +      VG_(release_BigLock)( tid, VgTs_WaitSys, "pthread_create" );
 +      rc = pthread_create( &pt, (pthread_attr_t*)a2, thread_main, nt );
 +      VG_(acquire_BigLock)( tid, "pthread_create" );
@@ -5646,7 +5752,9 @@ index 0000000..a863167
 +      if (kept[i] == p) return;
 +   if (n_kept == cap_kept) {
 +      UInt ncap = cap_kept ? cap_kept * 2 : 256;
-+      kept = VG_(realloc)( "syswrap-zos.kept", kept, ncap * sizeof(*kept) );
++      /* Use LE storage (not VG_(realloc) SkAnonV) so lc_scan_memory's
++         am_is_valid_for_client() check scans kept[] as a leak root. */
++      kept = VG_(zos_le_realloc)( kept, ncap * sizeof(*kept) );
 +      cap_kept = ncap;
 +   }
 +   kept[n_kept++] = p;
@@ -5834,15 +5942,25 @@ index 0000000..a863167
 +   const UInt* vec = (const UInt*)(Addr)*(const UInt*)(csrt + 24);
 +   UInt i, j;
 +   stub_vec = vec;
++   stub_fstat    = (Addr)(vec[26]  & 0x7fffffffu);
++   stub_lstat    = (Addr)(vec[33]  & 0x7fffffffu);
 +   stub_read     = (Addr)(vec[44]  & 0x7fffffffu);
++   stub_stat     = (Addr)(vec[48]  & 0x7fffffffu);
 +   stub_write    = (Addr)(vec[55]  & 0x7fffffffu);
 +   stub_fork     = (Addr)(vec[60]  & 0x7fffffffu);
++   stub_accept   = (Addr)(vec[127] & 0x7fffffffu);
++   stub_getname  = (Addr)(vec[131] & 0x7fffffffu);
++   stub_sockopt  = (Addr)(vec[132] & 0x7fffffffu);
 +   stub_readv    = (Addr)(vec[134] & 0x7fffffffu);
 +   stub_recv     = (Addr)(vec[135] & 0x7fffffffu);
 +   stub_recvfrom = (Addr)(vec[136] & 0x7fffffffu);
++   stub_select   = (Addr)(vec[138] & 0x7fffffffu);
 +   stub_send     = (Addr)(vec[139] & 0x7fffffffu);
 +   stub_sendto   = (Addr)(vec[141] & 0x7fffffffu);
 +   stub_writev   = (Addr)(vec[145] & 0x7fffffffu);
++   stub_poll     = (Addr)(vec[233] & 0x7fffffffu);
++   stub_recvmsg  = (Addr)(vec[244] & 0x7fffffffu);
++   stub_sendmsg  = (Addr)(vec[245] & 0x7fffffffu);
 +   stub_rw       = (Addr)(vec[277] & 0x7fffffffu);
 +   for (i = 0; i < 1500 && n_stubs < N_STUBS; i++)
 +      if (vec[i] && vec[i] < 0x80000000u)
@@ -5894,7 +6012,9 @@ index 0000000..a863167
 +   { int (*ss)(pthread_key_t, const void*) = pthread_setspecific;
 +     int (*pe)(const char*) = putenv;
 +     int (*sv)(FILE*, char*, int, size_t) = setvbuf;
-+     ent_setspecific = ((const ULong*)(void*)ss)[1]; env_setspecific = ((const ULong*)(void*)ss)[0];
++     ent_setspecific      = ((const ULong*)(void*)ss)[1]; env_setspecific      = ((const ULong*)(void*)ss)[0];
++     ent_setspecific_base = ((const ULong*)vgModuleLocal_zos_pthread_setspecific_base)[1];
++     env_setspecific_base = ((const ULong*)vgModuleLocal_zos_pthread_setspecific_base)[0];
 +     ent_putenv      = ((const ULong*)(void*)pe)[1]; env_putenv = ((const ULong*)(void*)pe)[0];
 +     ent_setvbuf     = ((const ULong*)(void*)sv)[1]; env_setvbuf = ((const ULong*)(void*)sv)[0]; }
 +   { void* const mine[S_N] = { (void*)pthread_mutex_lock,      (void*)pthread_mutex_unlock,
@@ -6027,12 +6147,13 @@ index 0000000..a863167
 +      return True;
 +   if (signal_calls( tid, ip, r5 ))
 +      return True;
-+   if (AT(setspecific) || AT(putenv) || AT(setvbuf)) {
++   if (AT(setspecific) || AT(setspecific_base) || AT(putenv) || AT(setvbuf)) {
 +      /* natively (one LE environment, and the guest's thread is the
 +         core's), keeping the pointer for the leak search */
++      Bool is_ss = AT(setspecific) || AT(setspecific_base);
 +      Long r;
 +      VG_(release_BigLock)( tid, VgTs_WaitSys, "VG_(zos_service) LE" );
-+      if (AT(setspecific)) {
++      if (is_ss) {
 +         pthread_key_t k;   /* (8 bytes, in R1) */
 +         VG_(memcpy)( &k, &g->guest_r1, sizeof(k) );
 +         r = pthread_setspecific( k, (const void*)g->guest_r2 );
@@ -6047,15 +6168,17 @@ index 0000000..a863167
 +                      sz );
 +      }
 +      VG_(acquire_BigLock)( tid, "VG_(zos_service) LE" );
-+      if (AT(setspecific)) {
++      if (is_ss) {
 +         ULong key = g->guest_r1;
 +         UInt i;
 +         for (i = 0; i < n_tsd_values && tsd_values[i].key != key; i++) ;
 +         if (i == n_tsd_values) {
 +            if (n_tsd_values == cap_tsd_values) {
 +               UInt ncap = cap_tsd_values ? cap_tsd_values * 2 : 128;
-+               tsd_values = VG_(realloc)( "syswrap-zos.tsd", tsd_values,
-+                                          ncap * sizeof(*tsd_values) );
++               /* Use LE storage (not VG_(realloc) SkAnonV) so lc_scan_memory's
++                  am_is_valid_for_client() check scans tsd_values[] as a root. */
++               tsd_values = VG_(zos_le_realloc)( tsd_values,
++                                                 ncap * sizeof(*tsd_values) );
 +               cap_tsd_values = ncap;
 +            }
 +            tsd_values[n_tsd_values].key   = key;
@@ -6095,11 +6218,21 @@ index 0000000..a863167
 +      Addr rw_buf = 0;
 +      Int  rw_cnt = 0;
 +      const Int* rw_gotp = NULL;
++      Addr fixed_buf = 0;
++      Int  fixed_len = 0;
 +      Addr rdv_iov = 0;
 +      Int  rdv_cnt = 0;
 +      Addr rfm_sa  = 0;
 +      Int  rfm_salen = 0;
 +      const Int* rfm_salenp = NULL;
++      Addr rms_ctrl = 0;
++      Int  rms_ctrllen = 0;
++      const Int* rms_ctrllenp = NULL;
++      Addr rms_msgh = 0;
++      Addr sel_buf[3] = { 0, 0, 0 };
++      Int  sel_len[3] = { 0, 0, 0 };
++      Addr poll_arr = 0;
++      UInt poll_cnt = 0;
 +      if ((ip == stub_write || ip == stub_read)
 +          && VG_(zos_readable)(regs[1], 5 * sizeof(ULong))) {
 +         const ULong* pl = (const ULong*)regs[1];
@@ -6263,6 +6396,253 @@ index 0000000..a863167
 +               }
 +            }
 +         }
++      } else if (ip == stub_fstat
++                 && VG_(zos_readable)(regs[1], 4 * sizeof(ULong))) {
++         /* BPX4FST (fstat): pl[1] -> Int stat_len, pl[2] = stat_buf,
++            pl[3] -> Int retval */
++         const ULong* pl = (const ULong*)regs[1];
++         if (VG_(zos_readable)(pl[1], sizeof(Int)) && pl[2]) {
++            Int slen = *(const Int*)pl[1];
++            if (slen > 0 && slen <= 4096) {
++               g->guest_IA = g->guest_r14;
++               VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                         "fstat(buf)", (Addr)pl[2], (SizeT)slen );
++               g->guest_IA = ip;
++               if (VG_(zos_readable)(pl[3], sizeof(Int))) {
++                  fixed_buf = (Addr)pl[2];
++                  fixed_len = slen;
++                  rw_gotp   = (const Int*)pl[3];
++               }
++            }
++         }
++      } else if ((ip == stub_stat || ip == stub_lstat)
++                 && VG_(zos_readable)(regs[1], 5 * sizeof(ULong))) {
++         /* BPX4STA/BPX4LST (stat/lstat): pl[0] -> Int plen, pl[1] = path,
++            pl[2] -> Int slen, pl[3] = stat_buf, pl[4] -> Int retval */
++         const ULong* pl = (const ULong*)regs[1];
++         g->guest_IA = g->guest_r14;
++         if (VG_(zos_readable)(pl[0], sizeof(Int)) && pl[1]) {
++            Int plen = *(const Int*)pl[0];
++            if (plen > 0 && plen <= 4096)
++               VG_TRACK( pre_mem_read, Vg_CoreSysCall, tid,
++                         ip == stub_stat ? "stat(path)" : "lstat(path)",
++                         (Addr)pl[1], (SizeT)plen );
++         }
++         if (VG_(zos_readable)(pl[2], sizeof(Int)) && pl[3]) {
++            Int slen = *(const Int*)pl[2];
++            if (slen > 0 && slen <= 4096) {
++               VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                         ip == stub_stat ? "stat(buf)" : "lstat(buf)",
++                         (Addr)pl[3], (SizeT)slen );
++               if (VG_(zos_readable)(pl[4], sizeof(Int))) {
++                  fixed_buf = (Addr)pl[3];
++                  fixed_len = slen;
++                  rw_gotp   = (const Int*)pl[4];
++               }
++            }
++         }
++         g->guest_IA = ip;
++      } else if (ip == stub_accept
++                 && VG_(zos_readable)(regs[1], 4 * sizeof(ULong))) {
++         /* BPX4ACP (accept): pl[1] -> Int salen, pl[2] = sockaddr,
++            pl[3] -> Int retval */
++         const ULong* pl = (const ULong*)regs[1];
++         if (VG_(zos_readable)(pl[1], sizeof(Int)) && pl[2]) {
++            Int salen = *(const Int*)pl[1];
++            if (salen > 0 && salen <= 4096) {
++               g->guest_IA = g->guest_r14;
++               VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                         "accept(addr)", (Addr)pl[2], (SizeT)salen );
++               g->guest_IA = ip;
++               if (VG_(zos_readable)(pl[3], sizeof(Int))) {
++                  rfm_sa     = (Addr)pl[2];
++                  rfm_salen  = salen;
++                  rfm_salenp = (const Int*)pl[1];
++                  rw_gotp    = (const Int*)pl[3];
++               }
++            }
++         }
++      } else if (ip == stub_getname
++                 && VG_(zos_readable)(regs[1], 5 * sizeof(ULong))) {
++         /* BPX4GNM (getpeername/getsockname): pl[1] -> Int op (1=peer, 2=sock),
++            pl[2] -> Int salen, pl[3] = sockaddr, pl[4] -> Int retval */
++         const ULong* pl = (const ULong*)regs[1];
++         if (VG_(zos_readable)(pl[1], sizeof(Int))
++             && VG_(zos_readable)(pl[2], sizeof(Int)) && pl[3]) {
++            Int op    = *(const Int*)pl[1];
++            Int salen = *(const Int*)pl[2];
++            if (salen > 0 && salen <= 4096) {
++               g->guest_IA = g->guest_r14;
++               VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                         op == 1 ? "getpeername(addr)" : "getsockname(addr)",
++                         (Addr)pl[3], (SizeT)salen );
++               g->guest_IA = ip;
++               if (VG_(zos_readable)(pl[4], sizeof(Int))) {
++                  rfm_sa     = (Addr)pl[3];
++                  rfm_salen  = salen;
++                  rfm_salenp = (const Int*)pl[2];
++                  rw_gotp    = (const Int*)pl[4];
++               }
++            }
++         }
++      } else if (ip == stub_sockopt
++                 && VG_(zos_readable)(regs[1], 7 * sizeof(ULong))) {
++         /* BPX4OPT (getsockopt/setsockopt): pl[1] -> Int op (1=get, 2/3=set),
++            pl[4] -> Int optlen, pl[5] = optval, pl[6] -> Int retval */
++         const ULong* pl = (const ULong*)regs[1];
++         if (VG_(zos_readable)(pl[1], sizeof(Int))
++             && VG_(zos_readable)(pl[4], sizeof(Int)) && pl[5]) {
++            Int op     = *(const Int*)pl[1];
++            Int optlen = *(const Int*)pl[4];
++            if (optlen > 0 && optlen <= 65536) {
++               g->guest_IA = g->guest_r14;
++               if (op == 1) {
++                  VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                            "getsockopt(optval)", (Addr)pl[5], (SizeT)optlen );
++                  if (VG_(zos_readable)(pl[6], sizeof(Int))) {
++                     rfm_sa     = (Addr)pl[5];
++                     rfm_salen  = optlen;
++                     rfm_salenp = (const Int*)pl[4];
++                     rw_gotp    = (const Int*)pl[6];
++                  }
++               } else if (op == 2 || op == 3) {
++                  VG_TRACK( pre_mem_read, Vg_CoreSysCall, tid,
++                            "setsockopt(optval)", (Addr)pl[5], (SizeT)optlen );
++               }
++               g->guest_IA = ip;
++            }
++         }
++      } else if (ip == stub_select
++                 && VG_(zos_readable)(regs[1], 11 * sizeof(ULong))) {
++         /* BPX4SEL (select): pl[1..6] = (rlen,rlist, wlen,wlist, elen,elist),
++            pl[10] -> Int retval */
++         const ULong* pl = (const ULong*)regs[1];
++         static const HChar* const sname[3] = {
++            "select(readfds)", "select(writefds)", "select(exceptfds)"
++         };
++         Int k;
++         g->guest_IA = g->guest_r14;
++         for (k = 0; k < 3; k++) {
++            Addr lp = pl[1 + 2 * k];
++            Addr bp = pl[2 + 2 * k];
++            if (lp && bp && VG_(zos_readable)(lp, sizeof(Int))) {
++               Int len = *(const Int*)lp;
++               if (len > 0 && len <= 5000) {
++                  VG_TRACK( pre_mem_read, Vg_CoreSysCall, tid,
++                            sname[k], bp, (SizeT)len );
++                  VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                            sname[k], bp, (SizeT)len );
++                  sel_buf[k] = bp;
++                  sel_len[k] = len;
++               }
++            }
++         }
++         g->guest_IA = ip;
++         if ((sel_buf[0] || sel_buf[1] || sel_buf[2])
++             && VG_(zos_readable)(pl[10], sizeof(Int)))
++            rw_gotp = (const Int*)pl[10];
++      } else if (ip == stub_poll
++                 && VG_(zos_readable)(regs[1], 4 * sizeof(ULong))) {
++         /* BPX4POL (poll): pl[0] -> ULong poll_array_ptr,
++            pl[1] -> UInt nmsgsfds (lo16=nfds, hi16=nmsgs), pl[3] -> Int rv.
++            Each BPXYPOLL entry is 8 bytes: { Int fd; UShort events; UShort revents; }. */
++         const ULong* pl = (const ULong*)regs[1];
++         if (VG_(zos_readable)(pl[0], sizeof(ULong))
++             && VG_(zos_readable)(pl[1], sizeof(UInt))) {
++            Addr parr = (Addr)(*(const ULong*)pl[0]);
++            UInt nmf  = *(const UInt*)pl[1];
++            UInt cnt  = (nmf & 0xFFFFu) + (nmf >> 16);
++            if (parr && cnt > 0 && cnt <= 65536) {
++               UInt k;
++               g->guest_IA = g->guest_r14;
++               for (k = 0; k < cnt; k++) {
++                  Addr entry = parr + (Addr)k * 8;
++                  Bool neg_fd = VG_(zos_readable)(entry, sizeof(Int))
++                                && *(const Int*)entry < 0;
++                  VG_TRACK( pre_mem_read, Vg_CoreSysCall, tid,
++                            neg_fd ? "poll(ufds.fd)" : "poll(ufds.fd/events)",
++                            entry, neg_fd ? 4 : 6 );
++                  VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                            "poll(ufds.revents)", entry + 6, 2 );
++               }
++               g->guest_IA = ip;
++               if (VG_(zos_readable)(pl[3], sizeof(Int))) {
++                  poll_arr = parr;
++                  poll_cnt = cnt;
++                  rw_gotp  = (const Int*)pl[3];
++               }
++            }
++         }
++      } else if ((ip == stub_recvmsg || ip == stub_sendmsg)
++                 && VG_(zos_readable)(regs[1], 6 * sizeof(ULong))) {
++         /* BPX4RMS/BPX4SMS (recvmsg/sendmsg): pl[1] = 64-bit BPXYMSGH (40 B):
++            +0 name_ptr, +8 iov_ptr, +16 ctrl_ptr, +24 flags, +28 name_len,
++            +32 iov_num, +36 ctrl_len; pl[5] -> Int retval */
++         const ULong* pl = (const ULong*)regs[1];
++         Bool is_snd = (ip == stub_sendmsg);
++         if (pl[1] && VG_(zos_readable)(pl[1], 40)) {
++            const UChar* mh = (const UChar*)pl[1];
++            Addr name_ptr = (Addr)(*(const ULong*)(mh + 0));
++            Addr iov_ptr  = (Addr)(*(const ULong*)(mh + 8));
++            Addr ctrl_ptr = (Addr)(*(const ULong*)(mh + 16));
++            Int  name_len = *(const Int*)(mh + 28);
++            Int  iov_num  = *(const Int*)(mh + 32);
++            Int  ctrl_len = *(const Int*)(mh + 36);
++            g->guest_IA = g->guest_r14;
++            if (name_ptr && name_len > 0 && name_len <= 4096) {
++               if (is_snd)
++                  VG_TRACK( pre_mem_read, Vg_CoreSysCall, tid,
++                            "sendmsg(msg.msg_name)", name_ptr, (SizeT)name_len );
++               else {
++                  VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                            "recvmsg(msg.msg_name)", name_ptr, (SizeT)name_len );
++                  rfm_sa     = name_ptr;
++                  rfm_salen  = name_len;
++                  rfm_salenp = (const Int*)(mh + 28);
++               }
++            }
++            if (ctrl_ptr && ctrl_len > 0 && ctrl_len <= 65536) {
++               if (is_snd)
++                  VG_TRACK( pre_mem_read, Vg_CoreSysCall, tid,
++                            "sendmsg(msg.msg_control)", ctrl_ptr, (SizeT)ctrl_len );
++               else {
++                  VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                            "recvmsg(msg.msg_control)", ctrl_ptr, (SizeT)ctrl_len );
++                  rms_ctrl     = ctrl_ptr;
++                  rms_ctrllen  = ctrl_len;
++                  rms_ctrllenp = (const Int*)(mh + 36);
++               }
++            }
++            if (iov_ptr && iov_num > 0 && iov_num <= 1024
++                && VG_(zos_readable)(iov_ptr, (SizeT)iov_num * 16)) {
++               const ULong* vecs = (const ULong*)iov_ptr;
++               Int k;
++               VG_TRACK( pre_mem_read, Vg_CoreSysCall, tid,
++                         is_snd ? "sendmsg(msg.msg_iov)" : "recvmsg(msg.msg_iov)",
++                         iov_ptr, (SizeT)iov_num * 16 );
++               for (k = 0; k < iov_num; k++) {
++                  Addr  b    = (Addr)vecs[2 * k];
++                  SizeT blen = (SizeT)vecs[2 * k + 1];
++                  if (b && blen > 0 && blen <= (1UL << 24)) {
++                     if (is_snd)
++                        VG_TRACK( pre_mem_read, Vg_CoreSysCall, tid,
++                                  "sendmsg(msg.msg_iov[i])", b, blen );
++                     else
++                        VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                                  "recvmsg(msg.msg_iov[i])", b, blen );
++                  }
++               }
++               if (!is_snd) {
++                  rdv_iov = iov_ptr;
++                  rdv_cnt = iov_num;
++               }
++            }
++            g->guest_IA = ip;
++            if (!is_snd && VG_(zos_readable)(pl[5], sizeof(Int))) {
++               rms_msgh = (Addr)pl[1];
++               rw_gotp  = (const Int*)pl[5];
++            }
++         }
 +      }
 +      /* (a blocking service releases the big lock; fork() keeps it so
 +         sched_fork_cleanup can safely re-init the child's BigLock pipe
@@ -6308,6 +6688,10 @@ index 0000000..a863167
 +         vg_assert(tst->status == VgTs_Runnable);
 +         VG_TRACK( zos_native_post, tid );
 +      }
++      if (rw_gotp) {
++         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
++                   (Addr)rw_gotp, sizeof(Int) );
++      }
 +      if (rw_gotp && *rw_gotp >= 0) {
 +         Int got = *rw_gotp;
 +         if (rw_buf && got > 0) {
@@ -6315,13 +6699,33 @@ index 0000000..a863167
 +            VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
 +                      rw_buf, (SizeT)got );
 +         }
++         if (fixed_buf && fixed_len > 0) {
++            VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
++                      fixed_buf, (SizeT)fixed_len );
++         }
 +         if (rfm_sa && rfm_salenp) {
 +            Int outlen = *rfm_salenp;
++            VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
++                      (Addr)rfm_salenp, sizeof(Int) );
 +            if (outlen > 0) {
 +               if (outlen > rfm_salen) outlen = rfm_salen;
 +               VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
 +                         rfm_sa, (SizeT)outlen );
 +            }
++         }
++         if (rms_ctrl && rms_ctrllenp) {
++            Int outlen = *rms_ctrllenp;
++            VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
++                      (Addr)rms_ctrllenp, sizeof(Int) );
++            if (outlen > 0) {
++               if (outlen > rms_ctrllen) outlen = rms_ctrllen;
++               VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
++                         rms_ctrl, (SizeT)outlen );
++            }
++         }
++         if (rms_msgh) {
++            VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
++                      rms_msgh + 24, 16 );
 +         }
 +         if (rdv_iov && got > 0) {
 +            SizeT rem = (SizeT)got;
@@ -6335,6 +6739,19 @@ index 0000000..a863167
 +                  VG_TRACK( post_mem_write, Vg_CoreSysCall, tid, b, n );
 +               rem -= n;
 +            }
++         }
++         {
++            Int k;
++            for (k = 0; k < 3; k++)
++               if (sel_buf[k] && sel_len[k] > 0)
++                  VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
++                            sel_buf[k], (SizeT)sel_len[k] );
++         }
++         if (poll_arr && poll_cnt > 0) {
++            UInt k;
++            for (k = 0; k < poll_cnt; k++)
++               VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
++                         poll_arr + (Addr)k * 8 + 6, 2 );
 +         }
 +      }
 +   }
@@ -7043,7 +7460,7 @@ index 1362cd1..b7587eb 100644
  DEF0(track_stop_client_code,      ThreadId, ULong)
  
 diff --git a/coregrind/m_translate.c b/coregrind/m_translate.c
-index 4f1c287..7d41fdc 100644
+index 4f1c287..b78a785 100644
 --- a/coregrind/m_translate.c
 +++ b/coregrind/m_translate.c
 @@ -45,6 +45,9 @@
@@ -7092,7 +7509,36 @@ index 4f1c287..7d41fdc 100644
  
        /* t = Get(sp):   curr = t, delta = 0 */
        if (st->tag != Ist_WrTmp) goto case2;
-@@ -785,6 +809,14 @@ static Bool translations_allowable_from_seg ( NSegment const* seg, Addr addr )
+@@ -490,6 +514,28 @@ IRSB* vg_SP_update_pass ( void*             closureV,
+             we found a useable alias, it must for an "exact" write of SP. */
+          vg_assert(first_SP == first_Put);
+          vg_assert(last_SP == last_Put);
++#        if defined(VGO_zos)
++         if (delta > 0 && delta <= VG_(clo_max_stackframe)
++             && VG_(tdict).any_die_mem_stack
++             && VG_(tdict).track_die_mem_stack) {
++            /* Known constant XPLINK-64 frame pop (AGHI/AGFI/LA R4, +N):
++               invoke track_die_mem_stack directly so VG_(unknown_SP_update)
++               can distinguish unknown non-XPLINK R4 loads from real pops. */
++            IRTemp old_SP = newIRTemp(bb->tyenv, typeof_SP);
++            n_SP_updates_die_generic_known++;
++            addStmtToIRSB( bb, IRStmt_WrTmp( old_SP, IRExpr_Get(offset_SP, typeof_SP) ) );
++            dcall = unsafeIRDirty_0_N(
++                       0/*regparms*/,
++                       "track_die_mem_stack",
++                       VG_(fnptr_to_fnentry)( VG_(tdict).track_die_mem_stack ),
++                       mkIRExprVec_2( IRExpr_RdTmp(old_SP), mkIRExpr_HWord((UWord)delta) )
++                    );
++            addStmtToIRSB( bb, IRStmt_Dirty(dcall) );
++            update_SP_aliases(-delta);
++            addStmtToIRSB( bb, st );
++            continue;
++         }
++#        endif
+          switch (delta) {
+             case    0:                      addStmtToIRSB(bb,st); continue;
+             case    4: DO_DIE(  4,  tttmp); addStmtToIRSB(bb,st); continue;
+@@ -785,6 +831,14 @@ static Bool translations_allowable_from_seg ( NSegment const* seg, Addr addr )
     Bool allowR = True;
  #  else
     Bool allowR = False;
@@ -7107,7 +7553,7 @@ index 4f1c287..7d41fdc 100644
  #  endif
     return seg != NULL
            && (seg->kind == SkAnonC || seg->kind == SkFileC || seg->kind == SkShmC)
-@@ -1682,7 +1714,11 @@ Bool VG_(translate) ( ThreadId tid,
+@@ -1682,7 +1736,11 @@ Bool VG_(translate) ( ThreadId tid,
        the guest and host ABIs. */
  
     LibVEX_default_VexAbiInfo( &vex_abiinfo );
@@ -7119,7 +7565,7 @@ index 4f1c287..7d41fdc 100644
  
  #  if defined(VGP_amd64_linux)
     vex_abiinfo.guest_amd64_assume_fs_is_const = True;
-@@ -1754,6 +1790,10 @@ Bool VG_(translate) ( ThreadId tid,
+@@ -1754,6 +1812,10 @@ Bool VG_(translate) ( ThreadId tid,
     vex_abiinfo.guest__use_fallback_LLSC = True;
  #  endif
  
@@ -8056,7 +8502,7 @@ index b0056b6..00076cb 100644
           // Overlap is allowed ONLY when one of the two candicates is a block
           // from a memory pool that has the metapool attribute set.
 diff --git a/memcheck/mc_main.c b/memcheck/mc_main.c
-index 8e5a22d..d0d2bfa 100644
+index 8e5a22d..446eda5 100644
 --- a/memcheck/mc_main.c
 +++ b/memcheck/mc_main.c
 @@ -30,6 +30,11 @@
@@ -8117,7 +8563,7 @@ index 8e5a22d..d0d2bfa 100644
     tl_assert(szB == 16); // s390 doesn't have > 128 bit SIMD
     /* OK if all loaded bytes are from the same page. */
     Bool alignedOK = ((a & 0xfff) <= 0x1000 - szB);
-@@ -3632,21 +3649,46 @@ static void VG_REGPARM(1) mc_die_mem_stack_160(Addr new_SP)
+@@ -3632,23 +3649,79 @@ static void VG_REGPARM(1) mc_die_mem_stack_160(Addr new_SP)
  
  /*--------------- adjustment by N bytes ---------------*/
  
@@ -8148,6 +8594,9 @@ index 8e5a22d..d0d2bfa 100644
     UInt otag = ecu | MC_OKIND_STACK;
 +   ZOS_STACK_ONLY(a, len);
     PROF_EVENT(MCPE_NEW_MEM_STACK);
++#if defined(VGO_zos)
++   VG_(memset)( (void*)(a - (Addr)VG_STACK_REDZONE_SZB), 0xA5, len );
++#endif
     MC_(make_mem_undefined_w_otag) ( -VG_STACK_REDZONE_SZB + a, len, otag );
  }
  
@@ -8155,6 +8604,9 @@ index 8e5a22d..d0d2bfa 100644
  {
 +   ZOS_STACK_ONLY(a, len);
     PROF_EVENT(MCPE_NEW_MEM_STACK);
++#if defined(VGO_zos)
++   VG_(memset)( (void*)(a - (Addr)VG_STACK_REDZONE_SZB), 0xA5, len );
++#endif
     make_mem_undefined ( -VG_STACK_REDZONE_SZB + a, len );
  }
  
@@ -8163,8 +8615,35 @@ index 8e5a22d..d0d2bfa 100644
 +   ZOS_STACK_ONLY(a, len);
     PROF_EVENT(MCPE_DIE_MEM_STACK);
     MC_(make_mem_noaccess) ( -VG_STACK_REDZONE_SZB + a, len );
++#if defined(VGO_zos)
++   /* XPLINK-64 keeps a 512 KB addressable redzone below R4 for pre-AGFI
++      STMG prologues, so popped frames within that window stay addressable.
++      Fill and poison the dead frame [a+2048, a+2048+len) (clamped above
++      the new NOACCESS boundary) to 0xA5 + UNDEFINED so stack use-after-return
++      reads and uninitialized stack-slot reuse are caught at 1-byte granularity
++      and subsequent 0-writes by BPX4* services are detected by diffing. */
++   if ((a & 31) == 0 && (len & 31) == 0) {
++      Addr noacc_hi = a - (Addr)VG_STACK_REDZONE_SZB + len;
++      Addr dead_lo  = a + 2048;
++      Addr dead_hi  = dead_lo + len;
++      if (dead_lo < noacc_hi) dead_lo = noacc_hi;
++      if (dead_hi > dead_lo && zos_client_stack( dead_lo, dead_hi - dead_lo )) {
++         VG_(memset)( (void*)dead_lo, 0xA5, dead_hi - dead_lo );
++         if (MC_(clo_mc_level) == 3) {
++            ThreadId tid = VG_(get_running_tid)();
++            ExeContext* ec = VG_(record_ExeContext)( tid, 0 );
++            UInt otag = VG_(get_ECU_from_ExeContext)( ec ) | MC_OKIND_STACK;
++            MC_(make_mem_undefined_w_otag)( dead_lo, dead_hi - dead_lo, otag );
++         } else {
++            make_mem_undefined( dead_lo, dead_hi - dead_lo );
++         }
++      }
++   }
++#endif
  }
-@@ -5935,7 +5977,7 @@ static void init_shadow_memory ( void )
+ 
+ 
+@@ -5935,7 +6008,7 @@ static void init_shadow_memory ( void )
     /* These entries gradually get overwritten as the used address
        space expands. */
     for (i = 0; i < N_PRIMARY_MAP; i++)
@@ -8173,7 +8652,7 @@ index 8e5a22d..d0d2bfa 100644
  
     /* Auxiliary primary maps */
     init_auxmap_L1_L2();
-@@ -8558,6 +8600,169 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
+@@ -8558,6 +8631,169 @@ static Bool mc_mark_unaddressable_for_watchpoint (PointKind kind, Bool insert,
     return True;
  }
  
@@ -8343,7 +8822,7 @@ index 8e5a22d..d0d2bfa 100644
  static void mc_pre_clo_init(void)
  {
     VG_(details_name)            ("Memcheck");
-@@ -8656,6 +8861,10 @@ static void mc_pre_clo_init(void)
+@@ -8656,6 +8892,10 @@ static void mc_pre_clo_init(void)
     VG_(track_post_mem_write)      ( mc_post_mem_write );
  
     VG_(track_post_reg_write)                  ( mc_post_reg_write );
@@ -8355,7 +8834,7 @@ index 8e5a22d..d0d2bfa 100644
  
     if (MC_(clo_mc_level) >= 2) {
 diff --git a/memcheck/mc_malloc_wrappers.c b/memcheck/mc_malloc_wrappers.c
-index 737837d..01f532b 100644
+index 737837d..90da16f 100644
 --- a/memcheck/mc_malloc_wrappers.c
 +++ b/memcheck/mc_malloc_wrappers.c
 @@ -28,6 +28,10 @@
@@ -8398,22 +8877,23 @@ index 737837d..01f532b 100644
     mc = create_MC_Chunk (tid, p, szB, orig_alignB, kind);
     VG_(HT_add_node)( table, mc );
  
-@@ -484,6 +500,14 @@ void die_and_free_mem ( ThreadId tid, MC_Chunk* mc, SizeT rzB )
+@@ -484,6 +500,15 @@ void die_and_free_mem ( ThreadId tid, MC_Chunk* mc, SizeT rzB )
  
     /* Note: make redzones noaccess again -- just in case user made them
        accessible with a client request... */
 +#if defined(VGO_zos)
-+   if (MC_AllocCustom != mc->allockind)
-+      /* z/OS VG_(cli_malloc) places the redzone after the block only (LE's
-+         16-byte heap header sits directly before mc->data, and a live WSA
-+         or preceding heap object can sit immediately before that). */
-+      MC_(make_mem_noaccess)( mc->data, mc->szB + rzB );
-+   else
++   if (MC_AllocCustom != mc->allockind) {
++      /* z/OS VG_(cli_malloc) poisons LE's 16-byte chunk header before
++         mc->data (fixed 16 B regardless of --redzone-size) and rzB bytes
++         after mc->data + mc->szB. */
++      SizeT lead = (mc->data >= 16) ? 16 : 0;
++      MC_(make_mem_noaccess)( mc->data - lead, lead + mc->szB + rzB );
++   } else
 +#endif
     MC_(make_mem_noaccess)( mc->data-rzB, mc->szB + 2*rzB );
  
     /* Record where freed */
-@@ -524,6 +548,14 @@ void MC_(handle_free) ( ThreadId tid, Addr p, UInt rzB, MC_AllocKind kind )
+@@ -524,6 +549,14 @@ void MC_(handle_free) ( ThreadId tid, Addr p, UInt rzB, MC_AllocKind kind )
  
     mc = VG_(HT_remove) ( MC_(malloc_list), (UWord)p );
     if (mc == NULL) {
@@ -8428,7 +8908,7 @@ index 737837d..01f532b 100644
        MC_(record_free_error) ( tid, p );
     } else {
        /* check if it is a matching free() / delete / delete [] */
-@@ -603,6 +635,10 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
+@@ -603,6 +636,10 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
     /* Remove the old block */
     old_mc = VG_(HT_remove) ( MC_(malloc_list), (UWord)p_old );
     if (old_mc == NULL) {
@@ -8439,7 +8919,7 @@ index 737837d..01f532b 100644
        MC_(record_free_error) ( tid, (Addr)p_old );
        /* We return to the program regardless. */
        return NULL;
-@@ -632,6 +668,13 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
+@@ -632,6 +669,13 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
  
        // Allocate a new chunk.
        // Re-allocation does not conserve alignment.
@@ -8453,20 +8933,20 @@ index 737837d..01f532b 100644
        new_mc = create_MC_Chunk( tid, a_new, new_szB, 0U, MC_AllocMalloc );
  
        // Now insert the new mc (with a new 'data' field) into malloc_list.
-@@ -640,8 +683,12 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
+@@ -640,8 +684,12 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
        /* Retained part is copied, red zones set as normal */
  
        /* Redzone at the front */
 +#if !defined(VGO_zos)
-+      /* z/OS VG_(cli_malloc) uses a trailing redzone only (LE's 16-byte
-+         heap header sits right before a_new). */
++      /* z/OS VG_(cli_malloc) already poisoned the 16-byte LE header
++         leading redzone [a_new-16, a_new). */
        MC_(make_mem_noaccess)( a_new-MC_(Malloc_Redzone_SzB), 
                                MC_(Malloc_Redzone_SzB) );
 +#endif
  
        /* payload */
        if (old_szB >= new_szB) {
-@@ -824,9 +871,12 @@ void MC_(create_mempool)(Addr pool, UInt rzB, Bool is_zeroed,
+@@ -824,9 +872,12 @@ void MC_(create_mempool)(Addr pool, UInt rzB, Bool is_zeroed,
        management is working correctly, anything pointer returned by
        VG_(malloc) should be noaccess as far as the client is
        concerned. */

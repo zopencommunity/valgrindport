@@ -54,3 +54,8 @@
    fun:flocks
    fun:flockfile
 }
+{
+   LE: mktemp hashes uninitialised stack bytes for temporary filename entropy
+   Memcheck:Value8
+   fun:mktemp
+}

@@ -1,5 +1,5 @@
 diff --git a/VEX/priv/guest_s390_toIR.c b/VEX/priv/guest_s390_toIR.c
-index 8ad8358..35ae514 100644
+index 8ad8358..abf562e 100644
 --- a/VEX/priv/guest_s390_toIR.c
 +++ b/VEX/priv/guest_s390_toIR.c
 @@ -49,6 +49,7 @@
@@ -334,7 +334,38 @@ index 8ad8358..35ae514 100644
     assign(end, get_gpr_b7(0));
     assign(counter, get_counter_dw0());
     put_counter_dw0(mkU64(0));
-@@ -11877,10 +11955,10 @@ s390_irgen_MVCL(UChar r1, UChar r2)
+@@ -11637,6 +11715,7 @@ s390_irgen_LMG(UChar r1, UChar r3, IRTemp op2addr)
+ {
+    UChar reg;
+    IRTemp addr = newTemp(Ity_I64);
++   IRTemp r4_val = IRTemp_INVALID;
+ 
+    assign(addr, mkexpr(op2addr));
+    reg = r1;
+@@ -11644,11 +11723,21 @@ s390_irgen_LMG(UChar r1, UChar r3, IRTemp op2addr)
+       IRTemp old = addr;
+ 
+       reg %= 16;
+-      put_gpr_dw0(reg, load(Ity_I64, mkexpr(addr)));
++      if (reg == 4) {
++         /* Defer PUT(R4) until all loads finish: on z/OS XPLINK-64 R4 is
++            the stack pointer, so Valgrind's SP-change hook must not fire
++            before LMG %r4,%rN,2048(%r4) finishes loading R5..RN. */
++         r4_val = newTemp(Ity_I64);
++         assign(r4_val, load(Ity_I64, mkexpr(addr)));
++      } else {
++         put_gpr_dw0(reg, load(Ity_I64, mkexpr(addr)));
++      }
+       addr = newTemp(Ity_I64);
+       assign(addr, binop(Iop_Add64, mkexpr(old), mkU64(8)));
+       reg++;
+    } while (reg != (r3 + 1));
++   if (r4_val != IRTemp_INVALID)
++      put_gpr_dw0(4, mkexpr(r4_val));
+ }
+ 
+ static void
+@@ -11877,10 +11966,10 @@ s390_irgen_MVCL(UChar r1, UChar r2)
     IRTemp pad = newTemp(Ity_I8);
     IRTemp single = newTemp(Ity_I8);
  
@@ -347,7 +378,7 @@ index 8ad8358..35ae514 100644
     assign(r2p1, get_gpr_w1(r2 + 1));
     assign(len2, binop(Iop_And32, mkexpr(r2p1), mkU32(0x00ffffff)));
     assign(pad, get_gpr_b4(r2 + 1));
-@@ -11960,10 +12038,10 @@ s390_irgen_MVCLE(UChar r1, UChar r3, IRTemp pad2)
+@@ -11960,10 +12049,10 @@ s390_irgen_MVCLE(UChar r1, UChar r3, IRTemp pad2)
     len3 = newTemp(Ity_I64);
     single = newTemp(Ity_I8);
  
@@ -362,7 +393,7 @@ index 8ad8358..35ae514 100644
  
     // len1 == 0 ?
     s390_cc_thunk_put2(S390_CC_OP_UNSIGNED_COMPARE, len1, len3, False);
-@@ -12008,8 +12086,8 @@ s390_irgen_MVST(UChar r1, UChar r2)
+@@ -12008,8 +12097,8 @@ s390_irgen_MVST(UChar r1, UChar r2)
     IRTemp byte = newTemp(Ity_I8);
     IRTemp counter = newTemp(Ity_I64);
  
@@ -373,7 +404,7 @@ index 8ad8358..35ae514 100644
     assign(counter, get_counter_dw0());
     assign(end, get_gpr_b7(0));
     assign(byte, load(Ity_I8, binop(Iop_Add64, mkexpr(addr2),mkexpr(counter))));
-@@ -13192,6 +13270,31 @@ s390_irgen_CVB(UChar r1, IRTemp op2addr)
+@@ -13192,6 +13281,31 @@ s390_irgen_CVB(UChar r1, IRTemp op2addr)
     put_gpr_w1(r1, s390_call_cvb(load(Ity_I64, mkexpr(op2addr))));
  }
  
@@ -405,7 +436,7 @@ index 8ad8358..35ae514 100644
  static void
  s390_irgen_CVBY(UChar r1, IRTemp op2addr)
  {
-@@ -13616,6 +13719,47 @@ s390_irgen_TRTT(UChar m3, UChar r1, UChar r2)
+@@ -13616,6 +13730,47 @@ s390_irgen_TRTT(UChar m3, UChar r1, UChar r2)
     iterate();
  }
  
@@ -453,7 +484,7 @@ index 8ad8358..35ae514 100644
  static void
  s390_irgen_TR(UChar length, IRTemp start1, IRTemp start2)
  {
-@@ -18274,7 +18418,14 @@ s390_decode_2byte_and_irgen(const UChar *bytes)
+@@ -18274,7 +18429,14 @@ s390_decode_2byte_and_irgen(const UChar *bytes)
  
     switch ((ovl & 0xff00) >> 8) {
     case 0x04: /* SPM */ goto unimplemented;
@@ -468,7 +499,7 @@ index 8ad8358..35ae514 100644
     case 0x06: s390_irgen_BCTR(RR_r1(ovl), RR_r2(ovl));
                goto ok;
     case 0x07: s390_irgen_BCR(RR_r1(ovl), RR_r2(ovl));
-@@ -19417,7 +19568,7 @@ s390_decode_6byte_and_irgen(const UChar *bytes)
+@@ -19417,7 +19579,7 @@ s390_decode_6byte_and_irgen(const UChar *bytes)
                             goto ok;
     case 0xe3000000000dULL: s390_format_RXY(s390_irgen_DSG, ovl);
                             goto ok;
@@ -477,7 +508,7 @@ index 8ad8358..35ae514 100644
     case 0xe3000000000fULL: s390_format_RXY(s390_irgen_LRVG, ovl);
                             goto ok;
     case 0xe30000000012ULL: s390_format_RXY(s390_irgen_LT, ovl);
-@@ -20507,27 +20658,71 @@ s390_decode_6byte_and_irgen(const UChar *bytes)
+@@ -20507,27 +20669,71 @@ s390_decode_6byte_and_irgen(const UChar *bytes)
     case 0xdbULL: /* MVCS */ goto unimplemented;
     case 0xdcULL: s390_format_SSa(s390_irgen_TR, ovl);
                   goto ok;
@@ -551,7 +582,7 @@ index 8ad8358..35ae514 100644
     }
  
     switch (((ovl >> 16) & 0xffff00000000ULL) >> 32) {
-@@ -20794,6 +20989,7 @@ disInstr_S390(IRSB        *irsb_IN,
+@@ -20794,6 +21000,7 @@ disInstr_S390(IRSB        *irsb_IN,
     vassert(guest_arch == VexArchS390X);
  
     /* Set globals (see top of this file) */

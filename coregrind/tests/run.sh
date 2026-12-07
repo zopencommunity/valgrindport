@@ -81,6 +81,15 @@ if [ -x "$LIB/crash" ]; then
   "$MC" "$LIB/crash" > crash.out 2>&1 || true
   check "crash: SIGSEGV report" 'grep -q "Process terminating with default action of signal 11 (SIGSEGV)" crash.out && grep -q "ERROR SUMMARY: 1 errors" crash.out'
 fi
+clang -m64 -fzos-le-char-mode=ascii -D_XOPEN_SOURCE=600 -o granularity "$here/granularity.c" || exit 2
+"$MC" --leak-check=full ./granularity > gran_clean.out 2>&1
+check "granularity: clean" 'grep -q "granularity: clean ok=1" gran_clean.out && grep -q "ERROR SUMMARY: 0 errors" gran_clean.out'
+"$MC" ./granularity underflow > gran_uf.out 2>&1
+check "granularity: underflow" 'grep -q "1 bytes before a block of size 32" gran_uf.out && grep -q "16 bytes before a block of size 32" gran_uf.out && grep -q "ERROR SUMMARY: 2 errors" gran_uf.out'
+"$MC" ./granularity stack > gran_st.out 2>&1
+check "granularity: stack reuse" 'grep -q "Conditional jump or move depends on uninitialised" gran_st.out && grep -q "reuse_uninit_stack" gran_st.out && grep -q "ERROR SUMMARY: 1 errors" gran_st.out'
+"$MC" ./granularity syscall > gran_sc.out 2>&1
+check "granularity: BPX4 params" 'grep -q "Syscall param setsockopt(optval) points to uninitialised" gran_sc.out && grep -q "Syscall param sendmsg(msg.msg_iov\[i\]) points to uninitialised" gran_sc.out && grep -q "ERROR SUMMARY: 2 errors" gran_sc.out'
 if clang -m64 -fzos-le-char-mode=ascii -fPIC -shared -o libimpdll2.so "$here/impdll2.c" \
    && [ -s libimpdll2.x ] \
    && clang -m64 -fzos-le-char-mode=ascii -fPIC -shared -o libimpdll1.so "$here/impdll1.c" libimpdll2.x \

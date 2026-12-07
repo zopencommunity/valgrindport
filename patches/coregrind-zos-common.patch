@@ -8127,7 +8127,7 @@ index 1362cd1..b7587eb 100644
  DEF0(track_stop_client_code,      ThreadId, ULong)
  
 diff --git a/coregrind/m_translate.c b/coregrind/m_translate.c
-index 4f1c287..b78a785 100644
+index 4f1c287..ecd3890 100644
 --- a/coregrind/m_translate.c
 +++ b/coregrind/m_translate.c
 @@ -45,6 +45,9 @@
@@ -8158,7 +8158,7 @@ index 4f1c287..b78a785 100644
 +#        if defined(VGO_zos)
 +         zos_is_xplink = (VG_(zos_entry_of)(curr_IP) != 0);
 +#        endif
-+      }
+       }
 +#     if defined(VGO_zos)
 +      /* Non-XPLINK LE/OS-linkage code uses R4 as a general-purpose scratch
 +         register, not as the XPLINK stack pointer. Skip SP tracking there. */
@@ -8171,7 +8171,7 @@ index 4f1c287..b78a785 100644
 +         }
 +         addStmtToIRSB( bb, st );
 +         continue;
-       }
++      }
 +#     endif
  
        /* t = Get(sp):   curr = t, delta = 0 */
@@ -8243,6 +8243,23 @@ index 4f1c287..b78a785 100644
     /* Set up closure args. */
     closure.tid    = tid;
     closure.nraddr = nraddr;
+@@ -1800,7 +1862,16 @@ Bool VG_(translate) ( ThreadId tid,
+    vta.needs_self_check  = needs_self_check;
+    vta.preamble_function = preamble_fn;
+    vta.traceflags        = verbosity;
++#  if defined(VGO_zos)
++   /* On z/OS, instructions VEX does not decode (PC, BAKR, PR, BSM, TAM,
++      CGXR, ...) are handled cleanly by VG_(zos_system_insn), not SIGILL;
++      only emit VEX's decode diagnostic when verbose (-v) or debugging (-d). */
++   vta.sigill_diag       = VG_(clo_sigill_diag)
++                           && (VG_(clo_verbosity) >= 2
++                               || VG_(debugLog_getLevel)() >= 1);
++#  else
+    vta.sigill_diag       = VG_(clo_sigill_diag);
++#  endif
+    vta.addProfInc        = VG_(clo_profyle_sbs) && kind != T_NoRedir;
+ 
+    /* Set up the dispatch continuation-point info.  If this is a
 diff --git a/coregrind/m_ume/elf.c b/coregrind/m_ume/elf.c
 index 3213874..638d421 100644
 --- a/coregrind/m_ume/elf.c

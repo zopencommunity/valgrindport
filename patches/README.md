@@ -810,6 +810,33 @@ DLCB DLL leak roots, stack-trace object names, `fork()`, ESA/390
   - Covered by `coregrind/tests/granularity.c` (38/38 in `run.sh`,
     58/58 in `zopen_vg_check`; live `curl -I https://example.com` at
     `0 errors from 0 contexts`).
+- **z/OS Program Object embedded DWARF reader (`file.c:line` + inlined
+  frames)**:
+  - Added `coregrind/m_debuginfo/readzos.c` (compiled by
+    `coregrind/build.sh`), which lazily opens `/usr/lib/iewbndd6.so`
+    (Binder Fast Data Access API) via `dlopen()` â zero build-time
+    side-deck dependency, and hides `iewbndd6.so`'s DLCB via
+    `VG_(zos_ignore_dlcb)` so it never pollutes client leak roots or
+    module lookups.
+  - Reads `B_MAP` (`0xC3` class entries) to compute `C_CODE64`'s exact
+    runtime `text_bias` (`DLCB.load_a + (C_CODE64_off - first_class_off)`,
+    `0` for executables and `B_TEXT` size for shared `.so` DLLs), resolves
+    module paths via `LIBPATH` + `realpath()` to canonical `/` HFS paths
+    (so `__iew_fd_startName` never treats basenames as MVS DDNAMEs), and
+    extracts `D_INFO`, `D_LINE`, `D_ABREV`, `D_STR`, `D_RNGES`, `D_RLIST`,
+    `D_LOC`, `D_LOCL`, `D_LSTR`, `D_ADDR`, `D_STR_O`, and `D_TYPES`
+    multi-chunk via `__iew_fd_getD` directly into Valgrind's own
+    `ML_(read_debuginfo_dwarf3)` and `ML_(new_dwarf3_reader)`.
+  - Added 8-byte Binder alignment zero-padding skip between compilation
+    units in `readdwarf.c` and `readdwarf3.c` for multi-CU Program
+    Objects, and lazy `zos_maybe_load_di()` hooks in `debuginfo.c`
+    (with `dlclose`+reload eviction) backed by `VG_(zos_objinfo)` in
+    `syswrap-s390x-zos.c`.
+  - Covered by `coregrind/tests/dwarf_lines.c` and
+    `coregrind/tests/dwarf_dll.c` (40/40 in `run.sh`, 60/60 in
+    `zopen_vg_check`; resolves `file.c:line` in `-g` executables, `-O2 -g`
+    inlined call stacks, `-g` shared DLLs, and multi-CU zopen binaries
+    like `git`'s `zoslib/src/zos-io.cc:902`).
 
 `coregrind/zos-todo.c` names what is left (10 stubs, each a panic
 naming itself: Linux `do_syscall_for_client_WRK`, ELF/PDB debuginfo,

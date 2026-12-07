@@ -72,6 +72,7 @@ m_debuginfo/image.c
 m_debuginfo/minilzo-inl.c
 m_debuginfo/readdwarf.c
 m_debuginfo/readdwarf3.c
+m_debuginfo/readzos.c
 m_debuginfo/storage.c
 m_debuginfo/tinfl.c
 m_debuginfo/tytypes.c

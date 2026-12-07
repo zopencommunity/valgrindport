@@ -90,6 +90,17 @@ check "granularity: underflow" 'grep -q "1 bytes before a block of size 32" gran
 check "granularity: stack reuse" 'grep -q "Conditional jump or move depends on uninitialised" gran_st.out && grep -q "reuse_uninit_stack" gran_st.out && grep -q "ERROR SUMMARY: 1 errors" gran_st.out'
 "$MC" ./granularity syscall > gran_sc.out 2>&1
 check "granularity: BPX4 params" 'grep -q "Syscall param setsockopt(optval) points to uninitialised" gran_sc.out && grep -q "Syscall param sendmsg(msg.msg_iov\[i\]) points to uninitialised" gran_sc.out && grep -q "ERROR SUMMARY: 2 errors" gran_sc.out'
+if clang -m64 -g -fzos-le-char-mode=ascii -fPIC -shared -o libdwarf_dll.so "$here/dwarf_dll.c" \
+   && [ -s libdwarf_dll.x ] \
+   && clang -m64 -O2 -g -fzos-le-char-mode=ascii -o dwarf_lines "$here/dwarf_lines.c" libdwarf_dll.x; then
+  LIBPATH="$T:${LIBPATH:-/usr/lib:/lib}" "$MC" ./dwarf_lines > dwarf_inl.out 2>&1
+  check "dwarf: exe+inline lines" 'grep -q "inline_overflow (dwarf_lines.c:15)" dwarf_inl.out && grep -q "outer_caller (dwarf_lines.c:22)" dwarf_inl.out && grep -q "outer_caller (dwarf_lines.c:20)" dwarf_inl.out && grep -q "main (dwarf_lines.c:33)" dwarf_inl.out'
+  LIBPATH="$T:${LIBPATH:-/usr/lib:/lib}" "$MC" ./dwarf_lines dll > dwarf_dll.out 2>&1
+  check "dwarf: shared DLL lines" 'grep -q "dwarf_dll_bug (dwarf_dll.c:9)" dwarf_dll.out && grep -q "dwarf_dll_bug (dwarf_dll.c:8)" dwarf_dll.out && grep -q "main (dwarf_lines.c:29)" dwarf_dll.out'
+else
+  echo "[DIFFERENT] dwarf: exe+inline lines"
+  echo "[DIFFERENT] dwarf: shared DLL lines"
+fi
 if clang -m64 -fzos-le-char-mode=ascii -fPIC -shared -o libimpdll2.so "$here/impdll2.c" \
    && [ -s libimpdll2.x ] \
    && clang -m64 -fzos-le-char-mode=ascii -fPIC -shared -o libimpdll1.so "$here/impdll1.c" libimpdll2.x \

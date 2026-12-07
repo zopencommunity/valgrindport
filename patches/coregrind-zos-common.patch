@@ -530,7 +530,7 @@ index 485213d..aa40819 100644
     if (regno == 11) { *a = regs->fp; return True; }
  #  elif defined(VGP_mips32_linux) || defined(VGP_nanomips_linux)
 diff --git a/coregrind/m_debuginfo/debuginfo.c b/coregrind/m_debuginfo/debuginfo.c
-index 6f3c281..8a8d8e0 100644
+index 6f3c281..bb6428c 100644
 --- a/coregrind/m_debuginfo/debuginfo.c
 +++ b/coregrind/m_debuginfo/debuginfo.c
 @@ -31,7 +31,9 @@
@@ -580,7 +580,109 @@ index 6f3c281..8a8d8e0 100644
     is_rx_map = seg->hasR && seg->hasX && !seg->hasW;
     is_rw_map = seg->hasR && seg->hasW;
  #  else
-@@ -1892,7 +1894,7 @@ void VG_(di_notify_pdb_debuginfo)( Int fd_obj, Addr avma_obj,
+@@ -1514,10 +1516,101 @@ void VG_(load_di)( DebugInfo *di, Addr a)
+ /* Attempt to load DebugInfo with a text segment containing A,
+    if such a debuginfo hasn't already been loaded.  */
+ 
++#if defined(VGO_zos)
++extern Bool ML_(read_zos_debug_info)( DebugInfo* di, const HChar* name,
++                                      Addr load_a, SizeT load_len );
++
++typedef struct {
++   Addr         load_a;
++   SizeT        load_len;
++   const HChar* name;
++} ZosDiTried;
++static ZosDiTried* zos_di_tried = NULL;
++static UInt        zos_di_tried_used = 0;
++static UInt        zos_di_tried_cap  = 0;
++
++/* Lazily load embedded DWARF debug info for the z/OS Program Object
++   containing code address a (main executable or any live client DLL). */
++static void zos_maybe_load_di ( Addr a )
++{
++   static Bool loading = False;
++   Addr load_a = 0;
++   SizeT load_len = 0;
++   const HChar* name = NULL;
++   UInt i;
++   DebugInfo* di;
++
++   if (loading || a < 0x1000) return;
++   if (!VG_(zos_objinfo)( a, &load_a, &load_len, &name ))
++      return;
++
++   for (i = 0; i < zos_di_tried_used; i++) {
++      if (zos_di_tried[i].load_a == load_a
++          && zos_di_tried[i].load_len == load_len
++          && zos_di_tried[i].name == name)
++         return;
++   }
++
++   loading = True;
++   /* If a previously unloaded DLL sat at the same load_a, evict its entry
++      and discard its stale DebugInfo before loading the new module. */
++   for (i = 0; i < zos_di_tried_used; i++) {
++      if (zos_di_tried[i].load_a == load_a) {
++         DebugInfo** pp = &debugInfo_list;
++         while (*pp) {
++            DebugInfo* cur = *pp;
++            if (cur->text_present
++                && cur->text_avma >= load_a
++                && cur->text_avma < load_a + zos_di_tried[i].load_len) {
++               *pp = cur->next;
++               free_DebugInfo( cur );
++               caches__invalidate();
++            } else {
++               pp = &cur->next;
++            }
++         }
++         zos_di_tried[i].load_len = load_len;
++         zos_di_tried[i].name     = name;
++         break;
++      }
++   }
++   if (i == zos_di_tried_used) {
++      if (zos_di_tried_used == zos_di_tried_cap) {
++         UInt ncap = zos_di_tried_cap ? zos_di_tried_cap * 2 : 32;
++         zos_di_tried = ML_(dinfo_realloc)( "di.zos.tried", zos_di_tried,
++                                            ncap * sizeof(*zos_di_tried) );
++         zos_di_tried_cap = ncap;
++      }
++      zos_di_tried[zos_di_tried_used].load_a   = load_a;
++      zos_di_tried[zos_di_tried_used].load_len = load_len;
++      zos_di_tried[zos_di_tried_used].name     = name;
++      zos_di_tried_used++;
++   }
++
++   di = alloc_DebugInfo( name );
++   if (ML_(read_zos_debug_info)( di, name, load_a, load_len )) {
++      caches__invalidate();
++      ML_(canonicaliseTables)( di );
++      /* Valid from epoch 1 so ExeContexts recorded before lazy load resolve. */
++      di->first_epoch = (DiEpoch){ 1 };
++      di->last_epoch  = DiEpoch_INVALID();
++      di->have_dinfo  = True;
++      di->next        = debugInfo_list;
++      debugInfo_list  = di;
++   } else {
++      free_DebugInfo( di );
++   }
++   loading = False;
++}
++#endif
++
+ void VG_(addr_load_di)( Addr a )
+ {
+    DebugInfo *di;
+ 
++#  if defined(VGO_zos)
++   zos_maybe_load_di(a);
++#  endif
+    di = VG_(find_DebugInfo)(VG_(current_DiEpoch)(), a);
+    if (di != NULL)
+       VG_(di_load_di)(di);
+@@ -1892,7 +1985,7 @@ void VG_(di_notify_pdb_debuginfo)( Int fd_obj, Addr avma_obj,
     if (pdbname) ML_(dinfo_free)(pdbname);
  }
  
@@ -589,7 +691,17 @@ index 6f3c281..8a8d8e0 100644
  
  #if defined(VGO_darwin) && DARWIN_VERS >= DARWIN_11_00
  // Special version of VG_(di_notify_mmap) specifically to read debug info from the DYLD Shared Cache (DSC)
-@@ -2310,6 +2312,114 @@ static void sym_name_cache__invalidate ( void ) {
+@@ -2235,6 +2328,9 @@ static void search_all_loctabs ( DiEpoch ep, Addr ptr,
+ {
+    Word       lno;
+    DebugInfo* di;
++#  if defined(VGO_zos)
++   zos_maybe_load_di(ptr);
++#  endif
+    for (di = debugInfo_list; di != NULL; di = di->next) {
+       if (!is_DI_valid_for_epoch(di, ep))
+          continue;
+@@ -2310,6 +2406,114 @@ static void sym_name_cache__invalidate ( void ) {
     Also, the returned string is owned by "somebody else". Callers must
     not free it or modify it. */
  static
@@ -704,7 +816,7 @@ index 6f3c281..8a8d8e0 100644
  Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
                      Bool do_below_main_renaming,
                      DiEpoch ep, Addr a, const HChar** buf,
-@@ -2336,9 +2446,17 @@ Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
+@@ -2336,9 +2540,17 @@ Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
        se->sym_epoch = ep;
        se->sym_avma = a;
        se->isText = findText;
@@ -724,7 +836,7 @@ index 6f3c281..8a8d8e0 100644
           vg_assert(di->symtab[sno].pri_name);
           se->sym_name = di->symtab[sno].pri_name;
           se->offset = a - di->symtab[sno].avmas.main;
-@@ -2562,7 +2680,7 @@ Vg_FnNameKind VG_(get_fnname_kind) ( const HChar* name )
+@@ -2562,7 +2774,7 @@ Vg_FnNameKind VG_(get_fnname_kind) ( const HChar* name )
        return Vg_FnNameMain;
  
     } else if (
@@ -733,7 +845,7 @@ index 6f3c281..8a8d8e0 100644
         VG_STREQ("__libc_start_main",  name) ||  // glibc glibness
         VG_STREQ("__libc_start_call_main",  name) ||  // glibc glibness
         VG_STREQN(18, "__libc_start_main.", name) || // gcc optimization
-@@ -2659,6 +2777,13 @@ Bool VG_(get_objname) ( DiEpoch ep, Addr a, const HChar** objname )
+@@ -2659,6 +2871,13 @@ Bool VG_(get_objname) ( DiEpoch ep, Addr a, const HChar** objname )
        *objname = filename;
        return True;
     }
@@ -747,6 +859,16 @@ index 6f3c281..8a8d8e0 100644
     return False;
  }
  
+@@ -2669,6 +2888,9 @@ DebugInfo* VG_(find_DebugInfo) ( DiEpoch ep, Addr a )
+    static UWord n_search = 0;
+    DebugInfo* di;
+    n_search++;
++#  if defined(VGO_zos)
++   zos_maybe_load_di(a);
++#  endif
+    for (di = debugInfo_list; di != NULL; di = di->next) {
+       if (!is_DI_valid_for_epoch(di, ep))
+          continue;
 diff --git a/coregrind/m_debuginfo/priv_readpdb.h b/coregrind/m_debuginfo/priv_readpdb.h
 index 49f2429..c5476e2 100644
 --- a/coregrind/m_debuginfo/priv_readpdb.h
@@ -770,7 +892,7 @@ index 49f2429..c5476e2 100644
  /*--------------------------------------------------------------------*/
  /*--- end                                                          ---*/
 diff --git a/coregrind/m_debuginfo/readdwarf.c b/coregrind/m_debuginfo/readdwarf.c
-index 3b5c6be..796e7c1 100644
+index 3b5c6be..7df9529 100644
 --- a/coregrind/m_debuginfo/readdwarf.c
 +++ b/coregrind/m_debuginfo/readdwarf.c
 @@ -27,7 +27,7 @@
@@ -782,7 +904,38 @@ index 3b5c6be..796e7c1 100644
  
  #include "pub_core_basics.h"
  #include "pub_core_debuginfo.h"
-@@ -2054,7 +2054,7 @@ void ML_(read_debuginfo_dwarf1) (
+@@ -1385,6 +1385,30 @@ void ML_(read_debuginfo_dwarf3)
+          ML_(cur_cmpLT)(block_img, ML_(cur_plus)(end1_img, -(DiOffT)4));
+          block_img = ML_(cur_plus)(block_img, blklen + blklen_len) ) {
+ 
++#     if defined(VGO_zos)
++      /* z/OS Binder aligns each object's D_INFO element to an 8-byte
++         boundary, leaving 1..7 (or 4-byte zero) padding bytes between CUs. */
++      {
++         DiOffT off = ML_(cur_minus)( block_img,
++                                      ML_(cur_from_sli)(escn_debug_info) );
++         DiOffT a8  = (off + 7) & ~(DiOffT)7;
++         if (a8 > off && a8 <= escn_debug_info.szB) {
++            Bool allz = True;
++            DiOffT k;
++            for (k = 0; k < a8 - off; k++)
++               if (ML_(cur_read_UChar)( ML_(cur_plus)(block_img, k) ) != 0)
++                  { allz = False; break; }
++            if (allz)
++               block_img = ML_(cur_plus)( block_img, a8 - off );
++         }
++         while (!ML_(cur_cmpGT)( ML_(cur_plus)(block_img, 4), end1_img )
++                && ML_(cur_read_UInt)( block_img ) == 0)
++            block_img = ML_(cur_plus)( block_img, 4 );
++         if (!ML_(cur_cmpLT)( block_img, ML_(cur_plus)(end1_img, -(DiOffT)4) ))
++            break;
++      }
++#     endif
++
+       /* Read the compilation unit header in .debug_info section - See
+          p 70 */
+       /* This block length */
+@@ -2054,7 +2078,7 @@ void ML_(read_debuginfo_dwarf1) (
  #  define FP_REG         6
  #  define SP_REG         7
  #  define RA_REG_DEFAULT 16
@@ -791,7 +944,7 @@ index 3b5c6be..796e7c1 100644
  #  define FP_REG         11    // sometimes s390 has a frame pointer in r11
  #  define SP_REG         15    // stack is always r15
  #  define RA_REG_DEFAULT 14    // the return address is in r14
-@@ -2086,7 +2086,7 @@ void ML_(read_debuginfo_dwarf1) (
+@@ -2086,7 +2110,7 @@ void ML_(read_debuginfo_dwarf1) (
  # define N_CFI_REGS 320
  #elif defined(VGP_arm64_linux) || defined(VGP_arm64_freebsd)
  # define N_CFI_REGS 128
@@ -800,7 +953,7 @@ index 3b5c6be..796e7c1 100644
  # define N_CFI_REGS 66
  #elif defined(VGP_riscv64_linux)
  # define N_CFI_REGS 128
-@@ -2366,7 +2366,7 @@ static Bool summarise_context(/*OUT*/Addr* base,
+@@ -2366,7 +2390,7 @@ static Bool summarise_context(/*OUT*/Addr* base,
     *len = 0;
     VG_(bzero_inline)(si_m, sizeof(*si_m));
  
@@ -809,7 +962,7 @@ index 3b5c6be..796e7c1 100644
     #define is_s390x_linux True
  #  else
     #define is_s390x_linux False
-@@ -4664,7 +4664,7 @@ void ML_(read_callframe_info_dwarf3)
+@@ -4664,7 +4688,7 @@ void ML_(read_callframe_info_dwarf3)
      return;
  }
  
@@ -819,7 +972,7 @@ index 3b5c6be..796e7c1 100644
  /*--------------------------------------------------------------------*/
  /*--- end                                                          ---*/
 diff --git a/coregrind/m_debuginfo/readdwarf3.c b/coregrind/m_debuginfo/readdwarf3.c
-index b67e41b..6e5d5f4 100644
+index b67e41b..7310dc7 100644
 --- a/coregrind/m_debuginfo/readdwarf3.c
 +++ b/coregrind/m_debuginfo/readdwarf3.c
 @@ -35,7 +35,7 @@
@@ -831,7 +984,35 @@ index b67e41b..6e5d5f4 100644
  
  /* REFERENCE (without which this code will not make much sense):
  
-@@ -6328,7 +6328,7 @@ ML_(new_dwarf3_reader) (
+@@ -5643,6 +5643,27 @@ void new_dwarf3_reader_wrk (
+             CU header can be smaller than 11 bytes, so I don't think
+             there's any harm possible through the test -- it just adds
+             robustness. */
++#        if defined(VGO_zos)
++         /* z/OS Binder aligns each object's D_INFO element to an 8-byte
++            boundary, leaving zero-padding bytes between CUs. */
++         {
++            ULong off = get_position_of_Cursor( &info );
++            ULong a8  = (off + 7) & ~(ULong)7;
++            Word  rem = get_remaining_length_Cursor( &info );
++            if (a8 > off && (Word)(a8 - off) <= rem) {
++               Bool allz = True;
++               ULong k;
++               for (k = 0; k < a8 - off; k++)
++                  if (ML_(img_get_UChar)( info.sli.img, info.sli_next + k ) != 0)
++                     { allz = False; break; }
++               if (allz)
++                  advance_position_of_Cursor( &info, a8 - off );
++            }
++            while (get_remaining_length_Cursor( &info ) >= 4
++                   && ML_(img_get_UInt)( info.sli.img, info.sli_next ) == 0)
++               advance_position_of_Cursor( &info, 4 );
++         }
++#        endif
+          Word avail = get_remaining_length_Cursor( &info );
+          if (avail < 11) {
+             if (avail > 0)
+@@ -6328,7 +6349,7 @@ ML_(new_dwarf3_reader) (
     TRACE_SYMTAB("\n");
  #endif
  
@@ -920,6 +1101,469 @@ index 9e29fef..49d6cd5 100644
  
  /*--------------------------------------------------------------------*/
  /*--- end                                                          ---*/
+diff --git a/coregrind/m_debuginfo/readzos.c b/coregrind/m_debuginfo/readzos.c
+new file mode 100644
+index 0000000..d2604c1
+--- /dev/null
++++ b/coregrind/m_debuginfo/readzos.c
+@@ -0,0 +1,457 @@
++/*--------------------------------------------------------------------*/
++/*--- Reading DWARF debug info from z/OS Program Objects (GOFF).   ---*/
++/*---                                                    readzos.c ---*/
++/*--------------------------------------------------------------------*/
++
++/*
++   This file is part of Valgrind, a dynamic binary instrumentation
++   framework.
++
++   This program is free software; you can redistribute it and/or
++   modify it under the terms of the GNU General Public License as
++   published by the Free Software Foundation; either version 3 of the
++   License, or (at your option) any later version.
++
++   The GNU General Public License is contained in the file COPYING.
++*/
++
++#if defined(VGO_zos)
++
++#include "pub_core_basics.h"
++#include "pub_core_vki.h"
++#include "pub_core_debuginfo.h"
++#include "pub_core_debuglog.h"
++#include "pub_core_libcbase.h"
++#include "pub_core_libcassert.h"
++#include "pub_core_libcproc.h"
++#include "pub_core_options.h"
++#include "pub_core_syswrap.h"
++
++#include "priv_misc.h"
++#include "priv_image.h"
++#include "priv_d3basics.h"
++#include "priv_tytypes.h"
++#include "priv_storage.h"
++#include "priv_readdwarf.h"
++#include "priv_readdwarf3.h"
++
++#include <dlfcn.h>
++#include <stdlib.h>
++#include <unistd.h>
++#include <sys/stat.h>
++
++/* z/OS Binder Fast Data Access API (/usr/lib/iewbndd6.so), loaded lazily
++   via dlopen so Valgrind has no build-time side-deck dependency and degrades
++   gracefully if iewbndd6.so is unavailable. */
++
++#define IEW_RELEASE_V1R9  0x41090000
++#define IEW_RSN_MORE_DATA 0x10800001U
++#define IEW_RSN_EOD       0x10800002U
++
++typedef void* (*iew_fd_open_fn)( Int release, UInt* ret, UInt* rsn );
++typedef Int   (*iew_fd_startName_fn)( void* ctx, const char* path,
++                                      const char* member );
++typedef Int   (*iew_fd_getD_fn)( void* ctx, const char* cls, const char* sect,
++                                 Long* reloc, void** buf );
++typedef void* (*iew_fd_end_fn)( void* ctx, UInt* ret, UInt* rsn );
++typedef UInt  (*iew_fd_code_fn)( void* ctx );
++
++static Int                 iew_state = 0; /* 0=unloaded, 1=ready, -1=failed */
++static iew_fd_open_fn      p_iew_open;
++static iew_fd_startName_fn p_iew_startName;
++static iew_fd_getD_fn      p_iew_getD;
++static iew_fd_end_fn       p_iew_end;
++static iew_fd_code_fn      p_iew_ret;
++static iew_fd_code_fn      p_iew_rsn;
++
++static Bool ensure_iew_loaded ( void )
++{
++   static const UChar dllhadll[8]
++      = { 0xC4, 0xD3, 0xD3, 0xC8, 0xC1, 0xC4, 0xD3, 0xD3 };
++   void* h;
++   if (iew_state != 0)
++      return iew_state > 0;
++   h = dlopen( "/usr/lib/iewbndd6.so", RTLD_LAZY );
++   if (!h) {
++      VG_(debugLog)(1, "readzos", "dlopen(/usr/lib/iewbndd6.so) failed\n");
++      iew_state = -1;
++      return False;
++   }
++   /* Hide iewbndd6.so's DLCB from client leak-root and objinfo walks. */
++   if (VG_(memcmp)( h, dllhadll, 8 ) == 0)
++      VG_(zos_ignore_dlcb)( (Addr)((const ULong*)h)[1] );
++
++   p_iew_open      = (iew_fd_open_fn)dlsym( h, "__iew_fd_open" );
++   p_iew_startName = (iew_fd_startName_fn)dlsym( h, "__iew_fd_startName" );
++   p_iew_getD      = (iew_fd_getD_fn)dlsym( h, "__iew_fd_getD" );
++   p_iew_end       = (iew_fd_end_fn)dlsym( h, "__iew_fd_end" );
++   p_iew_ret       = (iew_fd_code_fn)dlsym( h, "__iew_fd_get_return_code" );
++   p_iew_rsn       = (iew_fd_code_fn)dlsym( h, "__iew_fd_get_reason_code" );
++   if (!p_iew_open || !p_iew_startName || !p_iew_getD
++       || !p_iew_end || !p_iew_ret || !p_iew_rsn) {
++      VG_(debugLog)(1, "readzos", "missing __iew_fd_* symbols in iewbndd6.so\n");
++      iew_state = -1;
++      return False;
++   }
++   iew_state = 1;
++   return True;
++}
++
++static void ascii_to_ebcdic ( const HChar* src, HChar* dst, SizeT cap )
++{
++   SizeT n = VG_(strlen)(src);
++   if (n >= cap) n = cap - 1;
++   VG_(memcpy)( dst, src, n );
++   dst[n] = '\0';
++   if (n > 0) __atoe_l( dst, n );
++}
++
++static Bool is_readable_file ( const HChar* path )
++{
++   struct stat st;
++   return path && path[0] != '\0'
++          && access( path, R_OK ) == 0
++          && stat( path, &st ) == 0
++          && !S_ISDIR(st.st_mode);
++}
++
++/* Resolve a module name from a z/OS DLCB to an absolute readable HFS path.
++   __iew_fd_startName treats strings not starting with '/' as MVS DDNAMEs,
++   so we always canonicalise to an absolute path starting with '/'. */
++static Bool to_abs_readable ( const HChar* cand, HChar* out, SizeT cap )
++{
++   HChar rp[1024];
++   if (!is_readable_file(cand))
++      return False;
++   if (realpath( cand, rp ) != NULL && rp[0] == '/' && VG_(strlen)(rp) < cap) {
++      VG_(strcpy)( out, rp );
++      return True;
++   }
++   if (cand[0] == '/' && VG_(strlen)(cand) < cap) {
++      VG_(strcpy)( out, cand );
++      return True;
++   }
++   return False;
++}
++
++static Bool resolve_zos_path ( const HChar* name, HChar* out, SizeT cap )
++{
++   const HChar* lp;
++   HChar cand[512];
++   if (!name || !name[0]) return False;
++   if (to_abs_readable( name, out, cap ))
++      return True;
++   if (VG_(strchr)(name, '/'))
++      return False;
++
++   lp = VG_(getenv)("LIBPATH");
++   if (lp && lp[0]) {
++      const HChar* p = lp;
++      while (*p) {
++         const HChar* col = VG_(strchr)(p, ':');
++         SizeT dlen = col ? (SizeT)(col - p) : VG_(strlen)(p);
++         SizeT nlen = VG_(strlen)(name);
++         if (dlen > 0 && dlen + 1 + nlen < sizeof(cand)) {
++            VG_(memcpy)( cand, p, dlen );
++            cand[dlen] = '/';
++            VG_(memcpy)( cand + dlen + 1, name, nlen + 1 );
++            if (to_abs_readable( cand, out, cap ))
++               return True;
++         }
++         if (!col) break;
++         p = col + 1;
++      }
++   }
++   {
++      static const HChar* const fallbacks[] = { "/usr/lib", "/lib", NULL };
++      Int i;
++      for (i = 0; fallbacks[i]; i++) {
++         SizeT dlen = VG_(strlen)(fallbacks[i]);
++         SizeT nlen = VG_(strlen)(name);
++         if (dlen + 1 + nlen < sizeof(cand)) {
++            VG_(memcpy)( cand, fallbacks[i], dlen );
++            cand[dlen] = '/';
++            VG_(memcpy)( cand + dlen + 1, name, nlen + 1 );
++            if (to_abs_readable( cand, out, cap ))
++               return True;
++         }
++      }
++   }
++   return False;
++}
++
++/* Read all bytes of a Program Object class (e.g. "D_INFO", "D_LINE") into a
++   newly allocated dinfo buffer. Returns True if at least 1 byte was read. */
++static Bool read_po_class ( void* ctx, const HChar* cls_ascii,
++                            UChar** buf_out, SizeT* len_out )
++{
++   HChar ecls[32];
++   UChar* data = NULL;
++   SizeT used = 0, cap = 0;
++   void* chunk = NULL;
++   Long reloc = 0;
++   Int iter;
++
++   *buf_out = NULL;
++   *len_out = 0;
++   ascii_to_ebcdic( cls_ascii, ecls, sizeof(ecls) );
++
++   for (iter = 0; iter < 32768; iter++) {
++      Int cnt = p_iew_getD( ctx, ecls, "", &reloc, &chunk );
++      UInt ret = p_iew_ret(ctx);
++      UInt rsn = p_iew_rsn(ctx);
++      if (cnt <= 0 || !chunk) break;
++      if (used + (SizeT)cnt > (128UL << 20)) {
++         /* Sanity cap: 128 MB per debug section */
++         if (data) ML_(dinfo_free)(data);
++         return False;
++      }
++      if (used + (SizeT)cnt > cap) {
++         SizeT ncap = cap ? cap * 2 : 16384;
++         while (ncap < used + (SizeT)cnt) ncap *= 2;
++         data = ML_(dinfo_realloc)( "di.readzos.cls", data, ncap );
++         cap = ncap;
++      }
++      VG_(memcpy)( data + used, chunk, (SizeT)cnt );
++      used += (SizeT)cnt;
++      if (ret == 4 && rsn == IEW_RSN_MORE_DATA)
++         continue;
++      break;
++   }
++   if (used == 0) {
++      if (data) ML_(dinfo_free)(data);
++      return False;
++   }
++   *buf_out = data;
++   *len_out = used;
++   return True;
++}
++
++/* Read B_MAP to find the offset of class C_CODE64 relative to the start of
++   the loaded text segment (0 for executables; >0 for shared DLLs where B_TEXT
++   precedes C_CODE64). */
++static Bool find_code64_offset ( void* ctx,
++                                 SizeT* delta_out, SizeT* qty_out )
++{
++   HChar ebmap[16];
++   void* chunk = NULL;
++   Long reloc = 0;
++   Bool have_first = False, have_c64 = False;
++   UInt first_off = 0, c64_off = 0, c64_qty = 0;
++   Int iter;
++
++   *delta_out = 0;
++   *qty_out   = 0;
++   ascii_to_ebcdic( "B_MAP", ebmap, sizeof(ebmap) );
++
++   for (iter = 0; iter < 4096; iter++) {
++      Int cnt = p_iew_getD( ctx, ebmap, "", &reloc, &chunk );
++      UInt ret = p_iew_ret(ctx);
++      UInt rsn = p_iew_rsn(ctx);
++      const UChar* p = (const UChar*)chunk;
++      Int i;
++      if (cnt <= 0 || !p) break;
++      for (i = 0; i < cnt; i++, p += 32) {
++         /* _IEWMapListEntry: +4 type (0xC3 = EBCDIC 'C' = class),
++            +6 name_chars, +8 ptr32 name_ptr, +12 offset, +16 quantity */
++         if (p[4] == 0xC3) {
++            UShort nch  = *(const UShort*)(p + 6);
++            UInt   nptr = *(const UInt*)(p + 8);
++            UInt   off  = *(const UInt*)(p + 12);
++            UInt   qty  = *(const UInt*)(p + 16);
++            HChar  nm[32];
++            if (!have_first) {
++               first_off  = off;
++               have_first = True;
++            }
++            if (nptr && nch > 0 && nch < sizeof(nm)) {
++               VG_(memcpy)( nm, (const void*)(Addr)nptr, nch );
++               nm[nch] = '\0';
++               __etoa_l( nm, nch );
++               if (VG_(strcmp)( nm, "C_CODE64" ) == 0) {
++                  c64_off  = off;
++                  c64_qty  = qty;
++                  have_c64 = True;
++                  break;
++               }
++            }
++         }
++      }
++      if (have_c64) break;
++      if (ret == 4 && rsn == IEW_RSN_MORE_DATA)
++         continue;
++      break;
++   }
++   if (!have_c64 || !have_first || c64_off < first_off)
++      return False;
++   *delta_out = (SizeT)(c64_off - first_off);
++   *qty_out   = (SizeT)c64_qty;
++   return True;
++}
++
++typedef struct {
++   UChar*   buf;
++   SizeT    len;
++   DiImage* img;
++   DiSlice  sli;
++} ZosSec;
++
++static void load_zos_sec ( void* ctx, const HChar* cls, const HChar* path,
++                           ZosSec* s )
++{
++   s->buf = NULL;
++   s->len = 0;
++   s->img = NULL;
++   s->sli = DiSlice_INVALID;
++   if (read_po_class( ctx, cls, &s->buf, &s->len )) {
++      s->img = ML_(img_from_memory)( (Addr)s->buf, s->len, path );
++      if (s->img)
++         s->sli = ML_(sli_from_img)( s->img );
++   }
++}
++
++static void free_zos_sec ( ZosSec* s )
++{
++   if (s->img) ML_(img_done)( s->img );
++   if (s->buf) ML_(dinfo_free)( s->buf );
++   s->img = NULL;
++   s->buf = NULL;
++   s->len = 0;
++   s->sli = DiSlice_INVALID;
++}
++
++/* Read embedded DWARF debug info from a z/OS Program Object into di.
++   Returns True if line-number or inline info was acquired. */
++Bool ML_(read_zos_debug_info) ( DebugInfo* di, const HChar* name,
++                                Addr load_a, SizeT load_len )
++{
++   HChar path[512];
++   HChar epath[512];
++   UInt  ret = 0, rsn = 0;
++   void* ctx;
++   SizeT c64_delta = 0, c64_qty = 0;
++   Addr  text_base;
++   SizeT text_size;
++   ZosSec s_info, s_line, s_abbv, s_str, s_types;
++   ZosSec s_ranges, s_rnglists, s_loclists, s_loc;
++   ZosSec s_line_str, s_addr, s_str_off;
++   Bool ok = False;
++
++   if (!resolve_zos_path( name, path, sizeof(path) ))
++      return False;
++   if (!ensure_iew_loaded())
++      return False;
++
++   ctx = p_iew_open( IEW_RELEASE_V1R9, &ret, &rsn );
++   if (!ctx) return False;
++
++   ascii_to_ebcdic( path, epath, sizeof(epath) );
++   if (p_iew_startName( ctx, epath, "" ) != 0) {
++      p_iew_end( ctx, &ret, &rsn );
++      return False;
++   }
++
++   /* Fast bail-out if the Program Object has no D_LINE or D_INFO. */
++   load_zos_sec( ctx, "D_LINE",  path, &s_line );
++   load_zos_sec( ctx, "D_INFO",  path, &s_info );
++   load_zos_sec( ctx, "D_ABREV", path, &s_abbv );
++   if (!ML_(sli_is_valid)(s_line.sli)
++       || !ML_(sli_is_valid)(s_info.sli)
++       || !ML_(sli_is_valid)(s_abbv.sli)) {
++      free_zos_sec( &s_line );
++      free_zos_sec( &s_info );
++      free_zos_sec( &s_abbv );
++      p_iew_end( ctx, &ret, &rsn );
++      return False;
++   }
++
++   (void)find_code64_offset( ctx, &c64_delta, &c64_qty );
++   load_zos_sec( ctx, "D_STR",   path, &s_str );
++   load_zos_sec( ctx, "D_TYPES", path, &s_types );
++   load_zos_sec( ctx, "D_RNGES", path, &s_ranges );
++   load_zos_sec( ctx, "D_RLIST", path, &s_rnglists );
++   load_zos_sec( ctx, "D_LOCL",  path, &s_loclists );
++   load_zos_sec( ctx, "D_LOC",   path, &s_loc );
++   load_zos_sec( ctx, "D_LSTR",  path, &s_line_str );
++   load_zos_sec( ctx, "D_ADDR",  path, &s_addr );
++   load_zos_sec( ctx, "D_STR_O", path, &s_str_off );
++
++   p_iew_end( ctx, &ret, &rsn );
++
++   if (c64_delta >= load_len)
++      c64_delta = 0;
++   text_base = load_a + c64_delta;
++   text_size = load_len - c64_delta;
++   if (c64_qty > text_size)
++      text_size = c64_qty;
++
++   if (di->fsm.filename)
++      ML_(dinfo_free)( di->fsm.filename );
++   di->fsm.filename    = ML_(dinfo_strdup)( "di.readzos.fn", path );
++   di->text_present    = True;
++   di->text_avma       = text_base;
++   di->text_svma       = 0;
++   di->text_size       = text_size;
++   di->text_bias       = (PtrdiffT)text_base;
++   di->text_debug_svma = 0;
++   di->text_debug_bias = (PtrdiffT)text_base;
++   {
++      DebugInfoMapping map;
++      VG_(memset)( &map, 0, sizeof(map) );
++      map.avma = text_base;
++      map.size = text_size;
++      map.foff = 0;
++      map.rx   = True;
++      VG_(addToXA)( di->fsm.maps, &map );
++      di->fsm.have_rx_map = True;
++   }
++
++   VG_(debugLog)(1, "readzos",
++                 "loading DWARF from %s: load=0x%lx c64_off=0x%lx "
++                 "text=0x%lx..0x%lx (D_INFO=%lu D_LINE=%lu D_ABREV=%lu D_STR=%lu)\n",
++                 path, load_a, c64_delta, text_base, text_base + text_size,
++                 s_info.len, s_line.len, s_abbv.len, s_str.len);
++
++   ML_(read_debuginfo_dwarf3)( di,
++                               s_info.sli,
++                               s_types.sli,
++                               s_abbv.sli,
++                               s_line.sli,
++                               s_str.sli,
++                               DiSlice_INVALID,
++                               s_line_str.sli );
++
++   if (VG_(clo_read_var_info) || VG_(clo_read_inline_info)) {
++      ML_(new_dwarf3_reader)( di,
++                              s_info.sli,     s_types.sli,
++                              s_abbv.sli,     s_line.sli,
++                              s_str.sli,      s_ranges.sli,
++                              s_rnglists.sli, s_loclists.sli,
++                              s_loc.sli,      DiSlice_INVALID,
++                              DiSlice_INVALID, DiSlice_INVALID,
++                              DiSlice_INVALID, s_line_str.sli,
++                              s_addr.sli,     s_str_off.sli );
++   }
++
++   ok = (di->loctab_used > 0 || di->inltab_used > 0);
++   VG_(debugLog)(1, "readzos",
++                 "loaded %s: loctab=%u inltab=%u\n",
++                 path, di->loctab_used, di->inltab_used);
++
++   free_zos_sec( &s_info );
++   free_zos_sec( &s_line );
++   free_zos_sec( &s_abbv );
++   free_zos_sec( &s_str );
++   free_zos_sec( &s_types );
++   free_zos_sec( &s_ranges );
++   free_zos_sec( &s_rnglists );
++   free_zos_sec( &s_loclists );
++   free_zos_sec( &s_loc );
++   free_zos_sec( &s_line_str );
++   free_zos_sec( &s_addr );
++   free_zos_sec( &s_str_off );
++
++   return ok;
++}
++
++#endif /* defined(VGO_zos) */
 diff --git a/coregrind/m_debuginfo/storage.c b/coregrind/m_debuginfo/storage.c
 index baaa608..6cf4070 100644
 --- a/coregrind/m_debuginfo/storage.c
@@ -5132,10 +5776,10 @@ index 0000000..54fdf70
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..add9fc2
+index 0000000..d03b093
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,2144 @@
+@@ -0,0 +1,2167 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -5651,6 +6295,7 @@ index 0000000..add9fc2
 +static ZosRootArea* root_areas;
 +static UInt n_root_areas, cap_root_areas;
 +static Addr client_dlcb;         /* client's LE DLCB (head of client DLLs) */
++static Addr ignored_dlcb;        /* Valgrind-internal DLCB (e.g. iewbndd6.so) */
 +typedef struct { ULong key; Addr value; } ZosTsdEntry;   /* (z/OS's pthread_key_t: 8 bytes, in R1) */
 +static ZosTsdEntry* tsd_values;
 +static UInt n_tsd_values, cap_tsd_values;
@@ -5674,6 +6319,11 @@ index 0000000..add9fc2
 +void VG_(zos_set_client_dlcb) ( Addr dlcb )
 +{
 +   client_dlcb = dlcb;
++}
++
++void VG_(zos_ignore_dlcb) ( Addr dlcb )
++{
++   ignored_dlcb = dlcb;
 +}
 +
 +/* LE 64-bit DLCB (eyecatcher "DLCB" = 0xC4D3C3C2 at b[19]>>32):
@@ -5790,7 +6440,8 @@ index 0000000..add9fc2
 +         Addr wsa;
 +         SizeT len;
 +         if (!zos_dlcb_valid( cur_a, &b )) break;
-+         if (VG_(zos_dlcb_wsa)( cur_a, &wsa, &len )) {
++         if (cur_a != ignored_dlcb
++             && VG_(zos_dlcb_wsa)( cur_a, &wsa, &len )) {
 +            UInt j;
 +            Bool dup = False;
 +            for (j = 0; j < n; j++)
@@ -5892,13 +6543,14 @@ index 0000000..add9fc2
 +}
 +
 +/* Walk LE's live DLCB chain so dlclose/reload changes are always seen
-+   immediately (no stale cached ranges), and return a permanently
-+   interned ASCII module name. */
-+const HChar* VG_(zos_objname) ( Addr a )
++   immediately (no stale cached ranges), returning the module's load base,
++   length, and permanently interned ASCII name. */
++Bool VG_(zos_objinfo) ( Addr a, Addr* load_a_out, SizeT* load_len_out,
++                        const HChar** name_out )
 +{
 +   Addr cur_a = client_dlcb;
 +   UInt steps = 0;
-+   if (!cur_a) return NULL;
++   if (!cur_a) return False;
 +   if (a & 1) a &= ~1UL;
 +   else if ((a >> 32) == 0 && (a & 0x80000000UL)) a &= 0x7FFFFFFFUL;
 +
@@ -5907,6 +6559,10 @@ index 0000000..add9fc2
 +      Addr load_a;
 +      SizeT load_len;
 +      if (!zos_dlcb_valid( cur_a, &b )) break;
++      if (cur_a == ignored_dlcb) {
++         cur_a = (Addr)b[0];
++         continue;
++      }
 +      load_a   = (Addr)b[2];
 +      load_len = (SizeT)(UInt)(b[4] >> 32);
 +      if (load_a && load_len && load_len < (1UL << 30)
@@ -5925,13 +6581,24 @@ index 0000000..add9fc2
 +               tmp[i] = is_asc ? (HChar)raw[i] : zos_cp1047_to_ascii( raw[i] );
 +            while (nlen > 0 && tmp[nlen - 1] == ' ') nlen--;
 +            tmp[nlen] = '\0';
-+            if (nlen > 0) return intern_objname( tmp );
++            if (nlen > 0) {
++               if (load_a_out)   *load_a_out   = load_a;
++               if (load_len_out) *load_len_out = load_len;
++               if (name_out)     *name_out     = intern_objname( tmp );
++               return True;
++            }
 +         }
-+         return NULL;
++         return False;
 +      }
 +      cur_a = (Addr)b[0];
 +   }
-+   return NULL;
++   return False;
++}
++
++const HChar* VG_(zos_objname) ( Addr a )
++{
++   const HChar* nm = NULL;
++   return VG_(zos_objinfo)( a, NULL, NULL, &nm ) ? nm : NULL;
 +}
 +
 +static void find_stubs ( void )
@@ -7981,10 +8648,10 @@ index f8a5c3a..a0fee4e 100644
  
  /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_syswrap.h b/coregrind/pub_core_syswrap.h
-index 0b6fa5d..bcd24e4 100644
+index 0b6fa5d..f25d42b 100644
 --- a/coregrind/pub_core_syswrap.h
 +++ b/coregrind/pub_core_syswrap.h
-@@ -111,6 +111,36 @@ extern void fd_before_pp_Error (const Error*);
+@@ -111,6 +111,41 @@ extern void fd_before_pp_Error (const Error*);
  extern void fd_pp_Error (const Error*);
  extern UInt fd_update_extra (const Error*);
  
@@ -8004,6 +8671,7 @@ index 0b6fa5d..bcd24e4 100644
 +   pointers LE keeps (up to max ranges, returned) */
 +extern void VG_(zos_add_root_area)   ( Addr a, SizeT n );
 +extern void VG_(zos_set_client_dlcb) ( Addr dlcb );
++extern void VG_(zos_ignore_dlcb)     ( Addr dlcb );
 +extern Bool VG_(zos_dlcb_wsa)        ( Addr dlcb, Addr* wsa_out, SizeT* len_out );
 +extern UInt VG_(zos_leak_roots)      ( Addr* as, SizeT* ns, UInt max );
 +/* The name of the entry the core replaces at a (malloc...), or NULL */
@@ -8011,6 +8679,10 @@ index 0b6fa5d..bcd24e4 100644
 +/* The name of the loaded client executable or DLL containing code address a,
 +   from LE's live DLCB chain, or NULL (returned string is permanently interned) */
 +extern const HChar* VG_(zos_objname)        ( Addr a );
++/* Same DLCB lookup, also returning the module's load base and length */
++extern Bool VG_(zos_objinfo)         ( Addr a, Addr* load_a_out,
++                                       SizeT* load_len_out,
++                                       const HChar** name_out );
 +/* Save/restore per-thread addressing mode and linkage stack depth across
 +   translated signal handlers (sigframe-s390x-zos.c) */
 +extern void VG_(zos_slot_sig_save)    ( ThreadId tid, Bool* amode31, Int* n_ls );

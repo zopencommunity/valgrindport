@@ -138,3 +138,7 @@ if [ -x "$BDIR/callgrind-s390x-zos" ]; then
   "$BDIR/callgrind-s390x-zos" --callgrind-out-file=clg.out ./svcdef > clg.err 2>&1
   check "callgrind: profile" 'grep -q "I   refs:" clg.err && grep -q "^# callgrind format" clg.out'
 fi
+if [ -x "$BDIR/dhat-s390x-zos" ]; then
+  "$BDIR/dhat-s390x-zos" --dhat-out-file=dhat.out ./mcbugs > dhat.err 2>&1
+  check "dhat: heap profile" 'grep -q "Total:" dhat.err && grep -q "\"dhatFileVersion\"" dhat.out && grep -q "\"ftbl\"" dhat.out'
+fi

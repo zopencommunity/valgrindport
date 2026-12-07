@@ -8927,6 +8927,108 @@ index 0000000..05655ac
 +Addr VG_(trampoline_stuff_end);
 +Addr VG_(trampoline_stuff_start);
 \ No newline at end of file
+diff --git a/dhat/dh_main.c b/dhat/dh_main.c
+index 238d1c9..2413454 100644
+--- a/dhat/dh_main.c
++++ b/dhat/dh_main.c
+@@ -28,6 +28,10 @@
+ /* Contributed by Julian Seward <jseward@acm.org> */
+ 
+ #include "pub_tool_basics.h"
++#if defined(VGO_zos)
++#include "pub_core_basics.h"
++#include "pub_core_syscall.h"   /* VG_(zos_le_*) */
++#endif
+ #include "pub_tool_clientstate.h"
+ #include "pub_tool_clreq.h"
+ #include "pub_tool_libcbase.h"
+@@ -614,6 +618,27 @@ void* new_block ( ThreadId tid, void* p, SizeT req_szB, SizeT req_alignB,
+       VG_(memset)(bk->histoW, 0, req_szB * sizeof(UShort));
+    }
+ 
++#if defined(VGO_zos)
++   /* LE can free a per-thread buffer natively (e.g. on thread exit) and
++      later hand out an overlapping address again; evict any stale blocks
++      from interval_tree before inserting the new one. */
++   {
++      Block fake;
++      fake.payload = (Addr)p;
++      fake.req_szB = req_szB;
++      UWord oldkey = 0, oldval = 0;
++      while (VG_(delFromFM)(interval_tree, &oldkey, &oldval, (UWord)&fake)) {
++         Block* stale = (Block*)oldkey;
++         retire_Block(stale, True/*because_freed*/);
++         if (stale->histoW) {
++            VG_(free)(stale->histoW);
++            stale->histoW = NULL;
++         }
++         VG_(free)(stale);
++         fbc_cache0 = fbc_cache1 = fbc_cache2 = NULL;
++      }
++   }
++#endif
+    Bool present = VG_(addToFM)( interval_tree, (UWord)bk, (UWord)0/*no val*/);
+    tl_assert(!present);
+    fbc_cache0 = fbc_cache1 = fbc_cache2 = NULL;
+@@ -677,6 +702,11 @@ void* renew_block ( ThreadId tid, void* p_old, SizeT new_req_szB )
+    // Find the old block.
+    Block* bk = find_Block_containing( (Addr)p_old );
+    if (!bk) {
++#if defined(VGO_zos)
++      /* z/OS: a block LE handed out itself (e.g. strdup): LE's realloc. */
++      if (VG_(zos_le_size)(p_old))
++         return VG_(zos_le_realloc)(p_old, new_req_szB);
++#endif
+       return NULL;   // bogus realloc
+    }
+ 
+@@ -729,6 +759,24 @@ void* renew_block ( ThreadId tid, void* p_old, SizeT new_req_szB )
+       delete_Block_starting_at( (Addr)p_old );
+       // Now 'bk' is no longer in the tree, but the Block itself
+       // is still alive.
++#if defined(VGO_zos)
++      {
++         Block fake;
++         fake.payload = (Addr)p_new;
++         fake.req_szB = new_req_szB;
++         UWord oldkey = 0, oldval = 0;
++         while (VG_(delFromFM)(interval_tree, &oldkey, &oldval, (UWord)&fake)) {
++            Block* stale = (Block*)oldkey;
++            retire_Block(stale, True/*because_freed*/);
++            if (stale->histoW) {
++               VG_(free)(stale->histoW);
++               stale->histoW = NULL;
++            }
++            VG_(free)(stale);
++            fbc_cache0 = fbc_cache1 = fbc_cache2 = NULL;
++         }
++      }
++#endif
+ 
+       // Update reads/writes for the copy.
+       bk->reads_bytes += bk->req_szB;
+@@ -835,6 +883,9 @@ static SizeT dh_malloc_usable_size ( ThreadId tid, void* p )
+    }
+ 
+    Block* bk = find_Block_containing( (Addr)p );
++#if defined(VGO_zos)
++   if (!bk) return VG_(zos_le_size)(p);
++#endif
+    return bk ? bk->req_szB : 0;
+ }
+ 
+@@ -1814,7 +1865,11 @@ static void dh_fini(Int exit_status)
+    // Print a how-to-view-the-profile hint.
+    VG_(umsg)("\n");
+    VG_(umsg)("To view the resulting profile, open\n");
++#if defined(VGO_zos)
++   VG_(umsg)("  file://%s/%s\n", VG_(libdir), "dh_view.html");
++#else
+    VG_(umsg)("  file://%s/%s\n", DHAT_VIEW_DIR, "dh_view.html");
++#endif
+    VG_(umsg)("in a web browser, click on \"Load...\", "
+              "and then select the file\n");
+    VG_(umsg)("  %s\n", dhat_out_file);
 diff --git a/include/pub_tool_aspacemgr.h b/include/pub_tool_aspacemgr.h
 index cefd595..0354c31 100644
 --- a/include/pub_tool_aspacemgr.h

@@ -151,4 +151,5 @@ link_tool none       none       "" nl_main.c
 link_tool massif     massif     "" ms_main.c
 link_tool cachegrind cachegrind "" cg_main.c cg_arch.c
 link_tool callgrind  callgrind  "-I$V/cachegrind" bb.c bbcc.c callstack.c clo.c context.c costs.c debug.c dump.c events.c fn.c jumps.c main.c sim.c threads.c
+link_tool dhat       dhat       "" dh_main.c
 exit $fail

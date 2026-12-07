@@ -33,11 +33,18 @@ zopen_vg_install()
   d="${ZOPEN_INSTALL_DIR}"
   mkdir -p "$d/bin" "$d/libexec/valgrind" &&
     cp ../zvex/zvex ../zvex/le.supp ../zvex/zoslib.supp "$d/libexec/valgrind/" &&
-    cp cgbuild/memcheck-s390x-zos cgbuild/none-s390x-zos cgbuild/massif-s390x-zos cgbuild/cachegrind-s390x-zos cgbuild/callgrind-s390x-zos "$d/libexec/valgrind/" &&
+    cp cgbuild/memcheck-s390x-zos cgbuild/none-s390x-zos cgbuild/massif-s390x-zos cgbuild/cachegrind-s390x-zos cgbuild/callgrind-s390x-zos cgbuild/dhat-s390x-zos "$d/libexec/valgrind/" &&
+    cp dhat/dh_view.html dhat/dh_view.js dhat/dh_view.css "$d/libexec/valgrind/" &&
     cat ../zvex/le.supp ../zvex/zoslib.supp > "$d/libexec/valgrind/default.supp" &&
     cp ../zvex/valgrind "$d/bin/valgrind" &&
-    chtag -tc 819 "$d/bin/valgrind" "$d/libexec/valgrind/le.supp" "$d/libexec/valgrind/zoslib.supp" "$d/libexec/valgrind/default.supp" &&
-    chmod +x "$d/bin/valgrind"
+    chtag -tc 819 "$d/bin/valgrind" "$d/libexec/valgrind/le.supp" "$d/libexec/valgrind/zoslib.supp" "$d/libexec/valgrind/default.supp" "$d/libexec/valgrind/dh_view.html" "$d/libexec/valgrind/dh_view.js" "$d/libexec/valgrind/dh_view.css" &&
+    chmod +x "$d/bin/valgrind" || return 1
+  for s in massif/ms_print cachegrind/cg_annotate cachegrind/cg_diff cachegrind/cg_merge callgrind/callgrind_annotate callgrind/callgrind_control; do
+    if [ -f "$s" ]; then
+      b=$(basename "$s")
+      cp "$s" "$d/bin/$b" && chtag -tc 819 "$d/bin/$b" && chmod +x "$d/bin/$b" || return 1
+    fi
+  done
 }
 
 # zvex's own tests: its function tests natively and translated, and
@@ -67,7 +74,7 @@ zopen_check_results()
   echo "actualFailures:$bad"
   echo "totalTests:$((ok + bad))"
   echo "expectedFailures:0"
-  echo "expectedTotalTests:56"
+  echo "expectedTotalTests:57"
 }
 
 zopen_append_to_env()

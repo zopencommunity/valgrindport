@@ -837,6 +837,23 @@ DLCB DLL leak roots, stack-trace object names, `fork()`, ESA/390
     `zopen_vg_check`; resolves `file.c:line` in `-g` executables, `-O2 -g`
     inlined call stacks, `-g` shared DLLs, and multi-CU zopen binaries
     like `git`'s `zoslib/src/zos-io.cc:902`).
+- **DHAT (`--tool=dhat`) and companion profiling report tools**:
+  - Built `dhat-s390x-zos` in `coregrind/build.sh` and enabled
+    `--tool=dhat` in `zvex/valgrind`.
+  - Patched `dhat/dh_main.c` under `VGO_zos` for LE's heap model: evict
+    stale overlapping intervals before `VG_(addToFM)` (when LE frees a
+    per-thread buffer natively and reuses the address), fall back to
+    `VG_(zos_le_realloc)`/`VG_(zos_le_size)` for LE-native allocations,
+    and print the runtime `VG_(libdir)` path for `dh_view.html`.
+  - Updated `buildenv` (`zopen_vg_install`) to install `dhat-s390x-zos`,
+    the DHAT browser viewer (`dh_view.html`, `dh_view.js`, `dh_view.css`),
+    and the generated report scripts (`ms_print`, `cg_annotate`,
+    `cg_diff`, `cg_merge`, `callgrind_annotate`, `callgrind_control`)
+    tagged ASCII (CCSID 819).
+  - Covered by the `dhat: heap profile` check in `coregrind/tests/run.sh`
+    (41/41 in `run.sh`, 61/61 in `zopen_vg_check`; verified on `jq`,
+    `curl -I https://example.com`, and `-g` binaries with DWARF
+    `file:line` in `ftbl`).
 
 `coregrind/zos-todo.c` names what is left (10 stubs, each a panic
 naming itself: Linux `do_syscall_for_client_WRK`, ELF/PDB debuginfo,

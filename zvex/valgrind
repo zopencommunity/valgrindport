@@ -1,13 +1,14 @@
 #!/bin/sh
 # valgrind - Valgrind on z/OS (s390x-zos)
 #
-#   valgrind [--tool=memcheck|none|massif|cachegrind|callgrind]
+#   valgrind [--tool=memcheck|none|massif|cachegrind|callgrind|dhat]
 #            [--core=valgrind|zvex] [OPTION]... PROGRAM [ARG]...
 #
 # Runs PROGRAM (64-bit XPLINK, ASCII or EBCDIC) under Valgrind's own
 # core and tools (memcheck-s390x-zos, none-s390x-zos, massif-s390x-zos,
-# cachegrind-s390x-zos, callgrind-s390x-zos). Pass --core=zvex (or
-# VALGRIND_CORE=zvex) to use the standalone zvex runner instead.
+# cachegrind-s390x-zos, callgrind-s390x-zos, dhat-s390x-zos). Pass
+# --core=zvex (or VALGRIND_CORE=zvex) to use the standalone zvex runner
+# instead.
 here=$(cd "$(dirname "$0")" && pwd)
 # Tools live beside this script (build tree) or in ../libexec/valgrind
 [ -x "$here/memcheck-s390x-zos" ] || [ -x "$here/zvex" ] \
@@ -61,8 +62,8 @@ IFS='
 if [ "$core" = valgrind ]; then
   case $tool in
     nulgrind) t=none ;;
-    memcheck|none|massif|cachegrind|callgrind) t=$tool ;;
-    *) echo "valgrind: --tool=$tool: not built on z/OS (available: memcheck, none, massif, cachegrind, callgrind)" >&2; exit 1 ;;
+    memcheck|none|massif|cachegrind|callgrind|dhat) t=$tool ;;
+    *) echo "valgrind: --tool=$tool: not built on z/OS (available: memcheck, none, massif, cachegrind, callgrind, dhat)" >&2; exit 1 ;;
   esac
   [ -x "$here/${t}-s390x-zos" ] || { echo "valgrind: ${t}-s390x-zos not found" >&2; exit 1; }
   VALGRIND_LAUNCHER=$0 VALGRIND_LIB=$here

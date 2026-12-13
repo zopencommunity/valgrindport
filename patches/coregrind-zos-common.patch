@@ -3044,7 +3044,7 @@ index 15227ef..0511734 100644
        || defined(VGP_x86_solaris) || defined(VGP_amd64_solaris) \
        || defined(VGP_nanomips_linux) || defined(VGP_riscv64_linux)
 diff --git a/coregrind/m_main.c b/coregrind/m_main.c
-index 9a6bf04..d1159a4 100644
+index 9a6bf04..b140086 100644
 --- a/coregrind/m_main.c
 +++ b/coregrind/m_main.c
 @@ -124,7 +124,7 @@ static void usage_NORETURN ( int need_help )
@@ -3201,7 +3201,35 @@ index 9a6bf04..d1159a4 100644
  
     if (VG_(clo_xml)) {
        HChar buf[50];    // large enough
-@@ -2112,17 +2122,26 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+@@ -2091,6 +2101,27 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+                         : 0 );
+         }
+      }
++#    if defined(VGO_zos)
++     /* On z/OS, client static/global storage lives in LE-allocated WSAs
++        (main program + implicitly-linked DLLs) rather than aspacemgr
++        segments. Tell tools (notably Helgrind) that these WSAs are live
++        client data so data races on globals are tracked. */
++     {
++        Addr  wsa_a[64];
++        SizeT wsa_n[64];
++        UInt  nw = VG_(zos_leak_roots)( wsa_a, wsa_n, 64 );
++        UInt  wi;
++        for (wi = 0; wi < nw; wi++) {
++           if (wsa_a[wi] && wsa_n[wi]) {
++              VG_(debugLog)(2, "main",
++                            "tell tool about z/OS WSA %010lx-%010lx rw-\n",
++                            wsa_a[wi], wsa_a[wi] + wsa_n[wi] - 1);
++              VG_TRACK( new_mem_startup, wsa_a[wi], wsa_n[wi],
++                        True, True, False, 0 );
++           }
++        }
++     }
++#    endif
+ 
+      VG_(free)( seg_starts );
+      VG_(deleteXA)( addr2dihandle );
+@@ -2112,17 +2143,26 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
  	  to be on the safe side. */
         inaccessible_len = the_iifii.initial_client_SP - VG_STACK_REDZONE_SZB
                            - seg->start;
@@ -3228,7 +3256,7 @@ index 9a6bf04..d1159a4 100644
       VG_TRACK( new_mem_startup,
                 (Addr)&VG_(trampoline_stuff_start),
                 (Addr)&VG_(trampoline_stuff_end)
-@@ -2131,6 +2150,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+@@ -2131,6 +2171,7 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
                 False, /* writable? */
                 True   /* executable? */,
                 0 /* di_handle: no associated debug info */ );
@@ -3236,7 +3264,7 @@ index 9a6bf04..d1159a4 100644
  
  #if defined(VGO_darwin)
       VG_(mach_record_system_memory)();
-@@ -2173,6 +2193,20 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
+@@ -2173,6 +2214,20 @@ Int valgrind_main ( Int argc, HChar **argv, HChar **envp )
       VG_(running_tid) = tid_main;
  
       VG_(ii_finalise_image)( the_iifii );
@@ -3257,7 +3285,7 @@ index 9a6bf04..d1159a4 100644
  
       /* Clear the running thread indicator */
       VG_(running_tid) = VG_INVALID_THREADID;
-@@ -2463,7 +2497,7 @@ void shutdown_actions_NORETURN( ThreadId tid,
+@@ -2463,7 +2518,7 @@ void shutdown_actions_NORETURN( ThreadId tid,
  */
  static void final_tidyup(ThreadId tid)
  {
@@ -3266,7 +3294,7 @@ index 9a6bf04..d1159a4 100644
     Addr freeres_wrapper = VG_(client_freeres_wrapper);
  
     vg_assert(VG_(is_running_thread)(tid));
-@@ -2936,7 +2970,7 @@ asm("\n"
+@@ -2936,7 +2991,7 @@ asm("\n"
      "\tnop\n"
      "\ttrap\n"
  );
@@ -3275,7 +3303,7 @@ index 9a6bf04..d1159a4 100644
  /*
      This is the canonical entry point, usually the first thing in the text
      segment. Most registers' values are unspecified, except for:
-@@ -3227,6 +3261,44 @@ void _start_in_C_linux ( UWord* pArgc )
+@@ -3227,6 +3282,44 @@ void _start_in_C_linux ( UWord* pArgc )
  }
  
  
@@ -5776,10 +5804,10 @@ index 0000000..54fdf70
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..d03b093
+index 0000000..2e8f907
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,2167 @@
+@@ -0,0 +1,2406 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -5850,11 +5878,13 @@ index 0000000..d03b093
 +
 +#include <stdio.h>    /* fflush */
 +#include <stdlib.h>   /* exit */
++#include <string.h>   /* strerror */
 +#include <unistd.h>   /* _exit */
 +#include <errno.h>
 +#include <pthread.h>
 +#include <signal.h>
 +#include "pub_core_replacemalloc.h"
++#include "helgrind/helgrind.h"
 +
 +/* VG_(zos_native_call)(entry, regs): dispatch-s390x-zos.s */
 +extern void VG_(zos_native_call) ( ULong entry, ULong* regs );
@@ -5945,7 +5975,59 @@ index 0000000..d03b093
 +static Addr ent_sync[2][S_N], env_sync[2][S_N];   /* base, UNIX03 */
 +static Addr ent_pthread_create, env_pthread_create;
 +static Addr ent_pthread_exit, env_pthread_exit;
++static Int  hg_tool_state;   /* 0=unknown, 1=not helgrind, 2=helgrind */
 +#define THREAD_STACK_SIZE ((SizeT)4 << 20)
++
++static Bool is_helgrind ( void )
++{
++   if (hg_tool_state == 0 && VG_(details).name != NULL)
++      hg_tool_state = (VG_(strcmp)(VG_(details).name, "Helgrind") == 0) ? 2 : 1;
++   return hg_tool_state == 2;
++}
++
++static const HChar* const sync_names[S_N] = {
++   "pthread_mutex_lock",      "pthread_mutex_unlock",
++   "pthread_mutex_trylock",
++   "pthread_cond_wait",       "pthread_cond_timedwait",
++   "pthread_cond_signal",     "pthread_cond_broadcast",
++   "pthread_join",
++   "pthread_rwlock_init",     "pthread_rwlock_destroy",
++   "pthread_rwlock_rdlock",   "pthread_rwlock_tryrdlock",
++   "pthread_rwlock_wrlock",   "pthread_rwlock_trywrlock",
++   "pthread_rwlock_unlock",
++   "pthread_mutex_init",      "pthread_mutex_destroy",
++   "pthread_cond_init",       "pthread_cond_destroy",
++};
++
++static UWord hg_creq ( ThreadId tid, UWord req,
++                       UWord a1, UWord a2, UWord a3, UWord a4 )
++{
++   UWord args[6] = { req, a1, a2, a3, a4, 0 };
++   UWord ret = 0;
++   if (is_helgrind() && VG_(needs).client_requests
++       && VG_(tdict).tool_handle_client_request)
++      VG_(tdict).tool_handle_client_request( tid, args, &ret );
++   return ret;
++}
++
++static void hg_pth_err ( ThreadId tid, const HChar* fnname, Long rc )
++{
++   if (is_helgrind()) {
++      const HChar* msg = strerror( (int)rc );
++      hg_creq( tid, _VG_USERREQ__HG_PTH_API_ERROR,
++               (UWord)fnname, (UWord)rc, (UWord)(msg ? msg : ""), 0 );
++   }
++}
++
++void VG_(zos_helgrind_set_my_pthread_t) ( ThreadId tid )
++{
++   if (is_helgrind()) {
++      pthread_t me = pthread_self();
++      UWord me_w = 0;
++      VG_(memcpy)( &me_w, &me, sizeof(me) <= sizeof(me_w) ? sizeof(me) : sizeof(me_w) );
++      hg_creq( tid, _VG_USERREQ__HG_SET_MY_PTHREAD_T, me_w, 0, 0, 0 );
++   }
++}
 +
 +typedef struct {
 +   ThreadId tid;
@@ -5988,6 +6070,89 @@ index 0000000..d03b093
 +          || (ip == ent_sync[1][i] && r5 == env_sync[1][i]))
 +         which = i;
 +   if (which >= 0) {
++      UWord hg_mb_rec = 0;
++      UWord hg_mtx_valid = 0;
++      Bool  hg_abs_valid = False;
++      if (is_helgrind()) {
++         switch (which) {
++            case S_MTX_INIT:
++               if (a2) {
++                  int ty = 0;
++                  if (pthread_mutexattr_gettype( (const pthread_mutexattr_t*)a2, &ty ) == 0
++#ifdef PTHREAD_MUTEX_RECURSIVE
++                      && ty == PTHREAD_MUTEX_RECURSIVE
++#endif
++                     )
++                     hg_mb_rec = 1;
++               }
++               break;
++            case S_MTX_DESTROY: {
++               static const pthread_mutex_t m_init = PTHREAD_MUTEX_INITIALIZER;
++               UWord is_init = (a1 && VG_(zos_readable)( a1, sizeof(m_init) )
++                                && VG_(memcmp)( (const void*)a1, &m_init, sizeof(m_init) ) == 0)
++                               ? 1 : 0;
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_MUTEX_DESTROY_PRE, a1, is_init, 0, 0 );
++               break;
++            }
++            case S_LOCK:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_MUTEX_LOCK_PRE, a1, 0, 0, 0 );
++               break;
++            case S_TRYLOCK:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_MUTEX_LOCK_PRE, a1, 1, 0, 0 );
++               break;
++            case S_UNLOCK:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_MUTEX_UNLOCK_PRE, a1, 0, 0, 0 );
++               break;
++            case S_CND_DESTROY: {
++               static const pthread_cond_t c_init = PTHREAD_COND_INITIALIZER;
++               UWord is_init = (a1 && VG_(zos_readable)( a1, sizeof(c_init) )
++                                && VG_(memcmp)( (const void*)a1, &c_init, sizeof(c_init) ) == 0)
++                               ? 1 : 0;
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_COND_DESTROY_PRE, a1, is_init, 0, 0 );
++               break;
++            }
++            case S_WAIT:
++               hg_mtx_valid = hg_creq( tid, _VG_USERREQ__HG_PTHREAD_COND_WAIT_PRE, a1, a2, 0, 0 );
++               if (hg_mtx_valid)
++                  hg_creq( tid, _VG_USERREQ__HG_PTHREAD_MUTEX_UNLOCK_PRE, a2, 0, 0, 0 );
++               break;
++            case S_TIMEDWAIT:
++               hg_mtx_valid = hg_creq( tid, _VG_USERREQ__HG_PTHREAD_COND_WAIT_PRE, a1, a2, 0, 0 );
++               if (a3 && VG_(zos_readable)( a3, sizeof(struct timespec) )) {
++                  const struct timespec* ts = (const struct timespec*)a3;
++                  hg_abs_valid = (ts->tv_nsec >= 0 && ts->tv_nsec < 1000000000);
++               }
++               if (hg_mtx_valid && hg_abs_valid)
++                  hg_creq( tid, _VG_USERREQ__HG_PTHREAD_MUTEX_UNLOCK_PRE, a2, 0, 0, 0 );
++               break;
++            case S_SIGNAL:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_COND_SIGNAL_PRE, a1, 0, 0, 0 );
++               break;
++            case S_BROADCAST:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_COND_BROADCAST_PRE, a1, 0, 0, 0 );
++               break;
++            case S_RW_DESTROY:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_RWLOCK_DESTROY_PRE, a1, 0, 0, 0 );
++               break;
++            case S_RW_RDLOCK:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_RWLOCK_LOCK_PRE, a1, 0, 0, 0 );
++               break;
++            case S_RW_TRYRDLOCK:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_RWLOCK_LOCK_PRE, a1, 0, 1, 0 );
++               break;
++            case S_RW_WRLOCK:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_RWLOCK_LOCK_PRE, a1, 1, 0, 0 );
++               break;
++            case S_RW_TRYWRLOCK:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_RWLOCK_LOCK_PRE, a1, 1, 1, 0 );
++               break;
++            case S_RW_UNLOCK:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_RWLOCK_UNLOCK_PRE, a1, 0, 0, 0 );
++               break;
++            default:
++               break;
++         }
++      }
 +      VG_(release_BigLock)( tid, VgTs_WaitSys, "pthread sync" );
 +      switch (which) {
 +         case S_LOCK:      rc = pthread_mutex_lock( (pthread_mutex_t*)a1 ); break;
@@ -6042,6 +6207,97 @@ index 0000000..d03b093
 +            break;
 +      }
 +      VG_(acquire_BigLock)( tid, "pthread sync" );
++      if (is_helgrind()) {
++         switch (which) {
++            case S_MTX_INIT:
++               if (rc == 0)
++                  hg_creq( tid, _VG_USERREQ__HG_PTHREAD_MUTEX_INIT_POST, a1, hg_mb_rec, 0, 0 );
++               else
++                  hg_pth_err( tid, sync_names[which], rc );
++               break;
++            case S_MTX_DESTROY:
++               if (rc != 0) hg_pth_err( tid, sync_names[which], rc );
++               break;
++            case S_LOCK:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_MUTEX_LOCK_POST, a1, rc == 0 ? 1 : 0, 0, 0 );
++               if (rc != 0) hg_pth_err( tid, sync_names[which], rc );
++               break;
++            case S_TRYLOCK:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_MUTEX_LOCK_POST, a1, rc == 0 ? 1 : 0, 0, 0 );
++               if (rc != 0 && rc != EBUSY) hg_pth_err( tid, sync_names[which], rc );
++               break;
++            case S_UNLOCK:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_MUTEX_UNLOCK_POST, a1, 0, 0, 0 );
++               if (rc != 0) hg_pth_err( tid, sync_names[which], rc );
++               break;
++            case S_CND_INIT:
++               if (rc == 0)
++                  hg_creq( tid, _VG_USERREQ__HG_PTHREAD_COND_INIT_POST, a1, a2, 0, 0 );
++               else
++                  hg_pth_err( tid, sync_names[which], rc );
++               break;
++            case S_CND_DESTROY:
++               if (rc != 0) hg_pth_err( tid, sync_names[which], rc );
++               break;
++            case S_WAIT:
++               if (hg_mtx_valid)
++                  hg_creq( tid, _VG_USERREQ__HG_PTHREAD_MUTEX_LOCK_POST, a2, rc == 0 ? 1 : 0, 0, 0 );
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_COND_WAIT_POST,
++                        a1, a2, 0, (rc == 0 && hg_mtx_valid) ? 1 : 0 );
++               if (rc != 0) hg_pth_err( tid, sync_names[which], rc );
++               break;
++            case S_TIMEDWAIT:
++               if (hg_mtx_valid && hg_abs_valid)
++                  hg_creq( tid, _VG_USERREQ__HG_PTHREAD_MUTEX_LOCK_POST,
++                           a2, (rc == 0 || rc == ETIMEDOUT) ? 1 : 0, 0, 0 );
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_COND_WAIT_POST,
++                        a1, a2, rc == ETIMEDOUT ? 1 : 0,
++                        ((rc == 0 || rc == ETIMEDOUT) && hg_mtx_valid) ? 1 : 0 );
++               if (rc != 0 && rc != ETIMEDOUT) hg_pth_err( tid, sync_names[which], rc );
++               break;
++            case S_SIGNAL:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_COND_SIGNAL_POST, a1, 0, 0, 0 );
++               if (rc != 0) hg_pth_err( tid, sync_names[which], rc );
++               break;
++            case S_BROADCAST:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_COND_BROADCAST_POST, a1, 0, 0, 0 );
++               if (rc != 0) hg_pth_err( tid, sync_names[which], rc );
++               break;
++            case S_JOIN:
++               if (rc == 0)
++                  hg_creq( tid, _VG_USERREQ__HG_PTHREAD_JOIN_POST, a1, 0, 0, 0 );
++               else
++                  hg_pth_err( tid, sync_names[which], rc );
++               break;
++            case S_RW_INIT:
++               if (rc == 0)
++                  hg_creq( tid, _VG_USERREQ__HG_PTHREAD_RWLOCK_INIT_POST, a1, 0, 0, 0 );
++               else
++                  hg_pth_err( tid, sync_names[which], rc );
++               break;
++            case S_RW_DESTROY:
++               if (rc != 0) hg_pth_err( tid, sync_names[which], rc );
++               break;
++            case S_RW_RDLOCK:
++            case S_RW_TRYRDLOCK:
++            case S_RW_WRLOCK:
++            case S_RW_TRYWRLOCK: {
++               UWord isW   = (which == S_RW_WRLOCK || which == S_RW_TRYWRLOCK) ? 1 : 0;
++               Bool  isTry = (which == S_RW_TRYRDLOCK || which == S_RW_TRYWRLOCK);
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_RWLOCK_LOCK_POST,
++                        a1, isW, rc == 0 ? 1 : 0, 0 );
++               if (rc != 0 && !(isTry && rc == EBUSY))
++                  hg_pth_err( tid, sync_names[which], rc );
++               break;
++            }
++            case S_RW_UNLOCK:
++               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_RWLOCK_UNLOCK_POST, a1, 0, 0, 0 );
++               if (rc != 0) hg_pth_err( tid, sync_names[which], rc );
++               break;
++            default:
++               break;
++         }
++      }
 +      if (which == S_JOIN && a2 && rc == 0)
 +         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid, a2, sizeof(void*) );
 +      if (which == S_RW_INIT && a1 && rc == 0)
@@ -6094,14 +6350,15 @@ index 0000000..d03b093
 +      nt->arg = VG_(zos_readable)(g->guest_r4 + 2200, 8)
 +                ? *(const ULong*)(g->guest_r4 + 2200) : 0;
 +      nt->sp0 = top - 8192;   /* (R4, biased by 2048) */
-+      /* Match main stack permissions: NOACCESS below redzone, 0xA5+UNDEFINED
-+         across [sp0 - VG_STACK_REDZONE_SZB, sp0 + 2048). */
++      /* Match main stack permissions: NOACCESS below redzone, 0xA5 fill
++         across [sp0 - VG_STACK_REDZONE_SZB, sp0 + 2048). The child marks
++         the live range with new_mem_brk in thread_wrapper() once running
++         under ctid so Helgrind attributes stack ownership to ctid. */
 +      if (nt->sp0 > sr_Res(sres) + VG_STACK_REDZONE_SZB) {
 +         Addr  lo  = nt->sp0 - VG_STACK_REDZONE_SZB;
 +         SizeT len = (SizeT)VG_STACK_REDZONE_SZB + 2048;
 +         VG_TRACK( die_mem_brk, sr_Res(sres), lo - sr_Res(sres) );
 +         VG_(memset)( (void*)lo, 0xA5, len );
-+         VG_TRACK( new_mem_brk, lo, len, tid );
 +      }
 +      VG_(release_BigLock)( tid, VgTs_WaitSys, "pthread_create" );
 +      rc = pthread_create( &pt, (pthread_attr_t*)a2, thread_main, nt );
@@ -6111,12 +6368,14 @@ index 0000000..d03b093
 +         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid, a1, sizeof(pt) );
 +      } else {
 +         Bool need_discard = False;
++         VG_TRACK( pre_thread_ll_exit, ctid );
 +         VG_(deregister_stack)( ctst->os_state.stk_id );
 +         ctst->os_state.stk_id = NULL_STK_ID;
 +         (void)VG_(am_munmap_client)( &need_discard, sr_Res(sres), THREAD_STACK_SIZE );
 +         ctst->client_stack_highest_byte = 0;
 +         ctst->client_stack_szB = 0;
 +         ctst->status = VgTs_Empty;
++         hg_pth_err( tid, "pthread_create", rc );
 +      }
 +      VG_(debugLog)(1, "syswrap-zos", "pthread_create: thread %u (%lld)\n", ctid, rc);
 +      g->guest_r3 = (ULong)rc;
@@ -6737,6 +6996,14 @@ index 0000000..d03b093
 +   if (a == ent_free)    return "free";
 +   if (a == ent_exit)    return "exit";
 +   if (a == ent__exit)   return "_exit";
++   if (a == ent_pthread_create) return "pthread_create";
++   if (a == ent_pthread_exit)   return "pthread_exit";
++   {
++      Int k;
++      for (k = 0; k < S_N; k++)
++         if (a == ent_sync[0][k] || a == ent_sync[1][k])
++            return sync_names[k];
++   }
 +   return NULL;
 +}
 +
@@ -7949,10 +8216,10 @@ index 0000000..d03b093
 +/*--------------------------------------------------------------------*/
 diff --git a/coregrind/m_syswrap/syswrap-zos.c b/coregrind/m_syswrap/syswrap-zos.c
 new file mode 100644
-index 0000000..d89a0b7
+index 0000000..b5f4b6a
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-zos.c
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,176 @@
 +/*--------------------------------------------------------------------*/
 +/*--- z/OS-specific syscalls, etc.                     syswrap-zos.c ---*/
 +/*--------------------------------------------------------------------*/
@@ -7990,6 +8257,7 @@ index 0000000..d89a0b7
 +#include "pub_core_libcassert.h"
 +#include "pub_core_libcprint.h"
 +#include "pub_core_libcproc.h"
++#include "pub_core_machine.h"
 +#include "pub_core_options.h"
 +#include "pub_core_scheduler.h"
 +#include "pub_core_stacks.h"
@@ -8018,6 +8286,23 @@ index 0000000..d89a0b7
 +   VG_TRACK(pre_thread_first_insn, tid);
 +   tst->os_state.lwpid = VG_(gettid)();
 +   tst->os_state.threadgroup = VG_(getpid)();
++   VG_(zos_helgrind_set_my_pthread_t)(tid);
++   /* Mark a newly created child thread's active stack window while running
++      as tid so both Memcheck (UNDEFINED below sp0+2048) and Helgrind
++      (stack owned by tid, not parent) see the right thread owner. */
++   if (tid != 1 && tst->client_stack_highest_byte && tst->client_stack_szB) {
++      Addr top      = tst->client_stack_highest_byte + 1;
++      Addr stk_base = top - tst->client_stack_szB;
++      Addr sp0      = top - 8192;
++      if (sp0 > stk_base + VG_STACK_REDZONE_SZB) {
++         Addr  lo  = sp0 - VG_STACK_REDZONE_SZB;
++         SizeT len = (SizeT)VG_STACK_REDZONE_SZB + 2048;
++         VG_TRACK( new_mem_brk, lo, len, tid );
++      }
++      if (top > sp0 + 2048)
++         VG_TRACK( new_mem_startup, sp0 + 2048, top - (sp0 + 2048),
++                   True, True, False, 0 );
++   }
 +
 +   ret = VG_(scheduler)(tid);
 +   vg_assert(VG_(is_exiting)(tid));
@@ -8042,6 +8327,18 @@ index 0000000..d89a0b7
 +   vg_assert(c >= 1);
 +   if (tst->os_state.stk_id != NULL_STK_ID)
 +      VG_(deregister_stack)(tst->os_state.stk_id);
++   /* Reclaim a non-last child thread's stack BEFORE pre_thread_ll_exit
++      so tools (Helgrind's evh__die_mem_munmap) still find tid in map_threads. */
++   if (!(c == 1 || src == VgSrc_ExitProcess || src == VgSrc_FatalSig)
++       && tid != 1 && tst->client_stack_highest_byte && tst->client_stack_szB) {
++      Addr stk_base = tst->client_stack_highest_byte + 1 - tst->client_stack_szB;
++      SizeT stk_sz  = tst->client_stack_szB;
++      Bool need_discard = False;
++      tst->client_stack_highest_byte = 0;
++      tst->client_stack_szB = 0;
++      (void)VG_(am_munmap_client)( &need_discard, stk_base, stk_sz );
++      VG_TRACK( die_mem_munmap, stk_base, stk_sz );
++   }
 +   VG_TRACK( pre_thread_ll_exit, tid );
 +   tst->err_disablement_level = 0;
 +
@@ -8053,17 +8350,6 @@ index 0000000..d89a0b7
 +   }
 +   VG_(debugLog)(1, "syswrap-zos", "run_a_thread_NORETURN(tid=%u): "
 +                 "not last one standing\n", tid);
-+   /* Reclaim the client thread's allocated stack while we still hold
-+      the big lock (main thread's stack is owned until process exit). */
-+   if (tid != 1 && tst->client_stack_highest_byte && tst->client_stack_szB) {
-+      Addr stk_base = tst->client_stack_highest_byte + 1 - tst->client_stack_szB;
-+      SizeT stk_sz  = tst->client_stack_szB;
-+      Bool need_discard = False;
-+      tst->client_stack_highest_byte = 0;
-+      tst->client_stack_szB = 0;
-+      (void)VG_(am_munmap_client)( &need_discard, stk_base, stk_sz );
-+      VG_TRACK( die_mem_munmap, stk_base, stk_sz );
-+   }
 +   code = tst->os_state.exitcode;   /* (before the slot can be reused) */
 +   {
 +      Int lwpid = tst->os_state.lwpid;
@@ -8665,10 +8951,10 @@ index f8a5c3a..a0fee4e 100644
  
  /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_syswrap.h b/coregrind/pub_core_syswrap.h
-index 0b6fa5d..f25d42b 100644
+index 0b6fa5d..c8783cc 100644
 --- a/coregrind/pub_core_syswrap.h
 +++ b/coregrind/pub_core_syswrap.h
-@@ -111,6 +111,41 @@ extern void fd_before_pp_Error (const Error*);
+@@ -111,6 +111,43 @@ extern void fd_before_pp_Error (const Error*);
  extern void fd_pp_Error (const Error*);
  extern UInt fd_update_extra (const Error*);
  
@@ -8684,6 +8970,8 @@ index 0b6fa5d..f25d42b 100644
 +/* Run a thread to its end (syswrap-zos.c); a thread's native thread
 +   returns from it, the last one's is the core's shut-down */
 +extern Word VG_(zos_run_thread)   ( ThreadId tid );
++/* Notify Helgrind of the current thread's pthread_t on startup */
++extern void VG_(zos_helgrind_set_my_pthread_t) ( ThreadId tid );
 +/* The leak search's extra roots: the client's static areas and the
 +   pointers LE keeps (up to max ranges, returned) */
 +extern void VG_(zos_add_root_area)   ( Addr a, SizeT n );
@@ -9029,6 +9317,114 @@ index 238d1c9..2413454 100644
     VG_(umsg)("in a web browser, click on \"Load...\", "
               "and then select the file\n");
     VG_(umsg)("  %s\n", dhat_out_file);
+diff --git a/helgrind/hg_main.c b/helgrind/hg_main.c
+index 5aed987..52c343b 100644
+--- a/helgrind/hg_main.c
++++ b/helgrind/hg_main.c
+@@ -35,6 +35,10 @@
+ */
+ 
+ #include "pub_tool_basics.h"
++#if defined(VGO_zos)
++#include "pub_core_basics.h"
++#include "pub_core_syscall.h"   /* VG_(zos_le_*) */
++#endif
+ #include "pub_tool_gdbserver.h"
+ #include "pub_tool_libcassert.h"
+ #include "pub_tool_libcbase.h"
+@@ -4269,6 +4273,17 @@ void* handle_alloc ( ThreadId tid,
+    md->where   = VG_(record_ExeContext)( tid, 0 );
+    md->thr     = map_threads_lookup( tid );
+ 
++#if defined(VGO_zos)
++   /* LE can free a per-thread buffer natively and later hand out the same
++      address again; evict any stale MallocMeta first. */
++   {
++      MallocMeta* stale;
++      while ((stale = (MallocMeta*)VG_(HT_remove)(hg_mallocmeta_table, (UWord)p)) != NULL) {
++         evh__die_mem_heap( stale->payload, stale->szB );
++         delete_MallocMeta(stale);
++      }
++   }
++#endif
+    VG_(HT_add_node)( hg_mallocmeta_table, (VgHashNode*)md );
+    if (UNLIKELY(VG_(clo_xtree_memory) == Vg_XTMemory_Full))
+       VG_(XTMemory_Full_alloc)(md->szB, md->where);
+@@ -4331,8 +4346,14 @@ static void handle_free ( ThreadId tid, void* p )
+ 
+    /* First see if we can find the metadata for 'p'. */
+    md = (MallocMeta*) VG_(HT_lookup)( hg_mallocmeta_table, (UWord)p );
+-   if (!md)
++   if (!md) {
++#if defined(VGO_zos)
++      /* z/OS: a block LE handed out itself (e.g. strdup): LE's to free. */
++      if (p && VG_(zos_le_size)(p))
++         VG_(zos_le_free)(p);
++#endif
+       return; /* apparently freeing a bogus address.  Oh well. */
++   }
+ 
+    tl_assert(md->payload == (Addr)p);
+    szB = md->szB;
+@@ -4386,8 +4407,13 @@ static void* hg_cli__realloc ( ThreadId tid, void* payloadV, SizeT new_size )
+    }
+ 
+    md = (MallocMeta*) VG_(HT_lookup)( hg_mallocmeta_table, (UWord)payload );
+-   if (!md)
++   if (!md) {
++#if defined(VGO_zos)
++      if (VG_(zos_le_size)(payloadV))
++         return VG_(zos_le_realloc)(payloadV, new_size);
++#endif
+       return NULL; /* apparently realloc-ing a bogus address.  Oh well. */
++   }
+   
+    tl_assert(md->payload == payload);
+ 
+@@ -4465,6 +4491,15 @@ static void* hg_cli__realloc ( ThreadId tid, void* payloadV, SizeT new_size )
+       md_new->thr     = map_threads_lookup( tid );
+ 
+       /* and add */
++#if defined(VGO_zos)
++      {
++         MallocMeta* stale;
++         while ((stale = (MallocMeta*)VG_(HT_remove)(hg_mallocmeta_table, (UWord)p_new)) != NULL) {
++            evh__die_mem_heap( stale->payload, stale->szB );
++            delete_MallocMeta(stale);
++         }
++      }
++#endif
+       VG_(HT_add_node)( hg_mallocmeta_table, (VgHashNode*)md_new );
+ 
+       return (void*)p_new;
+@@ -4477,6 +4512,9 @@ static SizeT hg_cli_malloc_usable_size ( ThreadId tid, void* p )
+ 
+    // There may be slop, but pretend there isn't because only the asked-for
+    // area will have been shadowed properly.
++#if defined(VGO_zos)
++   if (!md) return VG_(zos_le_size)(p);
++#endif
+    return ( md ? md->szB : 0 );
+ }
+ 
+@@ -4781,6 +4819,9 @@ static void instrument_mem_access ( IRSB*   sbOut,
+    False.  (sidedly safe w/ False as the safe value) */
+ static Bool is_in_dynamic_linker_shared_object( Addr ga )
+ {
++#if defined(VGO_zos)
++   return False;
++#else
+    DebugInfo* dinfo;
+    const HChar* soname;
+ 
+@@ -4792,6 +4833,7 @@ static Bool is_in_dynamic_linker_shared_object( Addr ga )
+    if (0) VG_(printf)("%s\n", soname);
+ 
+    return VG_(is_soname_ld_so)(soname);
++#endif
+ }
+ 
+ static
 diff --git a/include/pub_tool_aspacemgr.h b/include/pub_tool_aspacemgr.h
 index cefd595..0354c31 100644
 --- a/include/pub_tool_aspacemgr.h

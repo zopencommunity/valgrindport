@@ -142,3 +142,14 @@ if [ -x "$BDIR/dhat-s390x-zos" ]; then
   "$BDIR/dhat-s390x-zos" --dhat-out-file=dhat.out ./mcbugs > dhat.err 2>&1
   check "dhat: heap profile" 'grep -q "Total:" dhat.err && grep -q "\"dhatFileVersion\"" dhat.out && grep -q "\"ftbl\"" dhat.out'
 fi
+if [ -x "$BDIR/helgrind-s390x-zos" ] && [ -f "$here/helgrind_test.c" ]; then
+  clang -m64 -g -fzos-le-char-mode=ascii -D_XOPEN_SOURCE=600 -D_UNIX03_THREADS -o helgrind_test "$here/helgrind_test.c" || exit 2
+  "$BDIR/helgrind-s390x-zos" ./helgrind_test > hg_clean.out 2>&1
+  check "helgrind: synced clean" 'grep -q "helgrind clean: cnt=200 heap=200 handoff=777 rw=42 ret=123" hg_clean.out && grep -q "ERROR SUMMARY: 0 errors" hg_clean.out'
+  "$BDIR/helgrind-s390x-zos" ./helgrind_test race > hg_race.out 2>&1
+  check "helgrind: data race" 'grep -q "Possible data race" hg_race.out && grep -q "race_worker (helgrind_test.c:" hg_race.out'
+  "$BDIR/helgrind-s390x-zos" ./helgrind_test lockorder > hg_lo.out 2>&1
+  check "helgrind: lock order" 'grep -q "violated" hg_lo.out && grep -q "lo_t2 (helgrind_test.c:" hg_lo.out'
+  "$BDIR/helgrind-s390x-zos" ./helgrind_test holdexit > hg_he.out 2>&1
+  check "helgrind: lock held on exit" 'grep -q "Exiting thread still holds 1 lock" hg_he.out'
+fi

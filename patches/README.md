@@ -854,6 +854,30 @@ DLCB DLL leak roots, stack-trace object names, `fork()`, ESA/390
     (41/41 in `run.sh`, 61/61 in `zopen_vg_check`; verified on `jq`,
     `curl -I https://example.com`, and `-g` binaries with DWARF
     `file:line` in `ftbl`).
+- **Helgrind (`--tool=helgrind`, data-race & lock-order detector)**:
+  - Built `helgrind-s390x-zos` in `coregrind/build.sh`, enabled
+    `--tool=helgrind` in `zvex/valgrind`, and installed
+    `helgrind-s390x-zos` in `buildenv`.
+  - Wired all 19 already-intercepted z/OS LE pthread primitives
+    (`pthread_mutex_*`, `pthread_cond_*`, `pthread_rwlock_*`,
+    `pthread_join`, both base and `_UNIX03_THREADS` variants) in
+    `coregrind/m_syswrap/syswrap-s390x-zos.c` to dispatch Helgrind's
+    `_VG_USERREQ__HG_*` pre/post notifications directly from coregrind
+    (no `LD_PRELOAD` needed), and added `VG_(zos_helgrind_set_my_pthread_t)`
+    in `coregrind/m_syswrap/syswrap-zos.c` `thread_wrapper()` so every
+    thread binds its `pthread_t` before its first instruction.
+  - Registered client executable and DLL WSAs via `new_mem_startup` in
+    `coregrind/m_main.c` so Helgrind tracks data races on global/static
+    variables; moved child stack `new_mem_brk` ownership into
+    `thread_wrapper()` under `ctid` and reclaimed child stacks before
+    `pre_thread_ll_exit`.
+  - Patched `helgrind/hg_main.c` under `VGO_zos` for LE allocator
+    overlap eviction / LE-native `free`/`realloc`/`malloc_usable_size`
+    fallback and `is_in_dynamic_linker_shared_object` (`False` on z/OS).
+  - Covered by `coregrind/tests/helgrind_test.c` (`clean`, `race`,
+    `lockorder`, `holdexit`) in `coregrind/tests/run.sh` (45/45 in
+    `run.sh`, `totalTests:67` / `actualFailures:0` in `zopen_vg_check`;
+    `xz -T4` and `curl -I https://example.com` both run with `0 errors`).
 
 `coregrind/zos-todo.c` names what is left (10 stubs, each a panic
 naming itself: Linux `do_syscall_for_client_WRK`, ELF/PDB debuginfo,

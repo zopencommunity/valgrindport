@@ -878,6 +878,26 @@ DLCB DLL leak roots, stack-trace object names, `fork()`, ESA/390
     `lockorder`, `holdexit`) in `coregrind/tests/run.sh` (45/45 in
     `run.sh`, `totalTests:67` / `actualFailures:0` in `zopen_vg_check`;
     `xz -T4` and `curl -I https://example.com` both run with `0 errors`).
+- **DRD (`--tool=drd`, second thread & data-race detector)**:
+  - Built `drd-s390x-zos` in `coregrind/build.sh`, enabled `--tool=drd`
+    in `zvex/valgrind`, and installed `drd-s390x-zos` in `buildenv`.
+  - Dispatched DRD's `VG_USERREQ_DRD_*` pre/post notifications directly
+    from `coregrind/m_syswrap/syswrap-s390x-zos.c` across all 19
+    intercepted LE pthread primitives plus thread startup
+    (`SET_PTHREAD_COND_INITIALIZER`, `SET_PTHREADID`, `SET_JOINABLE`,
+    `START_NEW_SEGMENT`), seeding child `guest_r4`/`guest_IA`/`guest_r7`
+    before `pre_thread_ll_create` so DRD's initial `sg_init()` captures
+    a valid stacktrace.
+  - Patched `drd/drd_main.c` under `VGO_zos` to narrow XPLINK-64 stack
+    push/pop tracking to `len` bytes (avoiding scanning the 512 KB
+    redzone on every frame) and acknowledge `VGO_zos`, and patched
+    `drd/drd_malloc_wrappers.c` for LE heap reuse eviction and LE-native
+    `free`/`realloc`/`malloc_usable_size` fallback.
+  - Covered by `drd: synced clean`, `drd: data race`, and
+    `drd: lock held on exit` in `coregrind/tests/run.sh` (48/48 in
+    `run.sh`, `totalTests:70` / `actualFailures:0` in `zopen_vg_check`;
+    `xz -T4` runs with `0 errors` and `curl -I https://example.com`
+    completes cleanly).
 
 `coregrind/zos-todo.c` names what is left (10 stubs, each a panic
 naming itself: Linux `do_syscall_for_client_WRK`, ELF/PDB debuginfo,

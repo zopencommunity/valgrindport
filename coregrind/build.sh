@@ -153,4 +153,5 @@ link_tool cachegrind cachegrind "" cg_main.c cg_arch.c
 link_tool callgrind  callgrind  "-I$V/cachegrind" bb.c bbcc.c callstack.c clo.c context.c costs.c debug.c dump.c events.c fn.c jumps.c main.c sim.c threads.c
 link_tool dhat       dhat       "" dh_main.c
 link_tool helgrind   helgrind   "" hg_addrdescr.c hg_basics.c hg_errors.c hg_lock_n_thread.c hg_main.c hg_wordset.c libhb_core.c
+link_tool drd        drd        "-Wno-unused-parameter" drd_barrier.c drd_clientobj.c drd_clientreq.c drd_cond.c drd_cond_initializer.c drd_error.c drd_hb.c drd_load_store.c drd_main.c drd_malloc_wrappers.c drd_mutex.c drd_rwlock.c drd_semaphore.c drd_suppression.c
 exit $fail

@@ -153,3 +153,11 @@ if [ -x "$BDIR/helgrind-s390x-zos" ] && [ -f "$here/helgrind_test.c" ]; then
   "$BDIR/helgrind-s390x-zos" ./helgrind_test holdexit > hg_he.out 2>&1
   check "helgrind: lock held on exit" 'grep -q "Exiting thread still holds 1 lock" hg_he.out'
 fi
+if [ -x "$BDIR/drd-s390x-zos" ] && [ -x ./helgrind_test ]; then
+  "$BDIR/drd-s390x-zos" ./helgrind_test > drd_clean.out 2>&1
+  check "drd: synced clean" 'grep -q "helgrind clean: cnt=200 heap=200 handoff=777 rw=42 ret=123" drd_clean.out && grep -q "ERROR SUMMARY: 0 errors" drd_clean.out'
+  "$BDIR/drd-s390x-zos" ./helgrind_test race > drd_race.out 2>&1
+  check "drd: data race" 'grep -q "Conflicting " drd_race.out && grep -q "race_worker (helgrind_test.c:" drd_race.out'
+  "$BDIR/drd-s390x-zos" ./helgrind_test holdexit > drd_he.out 2>&1
+  check "drd: lock held on exit" 'grep -q "Mutex still locked at thread exit" drd_he.out'
+fi

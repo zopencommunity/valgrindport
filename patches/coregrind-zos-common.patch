@@ -5804,10 +5804,10 @@ index 0000000..54fdf70
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..2e8f907
+index 0000000..3af1f70
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,2406 @@
+@@ -0,0 +1,2604 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -5885,6 +5885,7 @@ index 0000000..2e8f907
 +#include <signal.h>
 +#include "pub_core_replacemalloc.h"
 +#include "helgrind/helgrind.h"
++#include "drd/drd_clientreq.h"
 +
 +/* VG_(zos_native_call)(entry, regs): dispatch-s390x-zos.s */
 +extern void VG_(zos_native_call) ( ULong entry, ULong* regs );
@@ -5975,15 +5976,24 @@ index 0000000..2e8f907
 +static Addr ent_sync[2][S_N], env_sync[2][S_N];   /* base, UNIX03 */
 +static Addr ent_pthread_create, env_pthread_create;
 +static Addr ent_pthread_exit, env_pthread_exit;
-+static Int  hg_tool_state;   /* 0=unknown, 1=not helgrind, 2=helgrind */
++static Int  hg_tool_state;   /* 0=unknown, 1=other, 2=helgrind, 3=drd */
 +#define THREAD_STACK_SIZE ((SizeT)4 << 20)
 +
-+static Bool is_helgrind ( void )
++static Int sync_tool_kind ( void )
 +{
-+   if (hg_tool_state == 0 && VG_(details).name != NULL)
-+      hg_tool_state = (VG_(strcmp)(VG_(details).name, "Helgrind") == 0) ? 2 : 1;
-+   return hg_tool_state == 2;
++   if (hg_tool_state == 0 && VG_(details).name != NULL) {
++      if (VG_(strcmp)(VG_(details).name, "Helgrind") == 0)
++         hg_tool_state = 2;
++      else if (VG_(strcmp)(VG_(details).name, "drd") == 0)
++         hg_tool_state = 3;
++      else
++         hg_tool_state = 1;
++   }
++   return hg_tool_state;
 +}
++
++static Bool is_helgrind ( void ) { return sync_tool_kind() == 2; }
++static Bool is_drd      ( void ) { return sync_tool_kind() == 3; }
 +
 +static const HChar* const sync_names[S_N] = {
 +   "pthread_mutex_lock",      "pthread_mutex_unlock",
@@ -6019,14 +6029,31 @@ index 0000000..2e8f907
 +   }
 +}
 +
-+void VG_(zos_helgrind_set_my_pthread_t) ( ThreadId tid )
++static UWord drd_creq ( ThreadId tid, UWord req,
++                        UWord a1, UWord a2, UWord a3, UWord a4 )
 +{
-+   if (is_helgrind()) {
-+      pthread_t me = pthread_self();
-+      UWord me_w = 0;
-+      VG_(memcpy)( &me_w, &me, sizeof(me) <= sizeof(me_w) ? sizeof(me) : sizeof(me_w) );
-+      hg_creq( tid, _VG_USERREQ__HG_SET_MY_PTHREAD_T, me_w, 0, 0, 0 );
++   UWord args[6] = { req, a1, a2, a3, a4, 0 };
++   UWord ret = 0;
++   if (is_drd() && VG_(needs).client_requests
++       && VG_(tdict).tool_handle_client_request) {
++      VG_TRACK( start_client_code, tid, 0 );
++      VG_(tdict).tool_handle_client_request( tid, args, &ret );
 +   }
++   return ret;
++}
++
++static MutexT drd_mtx_type_from_attr ( const pthread_mutexattr_t* attr )
++{
++   int ty = 0;
++   if (!attr || pthread_mutexattr_gettype( attr, &ty ) != 0)
++      return mutex_type_default_mutex;
++#ifdef PTHREAD_MUTEX_RECURSIVE
++   if (ty == PTHREAD_MUTEX_RECURSIVE) return mutex_type_recursive_mutex;
++#endif
++#ifdef PTHREAD_MUTEX_ERRORCHECK
++   if (ty == PTHREAD_MUTEX_ERRORCHECK) return mutex_type_errorcheck_mutex;
++#endif
++   return mutex_type_default_mutex;
 +}
 +
 +typedef struct {
@@ -6034,8 +6061,32 @@ index 0000000..2e8f907
 +   Addr     start;    /* the start routine's descriptor */
 +   ULong    arg;
 +   Addr     sp0;      /* its R4 at the start: back there, it returned */
++   Bool     joinable;
 +} NewThread;
 +static NewThread* new_threads;   /* by thread id (VG_N_THREADS) */
++
++void VG_(zos_helgrind_set_my_pthread_t) ( ThreadId tid )
++{
++   if (is_helgrind() || is_drd()) {
++      pthread_t me = pthread_self();
++      UWord me_w = 0;
++      VG_(memcpy)( &me_w, &me, sizeof(me) <= sizeof(me_w) ? sizeof(me) : sizeof(me_w) );
++      if (is_helgrind()) {
++         hg_creq( tid, _VG_USERREQ__HG_SET_MY_PTHREAD_T, me_w, 0, 0, 0 );
++      } else {
++         if (tid == 1) {
++            static const pthread_cond_t c_init = PTHREAD_COND_INITIALIZER;
++            drd_creq( tid, VG_USERREQ_DRD_SET_PTHREAD_COND_INITIALIZER,
++                      (UWord)&c_init, sizeof(c_init), 0, 0 );
++         }
++         drd_creq( tid, VG_USERREQ_DRD_SET_PTHREADID, me_w, 0, 0, 0 );
++         if (tid != 1 && new_threads) {
++            drd_creq( tid, VG_USERREQ_DRD_SET_JOINABLE,
++                      me_w, new_threads[tid].joinable ? 1 : 0, 0, 0 );
++         }
++      }
++   }
++}
 +
 +static void* thread_main ( void* p )
 +{
@@ -6148,6 +6199,64 @@ index 0000000..2e8f907
 +               break;
 +            case S_RW_UNLOCK:
 +               hg_creq( tid, _VG_USERREQ__HG_PTHREAD_RWLOCK_UNLOCK_PRE, a1, 0, 0, 0 );
++               break;
++            default:
++               break;
++         }
++      } else if (is_drd()) {
++         switch (which) {
++            case S_MTX_INIT:
++               drd_creq( tid, VG_USERREQ_DRD_PRE_MUTEX_INIT,
++                         a1, (UWord)drd_mtx_type_from_attr((const pthread_mutexattr_t*)a2), 0, 0 );
++               break;
++            case S_MTX_DESTROY:
++               drd_creq( tid, VG_USERREQ_DRD_PRE_MUTEX_DESTROY, a1, 0, 0, 0 );
++               break;
++            case S_LOCK:
++               drd_creq( tid, VG_USERREQ_DRD_PRE_MUTEX_LOCK,
++                         a1, (UWord)mutex_type_unknown, 0, 0 );
++               break;
++            case S_TRYLOCK:
++               drd_creq( tid, VG_USERREQ_DRD_PRE_MUTEX_LOCK,
++                         a1, (UWord)mutex_type_unknown, 1, 0 );
++               break;
++            case S_UNLOCK:
++               drd_creq( tid, VG_USERREQ_DRD_PRE_MUTEX_UNLOCK,
++                         a1, (UWord)mutex_type_unknown, 0, 0 );
++               break;
++            case S_CND_INIT:
++               drd_creq( tid, VG_USERREQ_DRD_PRE_COND_INIT, a1, 0, 0, 0 );
++               break;
++            case S_CND_DESTROY:
++               drd_creq( tid, VG_USERREQ_DRD_PRE_COND_DESTROY, a1, 0, 0, 0 );
++               break;
++            case S_WAIT:
++            case S_TIMEDWAIT:
++               drd_creq( tid, VG_USERREQ_DRD_PRE_COND_WAIT,
++                         a1, a2, (UWord)mutex_type_unknown, 0 );
++               break;
++            case S_SIGNAL:
++               drd_creq( tid, VG_USERREQ_DRD_PRE_COND_SIGNAL, a1, 0, 0, 0 );
++               break;
++            case S_BROADCAST:
++               drd_creq( tid, VG_USERREQ_DRD_PRE_COND_BROADCAST, a1, 0, 0, 0 );
++               break;
++            case S_RW_INIT:
++               drd_creq( tid, VG_USERREQ_DRD_PRE_RWLOCK_INIT, a1, 0, 0, 0 );
++               break;
++            case S_RW_DESTROY:
++               drd_creq( tid, VG_USERREQ_DRD_PRE_RWLOCK_DESTROY, a1, 0, 0, 0 );
++               break;
++            case S_RW_RDLOCK:
++            case S_RW_TRYRDLOCK:
++               drd_creq( tid, VG_USERREQ_DRD_PRE_RWLOCK_RDLOCK, a1, 0, 0, 0 );
++               break;
++            case S_RW_WRLOCK:
++            case S_RW_TRYWRLOCK:
++               drd_creq( tid, VG_USERREQ_DRD_PRE_RWLOCK_WRLOCK, a1, 0, 0, 0 );
++               break;
++            case S_RW_UNLOCK:
++               drd_creq( tid, VG_USERREQ_DRD_PRE_RWLOCK_UNLOCK, a1, 0, 0, 0 );
 +               break;
 +            default:
 +               break;
@@ -6297,6 +6406,70 @@ index 0000000..2e8f907
 +            default:
 +               break;
 +         }
++      } else if (is_drd()) {
++         switch (which) {
++            case S_MTX_INIT:
++               drd_creq( tid, VG_USERREQ_DRD_POST_MUTEX_INIT, a1, 0, 0, 0 );
++               break;
++            case S_MTX_DESTROY:
++               drd_creq( tid, VG_USERREQ_DRD_POST_MUTEX_DESTROY,
++                         a1, (UWord)mutex_type_unknown, 0, 0 );
++               break;
++            case S_LOCK:
++            case S_TRYLOCK:
++               drd_creq( tid, VG_USERREQ_DRD_POST_MUTEX_LOCK,
++                         a1, rc == 0 ? 1 : 0, 0, 0 );
++               break;
++            case S_UNLOCK:
++               drd_creq( tid, VG_USERREQ_DRD_POST_MUTEX_UNLOCK, a1, 0, 0, 0 );
++               break;
++            case S_CND_INIT:
++               drd_creq( tid, VG_USERREQ_DRD_POST_COND_INIT, a1, 0, 0, 0 );
++               break;
++            case S_CND_DESTROY:
++               drd_creq( tid, VG_USERREQ_DRD_POST_COND_DESTROY,
++                         a1, rc == 0 ? 1 : 0, 0, 0 );
++               break;
++            case S_WAIT:
++               drd_creq( tid, VG_USERREQ_DRD_POST_COND_WAIT,
++                         a1, a2, rc == 0 ? 1 : 0, 0 );
++               break;
++            case S_TIMEDWAIT:
++               drd_creq( tid, VG_USERREQ_DRD_POST_COND_WAIT,
++                         a1, a2, (rc == 0 || rc == ETIMEDOUT) ? 1 : 0, 0 );
++               break;
++            case S_SIGNAL:
++               drd_creq( tid, VG_USERREQ_DRD_POST_COND_SIGNAL, a1, 0, 0, 0 );
++               break;
++            case S_BROADCAST:
++               drd_creq( tid, VG_USERREQ_DRD_POST_COND_BROADCAST, a1, 0, 0, 0 );
++               break;
++            case S_JOIN:
++               if (rc == 0)
++                  drd_creq( tid, VG_USERREQ_DRD_POST_THREAD_JOIN, a1, 0, 0, 0 );
++               break;
++            case S_RW_INIT:
++               drd_creq( tid, VG_USERREQ_DRD_POST_RWLOCK_INIT, a1, 0, 0, 0 );
++               break;
++            case S_RW_DESTROY:
++               drd_creq( tid, VG_USERREQ_DRD_POST_RWLOCK_DESTROY, a1, 0, 0, 0 );
++               break;
++            case S_RW_RDLOCK:
++            case S_RW_TRYRDLOCK:
++               drd_creq( tid, VG_USERREQ_DRD_POST_RWLOCK_RDLOCK,
++                         a1, rc == 0 ? 1 : 0, 0, 0 );
++               break;
++            case S_RW_WRLOCK:
++            case S_RW_TRYWRLOCK:
++               drd_creq( tid, VG_USERREQ_DRD_POST_RWLOCK_WRLOCK,
++                         a1, rc == 0 ? 1 : 0, 0, 0 );
++               break;
++            case S_RW_UNLOCK:
++               drd_creq( tid, VG_USERREQ_DRD_POST_RWLOCK_UNLOCK, a1, 0, 0, 0 );
++               break;
++            default:
++               break;
++         }
 +      }
 +      if (which == S_JOIN && a2 && rc == 0)
 +         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid, a2, sizeof(void*) );
@@ -6340,7 +6513,6 @@ index 0000000..2e8f907
 +      LibVEX_GuestS390X_initialise( &ctst->arch.vex );
 +      VG_(memset)( &ctst->arch.vex_shadow1, 0, sizeof(ctst->arch.vex_shadow1) );
 +      VG_(memset)( &ctst->arch.vex_shadow2, 0, sizeof(ctst->arch.vex_shadow2) );
-+      VG_TRACK( pre_thread_ll_create, tid, ctid );
 +      if (!new_threads)
 +         new_threads = VG_(calloc)( "syswrap-zos.threads", VG_N_THREADS,
 +                                    sizeof(NewThread) );
@@ -6350,6 +6522,26 @@ index 0000000..2e8f907
 +      nt->arg = VG_(zos_readable)(g->guest_r4 + 2200, 8)
 +                ? *(const ULong*)(g->guest_r4 + 2200) : 0;
 +      nt->sp0 = top - 8192;   /* (R4, biased by 2048) */
++      /* Seed initial SP/IA/LR before pre_thread_ll_create so DRD's sg_init()
++         sees VG_(get_SP)(ctid) != 0 and captures a valid initial stacktrace. */
++      ctst->arch.vex.guest_r4 = nt->sp0;
++      ctst->arch.vex.guest_r7 = ent_pthread_exit - 2;
++      if (a3 && VG_(zos_readable)(a3, 16)) {
++         ctst->arch.vex.guest_r5 = ((const ULong*)a3)[0];
++         ctst->arch.vex.guest_r6 = ((const ULong*)a3)[1];
++         ctst->arch.vex.guest_IA = ctst->arch.vex.guest_r6;
++      }
++      VG_TRACK( pre_thread_ll_create, tid, ctid );
++      nt->joinable = True;
++      if (a2) {
++         int dstate = 0;
++         if (pthread_attr_getdetachstate( (const pthread_attr_t*)a2, &dstate ) == 0
++#ifdef PTHREAD_CREATE_DETACHED
++             && dstate == PTHREAD_CREATE_DETACHED
++#endif
++            )
++            nt->joinable = False;
++      }
 +      /* Match main stack permissions: NOACCESS below redzone, 0xA5 fill
 +         across [sp0 - VG_STACK_REDZONE_SZB, sp0 + 2048). The child marks
 +         the live range with new_mem_brk in thread_wrapper() once running
@@ -6366,6 +6558,12 @@ index 0000000..2e8f907
 +      if (rc == 0) {
 +         VG_(memcpy)( (void*)a1, &pt, sizeof(pt) );
 +         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid, a1, sizeof(pt) );
++         if (is_drd()) {
++            pthread_t self = pthread_self();
++            UWord self_w = 0;
++            VG_(memcpy)( &self_w, &self, sizeof(self) <= sizeof(self_w) ? sizeof(self) : sizeof(self_w) );
++            drd_creq( tid, VG_USERREQ_DRD_START_NEW_SEGMENT, self_w, 0, 0, 0 );
++         }
 +      } else {
 +         Bool need_discard = False;
 +         VG_TRACK( pre_thread_ll_exit, ctid );
@@ -9317,6 +9515,145 @@ index 238d1c9..2413454 100644
     VG_(umsg)("in a web browser, click on \"Load...\", "
               "and then select the file\n");
     VG_(umsg)("  %s\n", dhat_out_file);
+diff --git a/drd/drd_main.c b/drd/drd_main.c
+index 4c97dd3..af3e311 100644
+--- a/drd/drd_main.c
++++ b/drd/drd_main.c
+@@ -502,9 +502,17 @@ static __inline__
+ void drd_start_using_mem_stack2(const DrdThreadId tid, const Addr a,
+                                 const SizeT len)
+ {
++#if defined(VGO_zos)
++   if (a >= VG_STACK_REDZONE_SZB) {
++      DRD_(thread_set_stack_min)(tid, a - VG_STACK_REDZONE_SZB);
++      if (len > 0)
++         drd_start_using_mem(a - VG_STACK_REDZONE_SZB, len, True);
++   }
++#else
+    DRD_(thread_set_stack_min)(tid, a - VG_STACK_REDZONE_SZB);
+    drd_start_using_mem(a - VG_STACK_REDZONE_SZB, len + VG_STACK_REDZONE_SZB,
+                        True);
++#endif
+ }
+ 
+ static __inline__
+@@ -522,9 +530,16 @@ static __inline__
+ void drd_stop_using_mem_stack2(const DrdThreadId tid, const Addr a,
+                                const SizeT len)
+ {
++#if defined(VGO_zos)
++   if (a + len >= VG_STACK_REDZONE_SZB)
++      DRD_(thread_set_stack_min)(tid, a + len - VG_STACK_REDZONE_SZB);
++   if (len > 0)
++      drd_stop_using_mem(a + 2048, len, True);
++#else
+    DRD_(thread_set_stack_min)(tid, a + len - VG_STACK_REDZONE_SZB);
+    drd_stop_using_mem(a - VG_STACK_REDZONE_SZB, len + VG_STACK_REDZONE_SZB,
+                       True);
++#endif
+ }
+ 
+ static __inline__
+@@ -739,7 +754,7 @@ void drd__atfork_child(ThreadId tid)
+ 
+ static void DRD_(post_clo_init)(void)
+ {
+-#if defined(VGO_linux) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
++#if defined(VGO_linux) || defined(VGO_zos) || defined(VGO_darwin) || defined(VGO_solaris) || defined(VGO_freebsd)
+    /* fine */
+ #else
+    VG_(printf)("\nWARNING: DRD has not yet been tested on this operating system.\n\n");
+diff --git a/drd/drd_malloc_wrappers.c b/drd/drd_malloc_wrappers.c
+index 682ba08..853b9a7 100644
+--- a/drd/drd_malloc_wrappers.c
++++ b/drd/drd_malloc_wrappers.c
+@@ -23,6 +23,10 @@
+ #include "drd_malloc_wrappers.h"
+ #include "drd_thread.h"
+ #include "pub_tool_basics.h"
++#if defined(VGO_zos)
++#include "pub_core_basics.h"
++#include "pub_core_syscall.h"   /* VG_(zos_le_*) */
++#endif
+ #include "pub_tool_execontext.h"
+ #include "pub_tool_hashtable.h"
+ #include "pub_tool_libcassert.h"
+@@ -101,6 +105,16 @@ void DRD_(malloclike_block)(const ThreadId tid, const Addr p, const SizeT size)
+    mc->data  = p;
+    mc->size  = size;
+    mc->where = VG_(record_ExeContext)(tid, 0);
++#if defined(VGO_zos)
++   {
++      DRD_Chunk* stale;
++      while ((stale = (DRD_Chunk*)VG_(HT_remove)(s_malloc_list, (UWord)p)) != NULL) {
++         if (stale->size > 0)
++            s_stop_using_mem_callback(stale->data, stale->size);
++         VG_(free)(stale);
++      }
++   }
++#endif
+    VG_(HT_add_node)(s_malloc_list, mc);
+ }
+ 
+@@ -110,7 +124,15 @@ static void handle_free(ThreadId tid, void* p)
+ 
+    tl_assert(p);
+    success = DRD_(freelike_block)(tid, (Addr)p, True);
++#if defined(VGO_zos)
++   if (!success && VG_(zos_le_size)(p)) {
++      VG_(zos_le_free)(p);
++      return;
++   }
++   if (!success) return;
++#else
+    tl_assert(success);
++#endif
+ }
+ 
+ /**
+@@ -199,8 +221,14 @@ static void* drd_realloc(ThreadId tid, void* p_old, SizeT new_size)
+    mc = VG_(HT_lookup)(s_malloc_list, (UWord)p_old);
+    if (mc == NULL)
+    {
++#if defined(VGO_zos)
++      if (VG_(zos_le_size)(p_old))
++         return VG_(zos_le_realloc)(p_old, new_size);
++      return NULL;
++#else
+       tl_assert(0);
+       return NULL;
++#endif
+    }
+ 
+    old_size = mc->size;
+@@ -239,6 +267,16 @@ static void* drd_realloc(ThreadId tid, void* p_old, SizeT new_size)
+          mc->data  = (Addr)p_new;
+          mc->size  = new_size;
+          mc->where = VG_(record_ExeContext)(tid, 0);
++#if defined(VGO_zos)
++         {
++            DRD_Chunk* stale;
++            while ((stale = (DRD_Chunk*)VG_(HT_remove)(s_malloc_list, (UWord)p_new)) != NULL) {
++               if (stale->size > 0)
++                  s_stop_using_mem_callback(stale->data, stale->size);
++               VG_(free)(stale);
++            }
++         }
++#endif
+          VG_(HT_add_node)(s_malloc_list, mc);
+          s_start_using_mem_callback((Addr)p_new, new_size, 0/*ec_uniq*/);
+       }
+@@ -310,7 +348,9 @@ static SizeT drd_malloc_usable_size(ThreadId tid, void* p)
+    DRD_Chunk* mc;
+ 
+    mc = VG_(HT_lookup)(s_malloc_list, (UWord)p);
+-
++#if defined(VGO_zos)
++   if (!mc) return VG_(zos_le_size)(p);
++#endif
+    return mc ? mc->size : 0;
+ }
+ 
 diff --git a/helgrind/hg_main.c b/helgrind/hg_main.c
 index 5aed987..52c343b 100644
 --- a/helgrind/hg_main.c

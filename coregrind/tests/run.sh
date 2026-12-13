@@ -94,9 +94,9 @@ if clang -m64 -g -fzos-le-char-mode=ascii -fPIC -shared -o libdwarf_dll.so "$her
    && [ -s libdwarf_dll.x ] \
    && clang -m64 -O2 -g -fzos-le-char-mode=ascii -o dwarf_lines "$here/dwarf_lines.c" libdwarf_dll.x; then
   LIBPATH="$T:${LIBPATH:-/usr/lib:/lib}" "$MC" ./dwarf_lines > dwarf_inl.out 2>&1
-  check "dwarf: exe+inline lines" 'grep -q "inline_overflow (dwarf_lines.c:15)" dwarf_inl.out && grep -q "outer_caller (dwarf_lines.c:22)" dwarf_inl.out && grep -q "outer_caller (dwarf_lines.c:20)" dwarf_inl.out && grep -q "main (dwarf_lines.c:33)" dwarf_inl.out'
+  check "dwarf: exe+inline lines" 'grep -q "inline_overflow (.*dwarf_lines\.c:15)" dwarf_inl.out && grep -q "outer_caller (.*dwarf_lines\.c:22)" dwarf_inl.out && grep -q "outer_caller (.*dwarf_lines\.c:20)" dwarf_inl.out && grep -q "main (.*dwarf_lines\.c:33)" dwarf_inl.out'
   LIBPATH="$T:${LIBPATH:-/usr/lib:/lib}" "$MC" ./dwarf_lines dll > dwarf_dll.out 2>&1
-  check "dwarf: shared DLL lines" 'grep -q "dwarf_dll_bug (dwarf_dll.c:9)" dwarf_dll.out && grep -q "dwarf_dll_bug (dwarf_dll.c:8)" dwarf_dll.out && grep -q "main (dwarf_lines.c:29)" dwarf_dll.out'
+  check "dwarf: shared DLL lines" 'grep -q "dwarf_dll_bug (.*dwarf_dll\.c:9)" dwarf_dll.out && grep -q "dwarf_dll_bug (.*dwarf_dll\.c:8)" dwarf_dll.out && grep -q "main (.*dwarf_lines\.c:29)" dwarf_dll.out'
 else
   echo "[DIFFERENT] dwarf: exe+inline lines"
   echo "[DIFFERENT] dwarf: shared DLL lines"
@@ -147,9 +147,9 @@ if [ -x "$BDIR/helgrind-s390x-zos" ] && [ -f "$here/helgrind_test.c" ]; then
   "$BDIR/helgrind-s390x-zos" ./helgrind_test > hg_clean.out 2>&1
   check "helgrind: synced clean" 'grep -q "helgrind clean: cnt=200 heap=200 handoff=777 rw=42 ret=123" hg_clean.out && grep -q "ERROR SUMMARY: 0 errors" hg_clean.out'
   "$BDIR/helgrind-s390x-zos" ./helgrind_test race > hg_race.out 2>&1
-  check "helgrind: data race" 'grep -q "Possible data race" hg_race.out && grep -q "race_worker (helgrind_test.c:" hg_race.out'
+  check "helgrind: data race" 'grep -q "Possible data race" hg_race.out && grep -q "race_worker (.*helgrind_test\.c:" hg_race.out'
   "$BDIR/helgrind-s390x-zos" ./helgrind_test lockorder > hg_lo.out 2>&1
-  check "helgrind: lock order" 'grep -q "violated" hg_lo.out && grep -q "lo_t2 (helgrind_test.c:" hg_lo.out'
+  check "helgrind: lock order" 'grep -q "violated" hg_lo.out && grep -q "lo_t2 (.*helgrind_test\.c:" hg_lo.out'
   "$BDIR/helgrind-s390x-zos" ./helgrind_test holdexit > hg_he.out 2>&1
   check "helgrind: lock held on exit" 'grep -q "Exiting thread still holds 1 lock" hg_he.out'
 fi
@@ -157,7 +157,7 @@ if [ -x "$BDIR/drd-s390x-zos" ] && [ -x ./helgrind_test ]; then
   "$BDIR/drd-s390x-zos" ./helgrind_test > drd_clean.out 2>&1
   check "drd: synced clean" 'grep -q "helgrind clean: cnt=200 heap=200 handoff=777 rw=42 ret=123" drd_clean.out && grep -q "ERROR SUMMARY: 0 errors" drd_clean.out'
   "$BDIR/drd-s390x-zos" ./helgrind_test race > drd_race.out 2>&1
-  check "drd: data race" 'grep -q "Conflicting " drd_race.out && grep -q "race_worker (helgrind_test.c:" drd_race.out'
+  check "drd: data race" 'grep -q "Conflicting " drd_race.out && grep -q "race_worker (.*helgrind_test\.c:" drd_race.out'
   "$BDIR/drd-s390x-zos" ./helgrind_test holdexit > drd_he.out 2>&1
   check "drd: lock held on exit" 'grep -q "Mutex still locked at thread exit" drd_he.out'
 fi

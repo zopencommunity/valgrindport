@@ -12,11 +12,14 @@
 #include <string.h>
 
 volatile uint64_t rw_target = 0;
+volatile uint64_t rw_ebcdic = 0;
 
 __attribute__((noinline))
 static void step_init(void)
 {
    rw_target = 0x1111111122222222ULL;
+   /* "HTTP ABC" in CP1047 EBCDIC */
+   rw_ebcdic = 0xC8E3E3D740C1C2C3ULL;
 }
 
 __attribute__((noinline))
@@ -51,6 +54,9 @@ int main(int argc, char** argv)
    if (argc > 1 && strcmp(argv[1], "crash") == 0) {
       volatile int* bad = (volatile int*)(uintptr_t)rw_target;
       return crash_use(bad);
+   }
+   if (argc > 1 && strcmp(argv[1], "nonzero") == 0) {
+      return 7;
    }
    return 0;
 }

@@ -907,14 +907,19 @@ DLCB DLL leak roots, stack-trace object names, `fork()`, ESA/390
     native syscall `pre_mem_write`/`post_mem_write` into circular
     execution-trace and reversible store undo-log ring buffers.
   - Supports automatic fatal-signal (`SIGSEGV`/`SIGABRT`/etc.) crash
-    post-mortem reports (source-line execution history + recent stores),
-    interactive (`--interactive=yes`) and scripted (`--commands=...`)
-    time-travel commands (`b`/`f`, `bl`/`fl`, `goto`, `find <0xVAL>`,
-    `rw`/`fw` reverse & forward watchpoints, `who`, `x`, `bt`, `hist`,
-    `stores`), rolling live client memory backward/forward and walking
-    restored XPLINK-64 stacks with full z/OS DWARF `file.c:line` frames.
+    post-mortem reports (source-line execution history, inline ASCII or
+    EBCDIC source context, `SIGSEGV`/`SIGBUS` register auto-blame tracing
+    bad pointers back to the last non-stack write, and recent stores
+    tagged with `[syscall:<name>]`), `--dump-on-nonzero=yes`, and
+    interactive (`--interactive=yes`) or scripted (`--commands=...`)
+    time-travel commands (`b`/`f`, `bl`/`fl`, `list`/`src`, `regs`,
+    `$r0..$r15`/`$sp`/`$lr`/`$ia` arguments, `goto`, `find <0xVAL>`,
+    `rw`/`fw` reverse & forward watchpoints, `who`, `diff <s1> [s2] [ns]`,
+    dual ASCII + CP1047 EBCDIC `x`, `bt`, `hist`, `stores`), rolling live
+    client memory backward/forward and walking restored XPLINK-64 stacks
+    with full z/OS DWARF `file.c:line` frames.
   - Covered by `coregrind/tests/rewind_test.c` in `coregrind/tests/run.sh`
-    (51/51 in `run.sh`, `totalTests:73` / `actualFailures:0` in
+    (52/52 in `run.sh`, `totalTests:74` / `actualFailures:0` in
     `zopen_vg_check`).
 
 `coregrind/zos-todo.c` names what is left (10 stubs, each a panic

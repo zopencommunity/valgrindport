@@ -11,6 +11,7 @@
 # naming itself (coregrind/zos-todo.c). OUT_DIR/unresolved.txt lists
 # what the binder could not find.
 set -u
+PORT_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 V=$(cd "${1:?usage: build.sh VALGRIND_TREE [OUT_DIR]}" && pwd)
 B=${2:-$PWD/cgbuild}; rm -rf "$B"; mkdir -p "$B"
 CF="-m64 -march=z14 -fzos-le-char-mode=ascii -fno-short-enums -O1 \
@@ -155,7 +156,6 @@ link_tool dhat       dhat       "" dh_main.c
 link_tool helgrind   helgrind   "" hg_addrdescr.c hg_basics.c hg_errors.c hg_lock_n_thread.c hg_main.c hg_wordset.c libhb_core.c
 link_tool drd        drd        "-Wno-unused-parameter" drd_barrier.c drd_clientobj.c drd_clientreq.c drd_cond.c drd_cond_initializer.c drd_error.c drd_hb.c drd_load_store.c drd_main.c drd_malloc_wrappers.c drd_mutex.c drd_rwlock.c drd_semaphore.c drd_suppression.c
 # Port-local tools (in valgrindport/rewind, outside upstream valgrind tree)
-PORT_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 if [ -f "$PORT_ROOT/rewind/rw_main.c" ]; then
   o=$B/t_rewind_rw_main.o
   clang $CF -c "$PORT_ROOT/rewind/rw_main.c" -o $o 2> $o.err || { echo "FAIL rewind/rw_main.c: $(grep -m1 error: $o.err)"; fail=1; }

@@ -163,11 +163,16 @@ if [ -x "$BDIR/drd-s390x-zos" ] && [ -x ./helgrind_test ]; then
 fi
 if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
   clang -m64 -g -fzos-le-char-mode=ascii -o rewind_test "$here/rewind_test.c" || exit 2
-  # Crash post-mortem: automatic source history + stores leading up to SIGSEGV
+  # Crash post-mortem: automatic source context + auto-blame + stores leading up to SIGSEGV
   "$BDIR/rewind-s390x-zos" ./rewind_test crash > rw_crash.out 2>&1 || true
-  check "rewind: crash post-mortem" 'grep -q "Rewind stopped on fatal signal 11" rw_crash.out && grep -q "crash_use (.*rewind_test\.c:" rw_crash.out && grep -q "step_corrupt (.*rewind_test\.c:" rw_crash.out && grep -q "deadbeef" rw_crash.out'
-  # Scripted find + reverse watchpoint + memory rollback + forward replay (ASLR-independent)
+  check "rewind: crash post-mortem + auto-blame" 'grep -q "Rewind stopped on fatal signal 11" rw_crash.out && grep -q "Auto-blame: register .* holds unreadable address 0xdeadbeef" rw_crash.out && grep -q "crash_use (.*rewind_test\.c:" rw_crash.out && grep -q "step_corrupt (.*rewind_test\.c:" rw_crash.out && grep -q "=>.*rw_target = 0x00000000deadbeefULL" rw_crash.out'
+  # Scripted find + reverse watchpoint + memory rollback + forward replay + dual ASCII/EBCDIC x
   "$BDIR/rewind-s390x-zos" --commands="find 0xdeadbeef; x; rw; x; rw; x; fw; x; q" ./rewind_test > rw_script.out 2>&1
-  check "rewind: reverse watchpoint + memory rollback" 'grep -q "Found write of 0xdeadbeef" rw_script.out && grep -q "step_corrupt (.*rewind_test\.c:" rw_script.out && grep -q "step_update (.*rewind_test\.c:" rw_script.out && grep -q "step_init (.*rewind_test\.c:" rw_script.out && grep -q "33333333 44444444" rw_script.out && grep -q "11111111 22222222" rw_script.out'
+  check "rewind: reverse watchpoint + memory rollback" 'grep -q "Found write of 0xdeadbeef" rw_script.out && grep -q "step_corrupt (.*rewind_test\.c:" rw_script.out && grep -q "step_update (.*rewind_test\.c:" rw_script.out && grep -q "step_init (.*rewind_test\.c:" rw_script.out && grep -q "33333333 44444444" rw_script.out && grep -q "A|3333DDDD|" rw_script.out && grep -q "11111111 22222222" rw_script.out'
   check "rewind: forward replay" 'grep -q "Forward watchpoint hit" rw_script.out && grep -q "11111111 22222222" rw_script.out'
+  # Scripted regs + list + EBCDIC dump + diff + --dump-on-nonzero
+  "$BDIR/rewind-s390x-zos" --commands="regs; find 0xc8e3e3d740c1c2c3; fw; x; list 1; diff ns; q" ./rewind_test > rw_v2.out 2>&1
+  "$BDIR/rewind-s390x-zos" --dump-on-nonzero=yes ./rewind_test > rw_ok.out 2>&1
+  "$BDIR/rewind-s390x-zos" --dump-on-nonzero=yes ./rewind_test nonzero > rw_nz.out 2>&1 || true
+  check "rewind: regs + ebcdic + diff + nonzero" 'grep -q "Stop-point GPR snapshot" rw_v2.out && grep -q "r10=0x" rw_v2.out && grep -q "E|HTTP ABC|" rw_v2.out && grep -q "=>.*rw_ebcdic" rw_v2.out && grep -q "Memory diff" rw_v2.out && ! grep -q "Rewind summary" rw_ok.out && grep -q "Rewind summary on non-zero exit (7)" rw_nz.out'
 fi

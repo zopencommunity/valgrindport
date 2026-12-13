@@ -161,3 +161,13 @@ if [ -x "$BDIR/drd-s390x-zos" ] && [ -x ./helgrind_test ]; then
   "$BDIR/drd-s390x-zos" ./helgrind_test holdexit > drd_he.out 2>&1
   check "drd: lock held on exit" 'grep -q "Mutex still locked at thread exit" drd_he.out'
 fi
+if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
+  clang -m64 -g -fzos-le-char-mode=ascii -o rewind_test "$here/rewind_test.c" || exit 2
+  # Crash post-mortem: automatic source history + stores leading up to SIGSEGV
+  "$BDIR/rewind-s390x-zos" ./rewind_test crash > rw_crash.out 2>&1 || true
+  check "rewind: crash post-mortem" 'grep -q "Rewind stopped on fatal signal 11" rw_crash.out && grep -q "crash_use (.*rewind_test\.c:" rw_crash.out && grep -q "step_corrupt (.*rewind_test\.c:" rw_crash.out && grep -q "deadbeef" rw_crash.out'
+  # Scripted find + reverse watchpoint + memory rollback + forward replay (ASLR-independent)
+  "$BDIR/rewind-s390x-zos" --commands="find 0xdeadbeef; x; rw; x; rw; x; fw; x; q" ./rewind_test > rw_script.out 2>&1
+  check "rewind: reverse watchpoint + memory rollback" 'grep -q "Found write of 0xdeadbeef" rw_script.out && grep -q "step_corrupt (.*rewind_test\.c:" rw_script.out && grep -q "step_update (.*rewind_test\.c:" rw_script.out && grep -q "step_init (.*rewind_test\.c:" rw_script.out && grep -q "33333333 44444444" rw_script.out && grep -q "11111111 22222222" rw_script.out'
+  check "rewind: forward replay" 'grep -q "Forward watchpoint hit" rw_script.out && grep -q "11111111 22222222" rw_script.out'
+fi

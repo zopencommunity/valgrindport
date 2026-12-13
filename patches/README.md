@@ -898,6 +898,24 @@ DLCB DLL leak roots, stack-trace object names, `fork()`, ESA/390
     `run.sh`, `totalTests:70` / `actualFailures:0` in `zopen_vg_check`;
     `xz -T4` runs with `0 errors` and `curl -I https://example.com`
     completes cleanly).
+- **Rewind (`--tool=rewind`, VEX time-travel & reverse-watchpoint debugger)**:
+  - Implemented cleanly as a port-local tool in `rewind/rw_main.c`
+    (zero changes to upstream Valgrind patches), built as
+    `rewind-s390x-zos` in `coregrind/build.sh`, enabled in `zvex/valgrind`,
+    and installed in `buildenv`.
+  - Instruments `Ist_IMark`, `Ist_Store`, `Ist_StoreG`, `Ist_CAS`, and
+    native syscall `pre_mem_write`/`post_mem_write` into circular
+    execution-trace and reversible store undo-log ring buffers.
+  - Supports automatic fatal-signal (`SIGSEGV`/`SIGABRT`/etc.) crash
+    post-mortem reports (source-line execution history + recent stores),
+    interactive (`--interactive=yes`) and scripted (`--commands=...`)
+    time-travel commands (`b`/`f`, `bl`/`fl`, `goto`, `find <0xVAL>`,
+    `rw`/`fw` reverse & forward watchpoints, `who`, `x`, `bt`, `hist`,
+    `stores`), rolling live client memory backward/forward and walking
+    restored XPLINK-64 stacks with full z/OS DWARF `file.c:line` frames.
+  - Covered by `coregrind/tests/rewind_test.c` in `coregrind/tests/run.sh`
+    (51/51 in `run.sh`, `totalTests:73` / `actualFailures:0` in
+    `zopen_vg_check`).
 
 `coregrind/zos-todo.c` names what is left (10 stubs, each a panic
 naming itself: Linux `do_syscall_for_client_WRK`, ELF/PDB debuginfo,

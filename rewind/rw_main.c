@@ -70,15 +70,26 @@ typedef struct {
    UInt         tid;        /* Valgrind ThreadId */
 } StoreRec;
 
+typedef struct {
+   ULong  exec_seq;   /* ExecRec.seq at function entry */
+   Addr   ip;         /* function entry IP */
+   UInt   tid;        /* Valgrind ThreadId */
+   UInt   _pad;
+   ULong  gpr[16];    /* guest_r0..guest_r15 snapshot */
+} RegSnap;
+
 /* Command-line options */
 static ULong        clo_exec_log        = 262144;
 static ULong        clo_store_log       = 1048576;
+static ULong        clo_reg_log         = 65536;
 static ULong        clo_dump_last       = 16;
 static Bool         clo_dump_on_exit    = False;
 static Bool         clo_dump_on_nonzero = False;
+static Bool         clo_app_only        = False;
 static Bool         clo_interactive     = False;
 static const HChar* clo_commands        = NULL;
 static const HChar* clo_stop_at         = NULL;
+static const HChar* clo_record_from     = NULL;
 
 #define MAX_WATCHES 16
 typedef struct { Addr addr; SizeT sz; } WatchSpec;
@@ -93,6 +104,11 @@ static ULong     g_exec_seq  = 0;   /* total instructions logged */
 static StoreRec* store_ring  = NULL;
 static ULong     store_cap   = 0;
 static ULong     g_store_seq = 0;   /* total stores logged */
+static ULong     g_noop_elided = 0; /* redundant old==new stores elided */
+
+static RegSnap*  reg_ring    = NULL;
+static ULong     reg_cap     = 0;
+static ULong     g_reg_seq   = 0;   /* total function-entry GPR snapshots */
 
 /* Current instruction metadata (set by rw_log_insn before stores in insn) */
 static ULong     cur_exec_seq = 0;
@@ -114,15 +130,19 @@ static const HChar* sys_w_name = NULL;
 static UChar        sys_w_old[SYS_STAGE_MAX];
 
 /* Rewind playback state (used inside rewind session at crash/stop/exit) */
-static Bool               rw_recording   = True;
-static Bool               rw_session_ran = False;
-static ULong              cur_view_exec  = 0;   /* currently inspected exec_seq */
-static ULong              mem_store_seq  = 0;   /* current store_seq in live memory */
-static Addr               last_watch_a   = 0;   /* remembered addr for bare rw/fw/who/x */
-static SizeT              last_watch_sz  = 8;
-static Bool               has_stop_regs  = False;
+static Bool               rw_recording    = True;
+static Bool               rw_session_ran  = False;
+static Bool               rw_stop_at_done = False;
+static Bool               rw_in_stop_at   = False;
+static Bool               rw_continue_req = False;
+static Bool               rw_quit_req     = False;
+static ULong              cur_view_exec   = 0;  /* currently inspected exec_seq */
+static ULong              mem_store_seq   = 0;  /* current store_seq in live memory */
+static Addr               last_watch_a    = 0;  /* remembered addr for bare rw/fw/who/x */
+static SizeT              last_watch_sz   = 8;
+static Bool               has_stop_regs   = False;
 static VexGuestS390XState stop_regs;            /* guest GPRs at crash/stop */
-static ThreadId           stop_regs_tid  = 1;
+static ThreadId           stop_regs_tid   = 1;
 
 /*--------------------------------------------------------------------*/
 /*--- EBCDIC CP1047 -> ASCII & memory read/write helpers           ---*/
@@ -266,7 +286,35 @@ static void VG_REGPARM(3) rw_log_store ( Addr addr, ULong new_val, SizeT sz )
    ULong old_val = 0;
    if (!rw_recording || !store_ring) return;
    if (!read_mem_val(addr, sz, &old_val)) return;
+   if (old_val == new_val) {
+      g_noop_elided++;
+      return;
+   }
    rw_append_store(addr, old_val, new_val, sz, 0, NULL);
+}
+
+static void VG_REGPARM(1) rw_log_regs ( Addr ip )
+{
+   ThreadId tid;
+   RegSnap* rs;
+   if (!rw_recording || !reg_ring) return;
+   tid = VG_(get_running_tid)();
+   if (tid < 1 || tid >= VG_N_THREADS) tid = 1;
+   rs = &reg_ring[g_reg_seq % reg_cap];
+   g_reg_seq++;
+   rs->exec_seq = cur_exec_seq;
+   rs->ip       = ip;
+   rs->tid      = (UInt)tid;
+   rs->_pad     = 0;
+   VG_(memcpy)(rs->gpr, &VG_(threads)[tid].arch.vex.guest_r0, 16 * sizeof(ULong));
+}
+
+static void rw_record_from_hit ( void )
+{
+   if (rw_recording) return;
+   rw_recording = True;
+   if (VG_(clo_verbosity) >= 1)
+      VG_(umsg)("Rewind: recording started at '%s'\n", clo_record_from);
 }
 
 static void VG_REGPARM(2) rw_log_mem_pre ( Addr addr, SizeT sz )
@@ -365,7 +413,8 @@ static void rw_enter_session ( Int fatalsig, Long exit_rc, ThreadId stop_tid,
 
 static void rw_stop_at_hit ( void )
 {
-   if (rw_session_ran) return;
+   if (rw_stop_at_done) return;
+   rw_stop_at_done = True;
    rw_enter_session(0, 0, VG_(get_running_tid)(), clo_stop_at);
 }
 
@@ -566,15 +615,55 @@ static ULong get_stop_gpr ( UInt reg )
    return (reg < 16) ? gprs[reg] : 0;
 }
 
+static const RegSnap* find_reg_snap ( ULong target_seq, UInt prefer_tid )
+{
+   ULong lo, s;
+   const RegSnap* fallback = NULL;
+   if (!reg_ring || g_reg_seq == 0) return NULL;
+   lo = (g_reg_seq > reg_cap) ? (g_reg_seq - reg_cap) : 0;
+   for (s = g_reg_seq; s > lo; s--) {
+      const RegSnap* rs = &reg_ring[(s - 1) % reg_cap];
+      if (rs->exec_seq <= target_seq) {
+         if (!prefer_tid || rs->tid == prefer_tid) return rs;
+         if (!fallback) fallback = rs;
+      }
+   }
+   return fallback;
+}
+
+static ULong get_active_gpr ( UInt reg )
+{
+   if (reg >= 16) return 0;
+   if (cur_view_exec < g_exec_seq) {
+      const ExecRec* er = get_exec(cur_view_exec);
+      const RegSnap* rs = find_reg_snap(cur_view_exec, er ? er->tid : 0);
+      if (rs) return rs->gpr[reg];
+   }
+   return has_stop_regs ? get_stop_gpr(reg) : 0;
+}
+
 static void rw_cmd_regs ( void )
 {
    const ExecRec* er = get_exec(cur_view_exec);
+   UInt i;
    if (er) {
       VG_(umsg)("Rewound position (seq=%llu, T%u): IA=0x%016lx  SP(r4)=0x%016lx  LR(r7)=0x%016lx\n",
                 cur_view_exec, er->tid, er->ip, er->sp, er->lr);
    }
+   if (cur_view_exec < g_exec_seq) {
+      const RegSnap* rs = find_reg_snap(cur_view_exec, er ? er->tid : 0);
+      if (rs) {
+         const HChar* desc = VG_(describe_IP)(VG_(current_DiEpoch)(), rs->ip, NULL);
+         VG_(umsg)("Historical GPR snapshot at function entry (seq=%llu, T%u, %s):\n",
+                   rs->exec_seq, rs->tid, desc);
+         for (i = 0; i < 16; i += 2) {
+            VG_(umsg)("  r%-2u=0x%016llx  r%-2u=0x%016llx\n",
+                      i, rs->gpr[i], i + 1, rs->gpr[i + 1]);
+         }
+         return;
+      }
+   }
    if (has_stop_regs) {
-      UInt i;
       VG_(umsg)("Stop-point GPR snapshot (T%u, IA=0x%016llx):\n",
                 stop_regs_tid, stop_regs.guest_IA);
       for (i = 0; i < 16; i += 2) {
@@ -829,7 +918,7 @@ static void rw_cmd_hist ( ULong count )
          const HChar *fn = NULL, *dir = NULL;
          UInt ln = 0;
          Bool has_line = VG_(get_filename_linenum)(ep, er->ip, &fn, &dir, &ln);
-         if (has_line) {
+         if (has_line && ln > 0) {
             if (!(prev_fn && fn && VG_(strcmp)(prev_fn, fn) == 0 && ln == prev_ln)) {
                shown[n_shown++] = seq;
                prev_fn = fn;
@@ -874,7 +963,7 @@ static void rw_cmd_step_lines ( Long delta )
       if (!er) break;
       const HChar *fn = NULL, *dir = NULL;
       UInt ln = 0;
-      if (VG_(get_filename_linenum)(ep, er->ip, &fn, &dir, &ln)) {
+      if (VG_(get_filename_linenum)(ep, er->ip, &fn, &dir, &ln) && ln > 0) {
          if (!sfn || !fn || VG_(strcmp)(sfn, fn) != 0 || ln != sln) {
             sfn = fn;
             sln = ln;
@@ -960,7 +1049,7 @@ static ULong parse_val ( const HChar* s, const HChar** endp )
          UInt r = (UInt)(s[1] - '0');
          s += 2;
          if (*s >= '0' && *s <= '9') { r = r * 10 + (UInt)(*s - '0'); s++; }
-         v = has_stop_regs ? get_stop_gpr(r) : 0;
+         v = get_active_gpr(r);
       } else if (VG_(strncmp)(s, "sp", 2) == 0) {
          const ExecRec* er = get_exec(cur_view_exec);
          v = er ? er->sp : (has_stop_regs ? stop_regs.guest_r4 : 0);
@@ -1009,11 +1098,19 @@ static Bool rw_exec_cmd ( const HChar* line )
    p = skip_ws(p);
 
    if (VG_(strcmp)(cmd, "q") == 0 || VG_(strcmp)(cmd, "quit") == 0) {
+      rw_quit_req = True;
       return False;
+   } else if (VG_(strcmp)(cmd, "c") == 0 || VG_(strcmp)(cmd, "cont") == 0
+              || VG_(strcmp)(cmd, "continue") == 0) {
+      if (rw_in_stop_at) {
+         rw_continue_req = True;
+         return False;
+      }
+      VG_(umsg)("continue: only available when stopped mid-run via --stop-at=<func>.\n");
    } else if (VG_(strcmp)(cmd, "help") == 0 || VG_(strcmp)(cmd, "?") == 0) {
       VG_(umsg)("Rewind commands (registers $r0..$r15, $sp, $lr, $ia accepted as args):\n"
                 "  status              show current seq, store_seq, location\n"
-                "  regs                show current IA/SP/LR and stop-point GPRs r0..r15\n"
+                "  regs                show current IA/SP/LR and GPRs (historical when rewound)\n"
                 "  list [N]            show +/-N lines of source around current location [3]\n"
                 "  b|back [N]          rewind N instructions (default 1)\n"
                 "  f|fwd  [N]          step forward N instructions (default 1)\n"
@@ -1022,18 +1119,21 @@ static Bool rw_exec_cmd ( const HChar* line )
                 "  fw [addr [sz]]      forward watchpoint (replay through next write)\n"
                 "  who [addr [sz]]     list all recorded writes to [addr, addr+sz)\n"
                 "  find <val>          find & rewind before store that wrote <val>\n"
-                "  diff <s1> [s2] [ns] net memory changes from seq s1 to s2 (ns=non-stack)\n"
+                "  diff [s1] [s2] [ns] net memory changes from seq s1 to s2 (ns=non-stack)\n"
                 "  goto <seq>          jump to instruction sequence number\n"
                 "  bt                  print DWARF stack trace at current rewound state\n"
                 "  x [addr [len]]      hex + ASCII + EBCDIC dump at rewound memory state\n"
                 "  hist [N]            recent source-line execution history\n"
                 "  stores [N]          recent memory stores up to current point\n"
+                "  c|continue          resume execution (when stopped via --stop-at)\n"
                 "  q|quit              exit\n");
    } else if (VG_(strcmp)(cmd, "status") == 0 || VG_(strcmp)(cmd, "info") == 0) {
       const ExecRec* er = get_exec(cur_view_exec);
-      VG_(umsg)("Position: seq=%llu/%llu (min=%llu), mem_store=%llu/%llu (min=%llu)\n",
+      VG_(umsg)("Position: seq=%llu/%llu (min=%llu), mem_store=%llu/%llu (min=%llu), "
+                "reg_snaps=%llu, noop_elided=%llu\n",
                 cur_view_exec, g_exec_seq, min_exec_seq(),
-                mem_store_seq, g_store_seq, min_store_seq());
+                mem_store_seq, g_store_seq, min_store_seq(),
+                g_reg_seq, g_noop_elided);
       if (er) rw_print_loc(cur_view_exec, er);
    } else if (VG_(strcmp)(cmd, "regs") == 0) {
       rw_cmd_regs();
@@ -1172,10 +1272,13 @@ static void rw_enter_session ( Int fatalsig, Long exit_rc, ThreadId stop_tid,
                                const HChar* reason )
 {
    UInt i;
-   rw_recording   = False;
-   rw_session_ran = True;
-   cur_view_exec  = g_exec_seq;
-   mem_store_seq  = g_store_seq;
+   rw_recording    = False;
+   rw_session_ran  = True;
+   rw_in_stop_at   = (reason != NULL);
+   rw_continue_req = False;
+   rw_quit_req     = False;
+   cur_view_exec   = g_exec_seq;
+   mem_store_seq   = g_store_seq;
 
    if (stop_tid >= 1 && stop_tid < VG_N_THREADS) {
       stop_regs     = VG_(threads)[stop_tid].arch.vex;
@@ -1224,8 +1327,21 @@ static void rw_enter_session ( Int fatalsig, Long exit_rc, ThreadId stop_tid,
    if (clo_interactive)
       rw_run_repl();
 
-   /* Always restore live memory before returning to Valgrind shutdown */
+   /* Always restore live memory before returning or exiting */
    rw_sync_memory_to(g_store_seq);
+
+   if (reason) {
+      rw_in_stop_at = False;
+      if (rw_continue_req || (!rw_quit_req && !clo_interactive)) {
+         VG_(umsg)("Resuming execution from '%s'...\n", reason);
+         clo_commands   = NULL;
+         rw_session_ran = False;
+         rw_recording   = True;
+         return;
+      }
+      if (rw_quit_req)
+         VG_(exit)(0);
+   }
 }
 
 /*--------------------------------------------------------------------*/
@@ -1292,33 +1408,69 @@ static IRSB* rw_instrument ( VgCallbackClosure* closure,
       switch (st->tag) {
          case Ist_IMark: {
             Addr cia = st->Ist.IMark.addr;
-            IRTemp t_sp = newIRTemp(sbOut->tyenv, Ity_I64);
-            IRTemp t_lr = newIRTemp(sbOut->tyenv, Ity_I64);
-            IRDirty* di;
+            DiEpoch ep = VG_(current_DiEpoch)();
+            const HChar* fn = NULL;
+            const HChar* obj = NULL;
+            Bool is_app = (!clo_app_only) || VG_(get_objname)(ep, cia, &obj);
+            Bool is_fn_entry = VG_(get_fnname_if_entry)(ep, cia, &fn) && fn;
 
             addStmtToIRSB(sbOut, st);
-            addStmtToIRSB(sbOut, IRStmt_WrTmp(
-               t_sp, IRExpr_Get(offsetof(VexGuestS390XState, guest_r4), Ity_I64)));
-            addStmtToIRSB(sbOut, IRStmt_WrTmp(
-               t_lr, IRExpr_Get(offsetof(VexGuestS390XState, guest_r7), Ity_I64)));
-            di = unsafeIRDirty_0_N(
-                    3, "rw_log_insn",
-                    VG_(fnptr_to_fnentry)(&rw_log_insn),
-                    mkIRExprVec_3(mkIRExpr_HWord(cia),
-                                  IRExpr_RdTmp(t_sp),
-                                  IRExpr_RdTmp(t_lr)));
-            addStmtToIRSB(sbOut, IRStmt_Dirty(di));
 
-            if (clo_stop_at) {
-               const HChar* fn = NULL;
-               if (VG_(get_fnname_if_entry)(VG_(current_DiEpoch)(), cia, &fn)
-                   && fn && VG_(strcmp)(fn, clo_stop_at) == 0) {
-                  IRDirty* dstop = unsafeIRDirty_0_N(
-                     0, "rw_stop_at_hit",
-                     VG_(fnptr_to_fnentry)(&rw_stop_at_hit),
-                     mkIRExprVec_0());
-                  addStmtToIRSB(sbOut, IRStmt_Dirty(dstop));
+            /* --record-from=<func>: activate recording before logging this entry */
+            if (clo_record_from && is_fn_entry
+                && VG_(strcmp)(fn, clo_record_from) == 0) {
+               IRDirty* drec = unsafeIRDirty_0_N(
+                  0, "rw_record_from_hit",
+                  VG_(fnptr_to_fnentry)(&rw_record_from_hit),
+                  mkIRExprVec_0());
+               addStmtToIRSB(sbOut, IRStmt_Dirty(drec));
+            }
+
+            if (is_app) {
+               IRTemp t_sp = newIRTemp(sbOut->tyenv, Ity_I64);
+               IRTemp t_lr = newIRTemp(sbOut->tyenv, Ity_I64);
+               IRDirty* di;
+               addStmtToIRSB(sbOut, IRStmt_WrTmp(
+                  t_sp, IRExpr_Get(offsetof(VexGuestS390XState, guest_r4), Ity_I64)));
+               addStmtToIRSB(sbOut, IRStmt_WrTmp(
+                  t_lr, IRExpr_Get(offsetof(VexGuestS390XState, guest_r7), Ity_I64)));
+               di = unsafeIRDirty_0_N(
+                       3, "rw_log_insn",
+                       VG_(fnptr_to_fnentry)(&rw_log_insn),
+                       mkIRExprVec_3(mkIRExpr_HWord(cia),
+                                     IRExpr_RdTmp(t_sp),
+                                     IRExpr_RdTmp(t_lr)));
+               addStmtToIRSB(sbOut, IRStmt_Dirty(di));
+
+               /* Snapshot all 16 GPRs at function entries for historical regs */
+               if (is_fn_entry) {
+                  IRDirty* dreg = unsafeIRDirty_0_N(
+                     1, "rw_log_regs",
+                     VG_(fnptr_to_fnentry)(&rw_log_regs),
+                     mkIRExprVec_1(mkIRExpr_HWord(cia)));
+                  dreg->nFxState             = 1;
+                  dreg->fxState[0].fx        = Ifx_Read;
+                  dreg->fxState[0].offset    = offsetof(VexGuestS390XState, guest_r0);
+                  dreg->fxState[0].size      = 16 * sizeof(ULong);
+                  dreg->fxState[0].nRepeats  = 0;
+                  dreg->fxState[0].repeatLen = 0;
+                  addStmtToIRSB(sbOut, IRStmt_Dirty(dreg));
                }
+            }
+
+            if (clo_stop_at && is_fn_entry
+                && VG_(strcmp)(fn, clo_stop_at) == 0) {
+               IRDirty* dstop = unsafeIRDirty_0_N(
+                  0, "rw_stop_at_hit",
+                  VG_(fnptr_to_fnentry)(&rw_stop_at_hit),
+                  mkIRExprVec_0());
+               dstop->nFxState             = 1;
+               dstop->fxState[0].fx        = Ifx_Read;
+               dstop->fxState[0].offset    = offsetof(VexGuestS390XState, guest_r0);
+               dstop->fxState[0].size      = 16 * sizeof(ULong);
+               dstop->fxState[0].nRepeats  = 0;
+               dstop->fxState[0].repeatLen = 0;
+               addStmtToIRSB(sbOut, IRStmt_Dirty(dstop));
             }
             break;
          }
@@ -1409,12 +1561,15 @@ static Bool rw_process_cmd_line_option ( const HChar* arg )
    const HChar* val = NULL;
    if      VG_BINT_CLO(arg, "--exec-log",        clo_exec_log,  1024, 16777216) {}
    else if VG_BINT_CLO(arg, "--store-log",       clo_store_log, 1024, 33554432) {}
+   else if VG_BINT_CLO(arg, "--reg-log",         clo_reg_log,   256,  1048576)  {}
    else if VG_BINT_CLO(arg, "--dump-last",       clo_dump_last, 0,    64)       {}
    else if VG_BOOL_CLO(arg, "--dump-on-exit",    clo_dump_on_exit)              {}
    else if VG_BOOL_CLO(arg, "--dump-on-nonzero", clo_dump_on_nonzero)           {}
+   else if VG_BOOL_CLO(arg, "--app-only",        clo_app_only)                  {}
    else if VG_BOOL_CLO(arg, "--interactive",     clo_interactive)               {}
    else if VG_STR_CLO (arg, "--commands",        clo_commands)                  {}
    else if VG_STR_CLO (arg, "--stop-at",         clo_stop_at)                   {}
+   else if VG_STR_CLO (arg, "--record-from",     clo_record_from)               {}
    else if VG_STR_CLO (arg, "--watch",           val) {
       if (clo_n_watches < MAX_WATCHES && val) {
          const HChar* q = NULL;
@@ -1436,11 +1591,14 @@ static void rw_print_usage ( void )
    VG_(printf)(
 "    --exec-log=<N>            instructions to retain in ring buffer [262144]\n"
 "    --store-log=<N>           memory stores to retain in undo log [1048576]\n"
+"    --reg-log=<N>             function-entry GPR snapshots to retain [65536]\n"
+"    --app-only=no|yes         skip logging LE/system insns (all stores kept) [no]\n"
+"    --record-from=<func>      defer recording until first entry to <func>\n"
 "    --dump-last=<N>           source lines to show on crash/stop [16]\n"
 "    --dump-on-exit=no|yes     print rewind summary on normal exit [no]\n"
 "    --dump-on-nonzero=no|yes  print rewind summary on non-zero exit [no]\n"
 "    --watch=0xADDR[:SIZE]     dump reverse write history for ADDR on stop\n"
-"    --stop-at=<func>          enter rewind session on entry to <func>\n"
+"    --stop-at=<func>          enter rewind session on entry to <func> (c resumes)\n"
 "    --interactive=no|yes      open interactive rewind> shell on crash/exit [no]\n"
 "    --commands=<c1; c2; ...>  run scripted rewind commands on crash/exit\n"
    );
@@ -1455,8 +1613,12 @@ static void rw_post_clo_init ( void )
 {
    exec_cap   = clo_exec_log;
    store_cap  = clo_store_log;
+   reg_cap    = clo_reg_log;
    exec_ring  = VG_(calloc)("rw.exec_ring",  exec_cap,  sizeof(ExecRec));
    store_ring = VG_(calloc)("rw.store_ring", store_cap, sizeof(StoreRec));
+   reg_ring   = VG_(calloc)("rw.reg_ring",   reg_cap,   sizeof(RegSnap));
+   if (clo_record_from)
+      rw_recording = False;
    VG_(track_pre_mem_write) (rw_pre_mem_write);
    VG_(track_post_mem_write)(rw_post_mem_write);
 }
@@ -1495,7 +1657,7 @@ static void rw_fini ( Int exitcode )
 static void rw_pre_clo_init ( void )
 {
    VG_(details_name)            ("Rewind");
-   VG_(details_version)         ("0.2");
+   VG_(details_version)         ("0.3");
    VG_(details_description)     ("a VEX time-travel & reverse-watchpoint debugger for z/OS");
    VG_(details_copyright_author)("Copyright (C) 2026 zopencommunity/valgrindport, GNU GPL'd.");
    VG_(details_bug_reports_to)  (VG_BUGS_TO);

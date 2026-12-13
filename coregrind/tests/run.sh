@@ -175,4 +175,25 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
   "$BDIR/rewind-s390x-zos" --dump-on-nonzero=yes ./rewind_test > rw_ok.out 2>&1
   "$BDIR/rewind-s390x-zos" --dump-on-nonzero=yes ./rewind_test nonzero > rw_nz.out 2>&1 || true
   check "rewind: regs + ebcdic + diff + nonzero" 'grep -q "Stop-point GPR snapshot" rw_v2.out && grep -q "r10=0x" rw_v2.out && grep -q "E|HTTP ABC|" rw_v2.out && grep -q "=>.*rw_ebcdic" rw_v2.out && grep -q "Memory diff" rw_v2.out && ! grep -q "Rewind summary" rw_ok.out && grep -q "Rewind summary on non-zero exit (7)" rw_nz.out'
+  # Rewind v0.3: --app-only + --record-from + historical function-entry GPRs + resumable --stop-at (c)
+  "$BDIR/rewind-s390x-zos" --app-only=yes --record-from=step_update --commands="find 0xdeadbeef; rw; regs; status; q" ./rewind_test > rw_v3a.out 2>&1
+  "$BDIR/rewind-s390x-zos" --app-only=yes --stop-at=step_update --commands="regs; c" ./rewind_test crash > rw_v3b.out 2>&1 || true
+  check "rewind: app-only + record-from + hist regs + continue" 'grep -q "Rewind: recording started at .step_update." rw_v3a.out && grep -q "Historical GPR snapshot at function entry" rw_v3a.out && grep -q "r1 =0x123456789abcdef0" rw_v3a.out && grep -q "noop_elided=" rw_v3a.out && grep -q "Resuming execution from .step_update." rw_v3b.out && grep -q "Auto-blame: register .* holds unreadable address 0xdeadbeef" rw_v3b.out'
+fi
+# dlsym miss on global symbol object (triggers LE CEE3594I -> CEEHDSFX root-frame stack walk)
+if [ -x "$BDIR/none-s390x-zos" ]; then
+  cat > dlsym_miss.c <<'EOF'
+#define _UNIX03_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+int main(void) {
+   void* h = dlopen(NULL, RTLD_LAZY);
+   void* p = dlsym(h, "vg_zos_nonexistent_sym_xyz");
+   printf("dlsym=%p err=%s\n", p, dlerror());
+   return p == NULL ? 0 : 1;
+}
+EOF
+  clang -m64 -g -fzos-le-char-mode=ascii -o dlsym_miss dlsym_miss.c || exit 2
+  "$BDIR/none-s390x-zos" ./dlsym_miss > dlsym_miss.out 2>&1
+  check "dlsym: miss (CEE3594I root unwind)" 'grep -q "dlsym=0" dlsym_miss.out && grep -q "CEE3594I" dlsym_miss.out'
 fi

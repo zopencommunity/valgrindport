@@ -74,7 +74,7 @@ zopen_check_results()
   echo "actualFailures:$bad"
   echo "totalTests:$((ok + bad))"
   echo "expectedFailures:0"
-  echo "expectedTotalTests:68"
+  echo "expectedTotalTests:70"
 }
 
 zopen_append_to_env()

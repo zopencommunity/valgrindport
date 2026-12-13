@@ -23,8 +23,9 @@ static void step_init(void)
 }
 
 __attribute__((noinline))
-static void step_update(void)
+static void step_update(uint64_t tag)
 {
+   (void)tag;
    rw_target = 0x3333333344444444ULL;
 }
 
@@ -49,7 +50,7 @@ int main(int argc, char** argv)
    printf("target_addr=0x%lx\n", (unsigned long)&rw_target);
    fflush(stdout);
    step_init();
-   step_update();
+   step_update(0x123456789abcdef0ULL);
    step_corrupt();
    if (argc > 1 && strcmp(argv[1], "crash") == 0) {
       volatile int* bad = (volatile int*)(uintptr_t)rw_target;

@@ -1902,10 +1902,10 @@ index de0991c..3c78dc5 100644
  
 diff --git a/coregrind/m_initimg/initimg-zos.c b/coregrind/m_initimg/initimg-zos.c
 new file mode 100644
-index 0000000..1ff7862
+index 0000000..25780da
 --- /dev/null
 +++ b/coregrind/m_initimg/initimg-zos.c
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,470 @@
 +/*--------------------------------------------------------------------*/
 +/*--- Startup: create initial process image on z/OS                ---*/
 +/*---                                                 initimg-zos.c ---*/
@@ -2054,6 +2054,42 @@ index 0000000..1ff7862
 +   return (ppa2[20] & 0x04) == 0;
 +}
 +
++extern Bool VG_(zos_readable)( Addr a, SizeT len );
++
++/* Walk Valgrind's own native XPLINK-64 stack up to LE's enclave root
++   BOS DSA (the CELQINIT dummy frame with saved R7 == 0x1111111111111111
++   or backchain == 0). Linking the client's synthetic root DSA backchain
++   to this BOS DSA lets LE's CEEHDSFX stack walker terminate cleanly
++   above main on handled LE conditions (e.g. dlsym misses / CEE3594I). */
++__attribute__((noinline))
++static Addr find_enclave_bos_dsa ( void )
++{
++   Addr r4, pc;
++   Int  depth;
++   __asm__ __volatile__( " LGR %0,4\n" : "=r"(r4) );
++   pc = ((const ULong*)(const void*)&find_enclave_bos_dsa)[1];
++   for (depth = 0; depth < 32; depth++) {
++      Addr marker = 0, p;
++      UInt dsa_word, dsa_sz;
++      Addr s_r4, s_r7;
++      for (p = pc & ~(Addr)7; p > pc - 0x10000; p -= 8) {
++         if (!VG_(zos_readable)(p, 16)) break;
++         if (VG_(memcmp)((const void*)p, epm, 8) == 0) { marker = p; break; }
++      }
++      if (!marker || !VG_(zos_readable)(r4 + 2048, 32)) break;
++      dsa_word = *(const UInt*)(marker + 12);
++      dsa_sz   = dsa_word & 0xFFFFFFF0U;
++      s_r4     = *(const ULong*)(r4 + 2048 + 0);
++      s_r7     = *(const ULong*)(r4 + 2048 + 24);
++      if (s_r7 == 0x1111111111111111ULL || ((dsa_word & 4) && s_r4 == 0))
++         return r4;
++      if (!s_r7 || (dsa_sz == 0 && !(dsa_word & 4))) break;
++      r4 = (dsa_word & 4) ? s_r4 : (r4 + dsa_sz);
++      pc = s_r7;
++   }
++   return 0;
++}
++
 +/* What ii_create_image found, for ii_finalise_image */
 +static Addr   client_r12;         /* LE's anchor (CAA): the core's */
 +static HChar** client_envp;       /* envp on the client stack */
@@ -2164,25 +2200,56 @@ index 0000000..1ff7862
 +   VG_(clstk_start_base) = sr_Res(sres);
 +   VG_(clstk_end)        = top - 1;
 +
-+   /* At its top: where main returns to (LGR 1,3; LARL 15,data;
-+      LG 5,0(15); LG 6,8(15); BASR 7,6; BCR 0,0; data: exit's
-+      descriptor) */
++   /* At its top: where main returns to, wrapped in a valid XPLINK-64
++      Entry Point Marker + PPA1/PPA2 ("CELQINIT") with a backchain-based
++      root DSA (flags=0x4, saved R4=0, saved R7=0x1111111111111111) so
++      LE's condition handler / XPLINK stack walker (CEEHDSFX, e.g. on
++      dlsym misses / CEE3594I) terminates cleanly above main instead of
++      scanning off the guest stack. */
 +   {
-+      static const UChar code[32] = {
-+         0xB9, 0x04, 0x00, 0x13,               /* LGR  R1,R3       */
-+         0xC0, 0xF0, 0x00, 0x00, 0x00, 0x0E,   /* LARL R15,*+28    */
-+         0xE3, 0x50, 0xF0, 0x00, 0x00, 0x04,   /* LG   R5,0(,R15)  */
-+         0xE3, 0x60, 0xF0, 0x08, 0x00, 0x04,   /* LG   R6,8(,R15)  */
-+         0x0D, 0x76,                           /* BASR R7,R6       */
-+         0x07, 0x00,                           /* BCR  0,0         */
-+         0x07, 0x00, 0x07, 0x00, 0x07, 0x00
++      static const UChar stub[0xA0] = {
++         /* +0x00: XPLINK Entry Point Marker */
++         0x00, 0xC3, 0x00, 0xC5, 0x00, 0xC5, 0x00, 0xF1,
++         0x00, 0x00, 0x00, 0x60,               /* PPA1 offset (+0x60) */
++         0x00, 0x00, 0x00, 0x84,               /* DSA size 0x80 | flags=4 (backchain) */
++         /* +0x10: synthetic callsite (R7 -> +0x16, main returns to R7+2 = +0x18) */
++         0x07, 0x00, 0x07, 0x00,
++         0x0D, 0x76,                           /* BASR R7,R6          */
++         0x07, 0x00,                           /* NOPR 0 (XPLINK NOP) */
++         /* +0x18: return-from-main code: exit(R3) */
++         0xB9, 0x04, 0x00, 0x13,               /* LGR  R1,R3          */
++         0xC0, 0xF0, 0x00, 0x00, 0x00, 0x0E,   /* LARL R15,*+28 -> +0x38 */
++         0xE3, 0x50, 0xF0, 0x00, 0x00, 0x04,   /* LG   R5,0(,R15)     */
++         0xE3, 0x60, 0xF0, 0x08, 0x00, 0x04,   /* LG   R6,8(,R15)     */
++         0x0D, 0x76,                           /* BASR R7,R6          */
++         0x07, 0x00,                           /* BCR  0,0            */
++         0x07, 0x00, 0x07, 0x00, 0x07, 0x00,
++         /* +0x38..+0x47: exit's descriptor (filled below) */
++         0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
++         /* +0x48..+0x5F: padding */
++         0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
++         /* +0x60: PPA1 (XPLINK-64 root frame) */
++         0x02, 0xCE, 0x0F, 0xFF,               /* ver=2, sig=CE, GPR mask */
++         0x00, 0x00, 0x00, 0x20,               /* PPA2 offset (+0x20 -> +0x80) */
++         0x80, 0x00, 0x00, 0x01,               /* flags: name present, 64-bit */
++         0x00, 0x02, 0x00, 0x80,               /* flags2 */
++         0x00, 0x00, 0x00, 0x40,               /* code length */
++         0x00, 0x08, 0xC3, 0xC5, 0xD3, 0xD8, 0xC9, 0xD5, 0xC9, 0xE3, 0x00, 0x00,
++         /* +0x80: PPA2 */
++         0x01, 0x00, 0x00, 0x04,               /* member=LE, 64-bit ASCII */
++         0x00, 0x00, 0x00, 0x00,
++         0x00, 0x00, 0x00, 0x00,
++         0x00, 0x00, 0x00, 0x18,
++         0xFF, 0xFF, 0xFF, 0x80,               /* offset to EPM (-0x80) */
++         0x61, 0x00, 0x00, 0x00,
++         0xF2, 0xF0, 0xF2, 0xF6, 0xF1, 0xF2, 0xF1, 0xF3
 +      };
 +      void (*ex)(int) = exit;
-+      top -= 64;
-+      VG_(memcpy)( (void*)top, code, sizeof(code) );
-+      ((ULong*)(top + 32))[0] = ((const ULong*)(void*)ex)[0];
-+      ((ULong*)(top + 32))[1] = ((const ULong*)(void*)ex)[1];
-+      client_ret = top - 2;   /* (XPLINK returns to R7+2) */
++      top -= sizeof(stub);
++      VG_(memcpy)( (void*)top, stub, sizeof(stub) );
++      ((ULong*)(top + 0x38))[0] = ((const ULong*)(void*)ex)[0];
++      ((ULong*)(top + 0x38))[1] = ((const ULong*)(void*)ex)[1];
++      client_ret = top + 0x16;   /* (XPLINK returns to R7+2 = top+0x18) */
 +   }
 +
 +   /* the arguments and environment (converted to IBM-1047 if the client
@@ -2228,8 +2295,19 @@ index 0000000..1ff7862
 +
 +   /* The stack pointer (R4 + 2048): room above it for the caller's
 +      frame, which main may store into (its arguments' area); 32-byte
-+      aligned per XPLINK-64 ABI. */
++      aligned per XPLINK-64 ABI. Populate the root caller DSA with a
++      backchain to LE's enclave BOS DSA so CEEHDSFX stops cleanly above
++      main instead of dereferencing 0. */
 +   sp = ((Addr)argv - 4096) & ~(Addr)31;
++   {
++      Addr bos_dsa = find_enclave_bos_dsa();
++      VG_(memset)( (void*)sp, 0, 128 );
++      ((ULong*)sp)[0] = (ULong)bos_dsa;
++      ((ULong*)sp)[2] = client_ret - 6;
++      ((ULong*)sp)[3] = (ULong)client_ret;
++      VG_(debugLog)(1, "initimg", "z/OS: root caller DSA sp=0x%lx -> BOS 0x%lx\n",
++                    sp, bos_dsa);
++   }
 +
 +   __asm__ __volatile__( " LGR %0,12\n" : "=r"(r12) );
 +   client_r12 = r12;

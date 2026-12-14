@@ -233,6 +233,18 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
       } | "$RW_VIEW" --dap > rw_dap.out 2>&1
       check "rewind: v0.7 VS Code DAP reverse" 'grep -q "\"supportsStepBack\":true" rw_dap.out && grep -q "\"crash_use\"" rw_dap.out && grep -q "0xdeadbeef" rw_dap.out && grep -q "0x3333333344444444" rw_dap.out'
     fi
+    # Rewind v0.8: DWARF C expressions (*p, ->, ., []), historical-frame locals, full syscall/lock/signal timeline
+    if [ -f "$here/rewind_v8_test.c" ]; then
+      clang -m64 -g -fzos-le-char-mode=ascii -o rewind_v8_test "$here/rewind_v8_test.c" || exit 2
+      "$BDIR/rewind-s390x-zos" --save=rw_v8.rw \
+        --commands="events 64; syscalls 40; locks 20; signals 10; p *g_head; p g_head->next->val; p g_n1.id; p g_arr[2]; rw g_head->next->val; p g_head->next->val; locals; q" \
+        ./rewind_v8_test > rw_v8_live.out 2>&1
+      check "rewind: v0.8 live C exprs + hist locals + events" \
+        'grep -q "v8 OK: r=243 n2=242 arr2=333 sig=1" rw_v8_live.out && grep -q "label = 0x.* \"head\"" rw_v8_live.out && grep -q "g_head->next->val.* = 0xf2 (242)" rw_v8_live.out && grep -q "g_arr\[2\].* = 0x14d (333)" rw_v8_live.out && grep -q "g_head->next->val.* = 0xc8 (200)" rw_v8_live.out && grep -q "local_acc (local, 4B @ 0x.* = 0x309 (777)" rw_v8_live.out && grep -q "rewind_v8_missing.*ret=-1 errno=" rw_v8_live.out && grep -q "A|HELLO_V8|" rw_v8_live.out && grep -q "LCK\] pthread_mutex_lock" rw_v8_live.out && grep -q "SIG\] SIGUSR1" rw_v8_live.out'
+      "$RW_VIEW" rw_v8.rw -c "events 64; syscalls 40; locks 20; signals 10; p *g_head; p g_head->next->val; p g_arr[2]; rw g_head->next->val; p g_head->next->val; locals; q" > rw_v8_off.out 2>&1
+      check "rewind: v0.8 offline .rw v2 C exprs + hist locals + events" \
+        'grep -q "label = 0x.* \"head\"" rw_v8_off.out && grep -q "g_head->next->val.* = 0xf2 (242)" rw_v8_off.out && grep -q "g_arr\[2\].* = 0x14d (333)" rw_v8_off.out && grep -q "g_head->next->val.* = 0xc8 (200)" rw_v8_off.out && grep -q "local_acc (local, 4B @ 0x.* = 0x309 (777)" rw_v8_off.out && grep -q "rewind_v8_missing.*ret=-1 errno=" rw_v8_off.out && grep -q "A|HELLO_V8|" rw_v8_off.out && grep -q "LCK\] pthread_mutex_lock" rw_v8_off.out && grep -q "SIG\] SIGUSR1" rw_v8_off.out'
+    fi
   fi
 fi
 # dlsym miss on global symbol object (triggers LE CEE3594I -> CEEHDSFX root-frame stack walk)

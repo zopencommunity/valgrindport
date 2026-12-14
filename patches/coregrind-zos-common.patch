@@ -548,7 +548,7 @@ index 485213d..9049fb2 100644
         && di->text_size > 0
         && *a >= di->text_debug_svma && *a < di->text_debug_svma + di->text_size) {
 diff --git a/coregrind/m_debuginfo/debuginfo.c b/coregrind/m_debuginfo/debuginfo.c
-index 6f3c281..85ed305 100644
+index 6f3c281..b41a320 100644
 --- a/coregrind/m_debuginfo/debuginfo.c
 +++ b/coregrind/m_debuginfo/debuginfo.c
 @@ -31,7 +31,9 @@
@@ -562,7 +562,15 @@ index 6f3c281..85ed305 100644
  #include "pub_core_debuglog.h"
  #include "pub_core_demangle.h"
  #include "pub_core_libcbase.h"
-@@ -57,7 +59,7 @@
+@@ -39,6 +41,7 @@
+ #include "pub_core_libcprint.h"
+ #include "pub_core_libcfile.h"
+ #include "pub_core_libcproc.h"   // VG_(getenv)
++#include "pub_core_mallocfree.h" // VG_(malloc)/realloc/free
+ #include "pub_core_rangemap.h"
+ #include "pub_core_seqmatch.h"
+ #include "pub_core_options.h"
+@@ -57,7 +60,7 @@
  #include "priv_tytypes.h"
  #include "priv_storage.h"
  #include "priv_readdwarf.h"
@@ -571,7 +579,7 @@ index 6f3c281..85ed305 100644
  # include "priv_readelf.h"
  # include "priv_readdwarf3.h"
  #elif defined(VGO_darwin)
-@@ -837,7 +839,7 @@ void VG_(di_initialise) ( void )
+@@ -837,7 +840,7 @@ void VG_(di_initialise) ( void )
  /*---                                                        ---*/
  /*--------------------------------------------------------------*/
  
@@ -580,7 +588,7 @@ index 6f3c281..85ed305 100644
  
  /* Helper (indirect) for di_notify_ACHIEVE_ACCEPT_STATE */
  static Bool overlaps_DebugInfoMappings ( const DebugInfoMapping* map1,
-@@ -988,7 +990,7 @@ static ULong di_notify_ACHIEVE_ACCEPT_STATE ( struct _DebugInfo* di )
+@@ -988,7 +991,7 @@ static ULong di_notify_ACHIEVE_ACCEPT_STATE ( struct _DebugInfo* di )
     truncate_DebugInfoMapping_overlaps( di, di->fsm.maps );
  
     /* And acquire new info. */
@@ -589,7 +597,7 @@ index 6f3c281..85ed305 100644
     ok = ML_(read_elf_object)( di );
     if (ok)
        di->deferred = True;
-@@ -1313,7 +1315,7 @@ ULong VG_(di_notify_mmap)( Addr a, Bool allow_SkFileV, Int use_fd )
+@@ -1313,7 +1316,7 @@ ULong VG_(di_notify_mmap)( Addr a, Bool allow_SkFileV, Int use_fd )
          || defined(VGA_arm) || defined(VGA_arm64) || defined(VGA_riscv64)
     is_rx_map = seg->hasR && seg->hasX && !seg->hasW;
     is_rw_map = seg->hasR && seg->hasW && !seg->hasX;
@@ -598,7 +606,7 @@ index 6f3c281..85ed305 100644
     is_rx_map = seg->hasR && seg->hasX && !seg->hasW;
     is_rw_map = seg->hasR && seg->hasW;
  #  else
-@@ -1514,10 +1516,108 @@ void VG_(load_di)( DebugInfo *di, Addr a)
+@@ -1514,10 +1517,108 @@ void VG_(load_di)( DebugInfo *di, Addr a)
  /* Attempt to load DebugInfo with a text segment containing A,
     if such a debuginfo hasn't already been loaded.  */
  
@@ -707,7 +715,7 @@ index 6f3c281..85ed305 100644
     di = VG_(find_DebugInfo)(VG_(current_DiEpoch)(), a);
     if (di != NULL)
        VG_(di_load_di)(di);
-@@ -1892,7 +1992,7 @@ void VG_(di_notify_pdb_debuginfo)( Int fd_obj, Addr avma_obj,
+@@ -1892,7 +1993,7 @@ void VG_(di_notify_pdb_debuginfo)( Int fd_obj, Addr avma_obj,
     if (pdbname) ML_(dinfo_free)(pdbname);
  }
  
@@ -716,7 +724,7 @@ index 6f3c281..85ed305 100644
  
  #if defined(VGO_darwin) && DARWIN_VERS >= DARWIN_11_00
  // Special version of VG_(di_notify_mmap) specifically to read debug info from the DYLD Shared Cache (DSC)
-@@ -2235,6 +2335,9 @@ static void search_all_loctabs ( DiEpoch ep, Addr ptr,
+@@ -2235,6 +2336,9 @@ static void search_all_loctabs ( DiEpoch ep, Addr ptr,
  {
     Word       lno;
     DebugInfo* di;
@@ -726,7 +734,7 @@ index 6f3c281..85ed305 100644
     for (di = debugInfo_list; di != NULL; di = di->next) {
        if (!is_DI_valid_for_epoch(di, ep))
           continue;
-@@ -2310,6 +2413,114 @@ static void sym_name_cache__invalidate ( void ) {
+@@ -2310,6 +2414,114 @@ static void sym_name_cache__invalidate ( void ) {
     Also, the returned string is owned by "somebody else". Callers must
     not free it or modify it. */
  static
@@ -841,7 +849,7 @@ index 6f3c281..85ed305 100644
  Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
                      Bool do_below_main_renaming,
                      DiEpoch ep, Addr a, const HChar** buf,
-@@ -2336,9 +2547,17 @@ Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
+@@ -2336,9 +2548,17 @@ Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
        se->sym_epoch = ep;
        se->sym_avma = a;
        se->isText = findText;
@@ -861,7 +869,7 @@ index 6f3c281..85ed305 100644
           vg_assert(di->symtab[sno].pri_name);
           se->sym_name = di->symtab[sno].pri_name;
           se->offset = a - di->symtab[sno].avmas.main;
-@@ -2562,7 +2781,7 @@ Vg_FnNameKind VG_(get_fnname_kind) ( const HChar* name )
+@@ -2562,7 +2782,7 @@ Vg_FnNameKind VG_(get_fnname_kind) ( const HChar* name )
        return Vg_FnNameMain;
  
     } else if (
@@ -870,7 +878,7 @@ index 6f3c281..85ed305 100644
         VG_STREQ("__libc_start_main",  name) ||  // glibc glibness
         VG_STREQ("__libc_start_call_main",  name) ||  // glibc glibness
         VG_STREQN(18, "__libc_start_main.", name) || // gcc optimization
-@@ -2659,6 +2878,13 @@ Bool VG_(get_objname) ( DiEpoch ep, Addr a, const HChar** objname )
+@@ -2659,6 +2879,13 @@ Bool VG_(get_objname) ( DiEpoch ep, Addr a, const HChar** objname )
        *objname = filename;
        return True;
     }
@@ -884,7 +892,7 @@ index 6f3c281..85ed305 100644
     return False;
  }
  
-@@ -2669,6 +2895,9 @@ DebugInfo* VG_(find_DebugInfo) ( DiEpoch ep, Addr a )
+@@ -2669,6 +2896,9 @@ DebugInfo* VG_(find_DebugInfo) ( DiEpoch ep, Addr a )
     static UWord n_search = 0;
     DebugInfo* di;
     n_search++;
@@ -894,7 +902,7 @@ index 6f3c281..85ed305 100644
     for (di = debugInfo_list; di != NULL; di = di->next) {
        if (!is_DI_valid_for_epoch(di, ep))
           continue;
-@@ -5249,6 +5478,79 @@ SizeT VG_(data_size)(void)
+@@ -5249,6 +5479,348 @@ SizeT VG_(data_size)(void)
  }
  #endif
  
@@ -969,6 +977,275 @@ index 6f3c281..85ed305 100644
 +            return;
 +      }
 +   }
++}
++
++typedef struct {
++   const DebugInfo* di;
++   UWord            cuOff;
++   UInt             type_idx;
++} DiTyMap;
++
++typedef struct {
++   DiTypeDesc*  types;
++   UInt         n_types, cap_types;
++   DiFieldDesc* fields;
++   UInt         n_fields, cap_fields;
++   DiTyMap*     map;
++   UInt         n_map, cap_map;
++} DiTyBuilder;
++
++#ifndef D3_INVALID_CUOFF
++#define D3_INVALID_CUOFF ((UWord)(-1UL))
++#endif
++
++static UInt di_tb_intern_type ( DiTyBuilder* tb, const DebugInfo* di,
++                                UWord cuOff, UInt depth )
++{
++   const TyEnt* ty;
++   UInt i, idx;
++   MaybeULong mul;
++
++   if (!di || !di->admin_tyents || cuOff == D3_INVALID_CUOFF || depth > 12)
++      return 0;
++
++   /* Peel qualifiers, typedefs, and indirections */
++   for (i = 0; i < 16; i++) {
++      ty = ML_(TyEnts__index_by_cuOff)( di->admin_tyents, NULL, cuOff );
++      if (!ty) return 0;
++      if (ty->tag == Te_INDIR)        cuOff = ty->Te.INDIR.indR;
++      else if (ty->tag == Te_TyQual)  cuOff = ty->Te.TyQual.typeR;
++      else if (ty->tag == Te_TyTyDef) cuOff = ty->Te.TyTyDef.typeR;
++      else break;
++      if (cuOff == D3_INVALID_CUOFF) return 0;
++   }
++   ty = ML_(TyEnts__index_by_cuOff)( di->admin_tyents, NULL, cuOff );
++   if (!ty) return 0;
++   if (ty->tag != Te_TyBase && ty->tag != Te_TyEnum
++       && ty->tag != Te_TyPtr && ty->tag != Te_TyRef && ty->tag != Te_TyRvalRef
++       && ty->tag != Te_TyArray && ty->tag != Te_TyStOrUn)
++      return 0;
++
++   /* Dedup / cycle breaking */
++   for (i = 0; i < tb->n_map; i++) {
++      if (tb->map[i].di == di && tb->map[i].cuOff == cuOff)
++         return tb->map[i].type_idx;
++   }
++   if (tb->n_types >= 4096) return 0;
++
++   if (tb->n_types == tb->cap_types) {
++      tb->cap_types = tb->cap_types ? tb->cap_types * 2 : 64;
++      tb->types = tb->types
++         ? VG_(realloc)("di.tb.ty", tb->types, tb->cap_types * sizeof(DiTypeDesc))
++         : VG_(malloc)("di.tb.ty", tb->cap_types * sizeof(DiTypeDesc));
++   }
++   if (tb->n_map == tb->cap_map) {
++      tb->cap_map = tb->cap_map ? tb->cap_map * 2 : 64;
++      tb->map = tb->map
++         ? VG_(realloc)("di.tb.map", tb->map, tb->cap_map * sizeof(DiTyMap))
++         : VG_(malloc)("di.tb.map", tb->cap_map * sizeof(DiTyMap));
++   }
++
++   idx = tb->n_types + 1; /* 1-based */
++   tb->n_types++;
++   VG_(memset)( &tb->types[idx - 1], 0, sizeof(DiTypeDesc) );
++   tb->map[tb->n_map].di       = di;
++   tb->map[tb->n_map].cuOff    = cuOff;
++   tb->map[tb->n_map].type_idx = idx;
++   tb->n_map++;
++
++   switch (ty->tag) {
++      case Te_TyBase:
++         tb->types[idx - 1].kind = DI_TY_BASE;
++         tb->types[idx - 1].sz   = (UInt)(ty->Te.TyBase.szB > 0 ? ty->Te.TyBase.szB : 0);
++         tb->types[idx - 1].enc  = (UInt)ty->Te.TyBase.enc;
++         tb->types[idx - 1].name = ty->Te.TyBase.name;
++         break;
++      case Te_TyEnum:
++         tb->types[idx - 1].kind = DI_TY_BASE;
++         tb->types[idx - 1].sz   = (UInt)(ty->Te.TyEnum.szB > 0 ? ty->Te.TyEnum.szB : 4);
++         tb->types[idx - 1].enc  = 'S';
++         tb->types[idx - 1].name = ty->Te.TyEnum.name;
++         break;
++      case Te_TyPtr:
++      case Te_TyRef:
++      case Te_TyRvalRef: {
++         UInt elem = di_tb_intern_type( tb, di, ty->Te.TyPorR.typeR, depth + 1 );
++         tb->types[idx - 1].kind      = DI_TY_PTR;
++         tb->types[idx - 1].sz        = (UInt)(ty->Te.TyPorR.szB > 0 ? ty->Te.TyPorR.szB : sizeof(void*));
++         tb->types[idx - 1].elem_type = elem;
++         break;
++      }
++      case Te_TyArray: {
++         UInt elem = di_tb_intern_type( tb, di, ty->Te.TyArray.typeR, depth + 1 );
++         mul = ML_(sizeOfType)( di->admin_tyents, cuOff );
++         tb->types[idx - 1].kind      = DI_TY_ARRAY;
++         tb->types[idx - 1].sz        = mul.b ? (UInt)mul.ul : 0;
++         tb->types[idx - 1].elem_type = elem;
++         break;
++      }
++      case Te_TyStOrUn: {
++         tb->types[idx - 1].kind = DI_TY_STRUCT;
++         tb->types[idx - 1].sz   = (UInt)ty->Te.TyStOrUn.szB;
++         tb->types[idx - 1].name = ty->Te.TyStOrUn.name;
++         if (ty->Te.TyStOrUn.fieldRs && VG_(sizeXA)(ty->Te.TyStOrUn.fieldRs) > 0) {
++            Word nf = VG_(sizeXA)(ty->Te.TyStOrUn.fieldRs), k;
++            /* Collect field descriptors locally first so recursive interning
++               keeps this struct's fields contiguous in tb->fields[]. */
++            DiFieldDesc* tmp = VG_(malloc)("di.tb.ftmp", (SizeT)nf * sizeof(DiFieldDesc));
++            UInt kept = 0;
++            for (k = 0; k < nf; k++) {
++               UWord fR = *(UWord*)VG_(indexXA)(ty->Te.TyStOrUn.fieldRs, k);
++               const TyEnt* fe = ML_(TyEnts__index_by_cuOff)( di->admin_tyents, NULL, fR );
++               UInt foff = 0, fty;
++               if (!fe || fe->tag != Te_Field || !fe->Te.Field.name || !fe->Te.Field.name[0])
++                  continue;
++               if (fe->Te.Field.nLoc < 0) {
++                  foff = (UInt)fe->Te.Field.pos.offset;
++               } else if (fe->Te.Field.nLoc > 0 && fe->Te.Field.pos.loc) {
++                  GXResult r = ML_(evaluate_Dwarf3_Expr)(
++                                  fe->Te.Field.pos.loc, (UWord)fe->Te.Field.nLoc,
++                                  NULL, NULL, di, True/*push_initial_zero*/ );
++                  if (r.kind == GXR_Addr) foff = (UInt)r.word;
++               }
++               fty = di_tb_intern_type( tb, di, fe->Te.Field.typeR, depth + 1 );
++               tmp[kept].name     = fe->Te.Field.name;
++               tmp[kept].offset   = foff;
++               tmp[kept].type_idx = fty;
++               kept++;
++            }
++            if (kept > 0 && tb->n_fields + kept <= 16384) {
++               while (tb->n_fields + kept > tb->cap_fields) {
++                  tb->cap_fields = tb->cap_fields ? tb->cap_fields * 2 : 128;
++                  tb->fields = tb->fields
++                     ? VG_(realloc)("di.tb.fld", tb->fields, tb->cap_fields * sizeof(DiFieldDesc))
++                     : VG_(malloc)("di.tb.fld", tb->cap_fields * sizeof(DiFieldDesc));
++               }
++               tb->types[idx - 1].first_field = tb->n_fields;
++               tb->types[idx - 1].n_fields    = kept;
++               VG_(memcpy)( &tb->fields[tb->n_fields], tmp, kept * sizeof(DiFieldDesc) );
++               tb->n_fields += kept;
++            }
++            VG_(free)( tmp );
++         }
++         break;
++      }
++      default:
++         tb->types[idx - 1].kind = DI_TY_BASE;
++         tb->types[idx - 1].enc  = 'U';
++         break;
++   }
++   return idx;
++}
++
++void VG_(di_collect_vars_and_types) (
++   DiEpoch       ep,
++   DiVarDesc**   vars_out,   UInt* n_vars_out,
++   DiTypeDesc**  types_out,  UInt* n_types_out,
++   DiFieldDesc** fields_out, UInt* n_fields_out )
++{
++   DebugInfo* di;
++   DiTyBuilder tb;
++   DiVarDesc* vars = NULL;
++   UInt n_vars = 0, cap_vars = 0;
++
++   (void)ep;
++   VG_(memset)( &tb, 0, sizeof(tb) );
++
++   for (di = debugInfo_list; di != NULL; di = di->next) {
++      Word nScopes, si;
++      if (!di->varinfo || VG_(sizeXA)(di->varinfo) == 0) continue;
++      nScopes = VG_(sizeXA)(di->varinfo);
++
++      /* Scope 0: global variables */
++      {
++         OSet* gs = *(OSet**)VG_(indexXA)(di->varinfo, 0);
++         Addr zero = 0;
++         DiAddrRange* ar = (gs && VG_(OSetGen_Size)(gs) > 0)
++                           ? VG_(OSetGen_Lookup)(gs, &zero) : NULL;
++         if (ar && ar->vars) {
++            Word j;
++            for (j = 0; j < VG_(sizeXA)(ar->vars) && n_vars < 4096; j++) {
++               DiVariable* v = (DiVariable*)VG_(indexXA)(ar->vars, j);
++               MaybeULong mul;
++               GXResult r;
++               UInt tidx;
++               if (!v->name || !v->name[0] || !v->gexpr) continue;
++               mul = ML_(sizeOfType)(di->admin_tyents, v->typeR);
++               if (!mul.b || mul.ul == 0) continue;
++               r = ML_(evaluate_GX)(v->gexpr, NULL, NULL, di);
++               if (r.kind != GXR_Addr) continue;
++               tidx = di_tb_intern_type(&tb, di, v->typeR, 0);
++               if (n_vars == cap_vars) {
++                  cap_vars = cap_vars ? cap_vars * 2 : 64;
++                  vars = vars
++                     ? VG_(realloc)("di.cv.v", vars, cap_vars * sizeof(DiVarDesc))
++                     : VG_(malloc)("di.cv.v", cap_vars * sizeof(DiVarDesc));
++               }
++               vars[n_vars].name     = v->name;
++               vars[n_vars].addr     = (Addr)r.word;
++               vars[n_vars].ip_lo    = 0;
++               vars[n_vars].ip_hi    = 0;
++               vars[n_vars].sp_off   = 0;
++               vars[n_vars].sz       = (SizeT)mul.ul;
++               vars[n_vars].type_idx = tidx;
++               vars[n_vars].is_local = False;
++               n_vars++;
++            }
++         }
++      }
++
++      /* Scopes 1..nScopes-1: frame-local SP-relative variables */
++      for (si = 1; si < nScopes && n_vars < 4096; si++) {
++         OSet* sc = *(OSet**)VG_(indexXA)(di->varinfo, si);
++         DiAddrRange* ar;
++         if (!sc) continue;
++         VG_(OSetGen_ResetIter)(sc);
++         while ((ar = VG_(OSetGen_Next)(sc)) != NULL && n_vars < 4096) {
++            Word j;
++            if (!ar->vars || (ar->aMin == 0 && ar->aMax == ~(Addr)0)) continue;
++            for (j = 0; j < VG_(sizeXA)(ar->vars) && n_vars < 4096; j++) {
++               DiVariable* v = (DiVariable*)VG_(indexXA)(ar->vars, j);
++               MaybeULong mul;
++               RegSummary r1, r2;
++               GXResult g1, g2;
++               UInt tidx;
++               if (!v->name || !v->name[0] || !v->gexpr) continue;
++               mul = ML_(sizeOfType)(di->admin_tyents, v->typeR);
++               if (!mul.b || mul.ul == 0) continue;
++               r1.ip = ar->aMin; r1.sp = 6144; r1.fp = 6144;
++               r2.ip = ar->aMin; r2.sp = 7168; r2.fp = 7168;
++               g1 = ML_(evaluate_GX)(v->gexpr, v->fbGX, &r1, di);
++               g2 = ML_(evaluate_GX)(v->gexpr, v->fbGX, &r2, di);
++               if (g1.kind != GXR_Addr || g2.kind != GXR_Addr) continue;
++               if (g2.word - g1.word != 1024) continue;
++               tidx = di_tb_intern_type(&tb, di, v->typeR, 0);
++               if (n_vars == cap_vars) {
++                  cap_vars = cap_vars ? cap_vars * 2 : 64;
++                  vars = vars
++                     ? VG_(realloc)("di.cv.v", vars, cap_vars * sizeof(DiVarDesc))
++                     : VG_(malloc)("di.cv.v", cap_vars * sizeof(DiVarDesc));
++               }
++               vars[n_vars].name     = v->name;
++               vars[n_vars].addr     = 0;
++               vars[n_vars].ip_lo    = ar->aMin;
++               vars[n_vars].ip_hi    = ar->aMax;
++               vars[n_vars].sp_off   = (Long)(g1.word - 6144);
++               vars[n_vars].sz       = (SizeT)mul.ul;
++               vars[n_vars].type_idx = tidx;
++               vars[n_vars].is_local = True;
++               n_vars++;
++            }
++         }
++      }
++   }
++
++   if (tb.map) VG_(free)( tb.map );
++   *vars_out     = vars;
++   *n_vars_out   = n_vars;
++   *types_out    = tb.types;
++   *n_types_out  = tb.n_types;
++   *fields_out   = tb.fields;
++   *n_fields_out = tb.n_fields;
 +}
 +
  /*--------------------------------------------------------------------*/
@@ -6053,10 +6330,10 @@ index 0000000..54fdf70
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..6a06333
+index 0000000..8d8bc90
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,2644 @@
+@@ -0,0 +1,2823 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -6226,6 +6503,178 @@ index 0000000..6a06333
 +static Addr ent_pthread_create, env_pthread_create;
 +static Addr ent_pthread_exit, env_pthread_exit;
 +static Int  hg_tool_state;   /* 0=unknown, 1=other, 2=helgrind, 3=drd */
++static ZosEventCb zos_event_cb = NULL;
++
++void VG_(zos_set_event_cb) ( ZosEventCb cb )
++{
++   zos_event_cb = cb;
++}
++
++static void zos_copy_path_ascii ( Addr path_a, Int plen, HChar* out, SizeT cap )
++{
++   Int n, i;
++   Bool ebcdic = False;
++   if (!path_a || plen <= 0 || cap < 2) { out[0] = '\0'; return; }
++   n = plen;
++   if ((SizeT)n > cap - 1) n = (Int)(cap - 1);
++   if (!VG_(zos_readable)( path_a, (SizeT)n )) { out[0] = '\0'; return; }
++   VG_(memcpy)( out, (const void*)path_a, (SizeT)n );
++   out[n] = '\0';
++   for (i = 0; i < n; i++) {
++      UChar c = (UChar)out[i];
++      if (c == 0x61 || c >= 0x80) { ebcdic = True; break; }
++      if (c == '/') break;
++   }
++   if (ebcdic) {
++      for (i = 0; i < n; i++) {
++         UChar c = (UChar)out[i];
++         if (c >= 0x81 && c <= 0x89) out[i] = (HChar)('a' + c - 0x81);
++         else if (c >= 0x91 && c <= 0x99) out[i] = (HChar)('j' + c - 0x91);
++         else if (c >= 0xA2 && c <= 0xA9) out[i] = (HChar)('s' + c - 0xA2);
++         else if (c >= 0xC1 && c <= 0xC9) out[i] = (HChar)('A' + c - 0xC1);
++         else if (c >= 0xD1 && c <= 0xD9) out[i] = (HChar)('J' + c - 0xD1);
++         else if (c >= 0xE2 && c <= 0xE9) out[i] = (HChar)('S' + c - 0xE2);
++         else if (c >= 0xF0 && c <= 0xF9) out[i] = (HChar)('0' + c - 0xF0);
++         else if (c == 0x61) out[i] = '/';
++         else if (c == 0x4B) out[i] = '.';
++         else if (c == 0x60) out[i] = '-';
++         else if (c == 0x6D) out[i] = '_';
++         else if (c == 0x40) out[i] = ' ';
++         else out[i] = '?';
++      }
++   }
++}
++
++static Int zos_rd_i32 ( Addr a )
++{
++   return (a && VG_(zos_readable)(a, sizeof(Int))) ? *(const Int*)a : 0;
++}
++
++static ULong zos_rd_u64 ( Addr a )
++{
++   return (a && VG_(zos_readable)(a, sizeof(ULong))) ? *(const ULong*)a : 0;
++}
++
++static Addr zos_pl ( Addr pl_a, UInt idx )
++{
++   Addr slot = pl_a + (Addr)idx * sizeof(ULong);
++   return (pl_a && VG_(zos_readable)(slot, sizeof(ULong)))
++          ? (Addr)*(const ULong*)slot : 0;
++}
++
++static Int zos_stub_offset ( Addr a );
++
++static void zos_emit_bpx4_event ( ThreadId tid, Addr ip, Addr pl_a )
++{
++   Int off;
++   const HChar* name = NULL;
++   ULong a0 = 0, a1 = 0;
++   Long rv = 0;
++   Int err = 0;
++   HChar det[96];
++   HChar fb[24];
++   det[0] = '\0';
++   if (!zos_event_cb) return;
++   off = zos_stub_offset(ip);
++   switch (off) {
++      case 72:   name = "close";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); rv = zos_rd_i32(zos_pl(pl_a, 1)); err = zos_rd_i32(zos_pl(pl_a, 2)); }
++         break;
++      case 96:   name = "fcntl";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); }
++         break;
++      case 104:  name = "fstat";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); }
++         break;
++      case 128:  name = "lseek";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = zos_rd_u64(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); }
++         break;
++      case 132:  name = "lstat";
++         if (pl_a) { zos_copy_path_ascii(zos_pl(pl_a, 1), zos_rd_i32(zos_pl(pl_a, 0)), det, sizeof(det)); rv = zos_rd_i32(zos_pl(pl_a, 4)); err = zos_rd_i32(zos_pl(pl_a, 5)); }
++         break;
++      case 156:  name = "open";
++         if (pl_a) {
++            zos_copy_path_ascii(zos_pl(pl_a, 1), zos_rd_i32(zos_pl(pl_a, 0)), det, sizeof(det));
++            a0 = (ULong)(UInt)zos_rd_i32(zos_pl(pl_a, 2));
++            a1 = (ULong)(UInt)zos_rd_i32(zos_pl(pl_a, 3));
++            rv = zos_rd_i32(zos_pl(pl_a, 4));
++            err = zos_rd_i32(zos_pl(pl_a, 5));
++         }
++         break;
++      case 164:  name = "pipe";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 2)); err = zos_rd_i32(zos_pl(pl_a, 3)); }
++         break;
++      case 176:  name = "read";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 3)); rv = zos_rd_i32(zos_pl(pl_a, 4)); err = zos_rd_i32(zos_pl(pl_a, 5)); }
++         break;
++      case 192:  name = "stat";
++         if (pl_a) { zos_copy_path_ascii(zos_pl(pl_a, 1), zos_rd_i32(zos_pl(pl_a, 0)), det, sizeof(det)); rv = zos_rd_i32(zos_pl(pl_a, 4)); err = zos_rd_i32(zos_pl(pl_a, 5)); }
++         break;
++      case 212:  name = "unlink";
++         if (pl_a) { zos_copy_path_ascii(zos_pl(pl_a, 1), zos_rd_i32(zos_pl(pl_a, 0)), det, sizeof(det)); rv = zos_rd_i32(zos_pl(pl_a, 2)); err = zos_rd_i32(zos_pl(pl_a, 3)); }
++         break;
++      case 220:  name = "write";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 3)); rv = zos_rd_i32(zos_pl(pl_a, 4)); err = zos_rd_i32(zos_pl(pl_a, 5)); }
++         break;
++      case 240:  name = "fork";
++         if (pl_a) { rv = zos_rd_i32(zos_pl(pl_a, 0)); err = zos_rd_i32(zos_pl(pl_a, 1)); }
++         break;
++      case 508:  name = "accept";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); }
++         break;
++      case 512:  name = "bind";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); }
++         break;
++      case 516:  name = "connect";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); }
++         break;
++      case 536:  name = "readv";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 5)); err = zos_rd_i32(zos_pl(pl_a, 6)); }
++         break;
++      case 540:  name = "recv";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 5)); err = zos_rd_i32(zos_pl(pl_a, 6)); }
++         break;
++      case 544:  name = "recvfrom";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 7)); err = zos_rd_i32(zos_pl(pl_a, 8)); }
++         break;
++      case 552:  name = "select";   break;
++      case 556:  name = "send";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 5)); err = zos_rd_i32(zos_pl(pl_a, 6)); }
++         break;
++      case 564:  name = "sendto";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 7)); err = zos_rd_i32(zos_pl(pl_a, 8)); }
++         break;
++      case 576:  name = "socket";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 5)); err = zos_rd_i32(zos_pl(pl_a, 6)); }
++         break;
++      case 580:  name = "writev";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 5)); err = zos_rd_i32(zos_pl(pl_a, 6)); }
++         break;
++      case 796:  name = "mmap";
++         if (pl_a) { a0 = zos_rd_u64(zos_pl(pl_a, 0)); a1 = zos_rd_u64(zos_pl(pl_a, 1)); rv = (Long)zos_rd_u64(zos_pl(pl_a, 6)); err = zos_rd_i32(zos_pl(pl_a, 7)); }
++         break;
++      case 800:  name = "mprotect";
++         if (pl_a) { a0 = zos_rd_u64(zos_pl(pl_a, 0)); a1 = zos_rd_u64(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); }
++         break;
++      case 808:  name = "munmap";
++         if (pl_a) { a0 = zos_rd_u64(zos_pl(pl_a, 0)); a1 = zos_rd_u64(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 2)); err = zos_rd_i32(zos_pl(pl_a, 3)); }
++         break;
++      case 932:  name = "poll";     break;
++      case 976:  name = "recvmsg";  break;
++      case 980:  name = "sendmsg";  break;
++      case 1108: name = "pread/pwrite"; break;
++      default:
++         if (off >= 0) {
++            VG_(snprintf)(fb, sizeof(fb), "bpx4+%d", off);
++            name = fb;
++         } else {
++            name = "bpx4";
++         }
++         break;
++   }
++   if (rv >= 0) err = 0;
++   zos_event_cb( tid, ZOS_EV_SYSCALL, name, a0, a1, rv, err, det[0] ? det : NULL );
++}
 +#define THREAD_STACK_SIZE ((SizeT)4 << 20)
 +
 +static Int sync_tool_kind ( void )
@@ -6740,6 +7189,8 @@ index 0000000..6a06333
 +         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid, a1, sizeof(pthread_mutex_t) );
 +      if (which == S_CND_INIT && a1 && rc == 0)
 +         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid, a1, sizeof(pthread_cond_t) );
++      if (zos_event_cb)
++         zos_event_cb( tid, ZOS_EV_LOCK, sync_names[which], a1, a2, rc, (Int)rc, NULL );
 +      g->guest_r3 = (ULong)rc;
 +      regs_written( tid, OFF(guest_r3), 8 );
 +      g->guest_IA = g->guest_r7 + 2;
@@ -6839,6 +7290,8 @@ index 0000000..6a06333
 +         hg_pth_err( tid, "pthread_create", rc );
 +      }
 +      VG_(debugLog)(1, "syswrap-zos", "pthread_create: thread %u (%lld)\n", ctid, rc);
++      if (zos_event_cb)
++         zos_event_cb( tid, ZOS_EV_LOCK, "pthread_create", (ULong)ctid, a3, rc, (Int)rc, NULL );
 +      g->guest_r3 = (ULong)rc;
 +      regs_written( tid, OFF(guest_r3), 8 );
 +      g->guest_IA = g->guest_r7 + 2;
@@ -8071,6 +8524,7 @@ index 0000000..6a06333
 +      {
 +         Bool is_fork = (ip == stub_fork);
 +         Int  pid_before = VG_(getpid)();
++         Addr saved_r1 = (Addr)regs[1];
 +         const Int* fork_pidp = NULL;
 +         if (is_fork && VG_(zos_readable)(regs[1], sizeof(ULong))) {
 +            Addr p0 = *(const ULong*)regs[1];
@@ -8108,6 +8562,8 @@ index 0000000..6a06333
 +         tst->os_state.lwpid = VG_(gettid)();
 +         vg_assert(tst->status == VgTs_Runnable);
 +         VG_TRACK( zos_native_post, tid );
++         if (zos_event_cb)
++            zos_emit_bpx4_event( tid, ip, saved_r1 );
 +      }
 +      if (rw_gotp) {
 +         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
@@ -9189,7 +9645,7 @@ index 83bc622..297d2b9 100644
  
  const HChar* VG_(sysnum_string)(Word sysnum)
 diff --git a/coregrind/pub_core_debuginfo.h b/coregrind/pub_core_debuginfo.h
-index 68ffed8..23cfa77 100644
+index 68ffed8..f9ab553 100644
 --- a/coregrind/pub_core_debuginfo.h
 +++ b/coregrind/pub_core_debuginfo.h
 @@ -60,7 +60,7 @@ extern void VG_(di_initialise) ( void );
@@ -9201,7 +9657,7 @@ index 68ffed8..23cfa77 100644
  extern ULong VG_(di_notify_mmap)( Addr a, Bool allow_SkFileV, Int use_fd );
  
  extern void VG_(di_notify_munmap)( Addr a, SizeT len );
-@@ -256,6 +256,19 @@ Bool VG_(lookup_symbol_SLOW)(DiEpoch ep,
+@@ -256,6 +256,59 @@ Bool VG_(lookup_symbol_SLOW)(DiEpoch ep,
                               const HChar* sopatt, const HChar* name,
                               SymAVMAs* avmas);
  
@@ -9217,6 +9673,46 @@ index 68ffed8..23cfa77 100644
 +                                           SizeT sz, Bool is_local,
 +                                           void* opaque),
 +                                void* opaque );
++
++/* Structured DWARF variable & type export (for Rewind expressions & .rw v2) */
++#define DI_TY_BASE   1U
++#define DI_TY_PTR    2U
++#define DI_TY_STRUCT 3U
++#define DI_TY_ARRAY  4U
++
++typedef struct {
++   UInt         kind;        /* DI_TY_* */
++   UInt         sz;          /* byte size */
++   UInt         enc;         /* 'S','U','F' for BASE */
++   UInt         elem_type;   /* 1-based index into DiTypeDesc[] (PTR/ARRAY) */
++   UInt         first_field; /* 0-based start in DiFieldDesc[] (STRUCT) */
++   UInt         n_fields;    /* count in DiFieldDesc[] (STRUCT) */
++   const HChar* name;
++} DiTypeDesc;
++
++typedef struct {
++   const HChar* name;
++   UInt         offset;      /* byte offset inside struct/union */
++   UInt         type_idx;    /* 1-based index into DiTypeDesc[] */
++} DiFieldDesc;
++
++typedef struct {
++   const HChar* name;
++   Addr         addr;        /* live address (global) or 0 (frame-local) */
++   Addr         ip_lo;       /* code range [ip_lo, ip_hi] for frame-local */
++   Addr         ip_hi;
++   Long         sp_off;      /* SP-relative offset for frame-local */
++   SizeT        sz;
++   UInt         type_idx;    /* 1-based index into DiTypeDesc[] (0=unknown) */
++   Bool         is_local;
++} DiVarDesc;
++
++extern void VG_(di_collect_vars_and_types) (
++   DiEpoch       ep,
++   DiVarDesc**   vars_out,   UInt* n_vars_out,
++   DiTypeDesc**  types_out,  UInt* n_types_out,
++   DiFieldDesc** fields_out, UInt* n_fields_out
++);
 +
  #endif   // __PUB_CORE_DEBUGINFO_H
  
@@ -9448,10 +9944,10 @@ index f8a5c3a..40e7372 100644
  
  /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_syswrap.h b/coregrind/pub_core_syswrap.h
-index 0b6fa5d..c8783cc 100644
+index 0b6fa5d..6c264bf 100644
 --- a/coregrind/pub_core_syswrap.h
 +++ b/coregrind/pub_core_syswrap.h
-@@ -111,6 +111,43 @@ extern void fd_before_pp_Error (const Error*);
+@@ -111,6 +111,52 @@ extern void fd_before_pp_Error (const Error*);
  extern void fd_pp_Error (const Error*);
  extern UInt fd_update_extra (const Error*);
  
@@ -9490,6 +9986,15 @@ index 0b6fa5d..c8783cc 100644
 +extern void VG_(zos_slot_sig_save)    ( ThreadId tid, Bool* amode31, Int* n_ls );
 +extern void VG_(zos_slot_sig_restore) ( ThreadId tid, Bool amode31, Int n_ls );
 +extern Bool VG_(zos_in_amode31)       ( ThreadId tid );
++
++/* Optional tool callback for full syscall, lock, and signal timelines */
++#define ZOS_EV_SYSCALL 1U
++#define ZOS_EV_LOCK    2U
++#define ZOS_EV_SIGNAL  3U
++typedef void (*ZosEventCb)( ThreadId tid, UInt kind, const HChar* name,
++                            ULong arg0, ULong arg1, Long ret_val, Int err_no,
++                            const HChar* detail );
++extern void VG_(zos_set_event_cb)     ( ZosEventCb cb );
 +#endif
 +
  #endif   // __PUB_CORE_SYSWRAP_H

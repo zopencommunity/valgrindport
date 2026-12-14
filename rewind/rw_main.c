@@ -23,11 +23,13 @@
 #include "pub_core_basics.h"
 #include "pub_core_vki.h"
 #include "pub_core_clientstate.h"  /* VG_(args_the_exename), VG_(args_for_client) */
-#include "pub_core_debuginfo.h"    /* VG_(di_enum_vars) */
+#include "pub_core_debuginfo.h"    /* VG_(di_enum_vars), VG_(di_collect_vars_and_types) */
 #include "pub_core_options.h"      /* VG_(args_the_exename), VG_(args_for_client) */
+#include "pub_core_signals.h"      /* VG_(signame) */
 #include "pub_core_threadstate.h"
 #include "pub_core_stacktrace.h"
 #include "pub_core_syscall.h"      /* VG_(zos_readable), VG_(zos_writable) */
+#include "pub_core_syswrap.h"      /* ZOS_EV_*, VG_(zos_set_event_cb) */
 #include "pub_tool_basics.h"
 #include "pub_tool_debuginfo.h"
 #include "pub_tool_hashtable.h"
@@ -48,6 +50,7 @@
 typedef UChar  rw_u8;
 typedef UShort rw_u16;
 typedef UInt   rw_u32;
+typedef Int    rw_i32;
 typedef ULong  rw_u64;
 typedef Long   rw_i64;
 #include "rw_format.h"
@@ -122,15 +125,18 @@ typedef struct {
 } QuarEnt;
 
 typedef struct {
-   ULong        sys_seq;
-   ULong        exec_seq;
-   ULong        store_seq;
-   Addr         addr;
-   SizeT        len;
-   ULong        first8;
-   const HChar* name;
-   UInt         tid;
-   UInt         _pad;
+   ULong  sys_seq;
+   ULong  exec_seq;
+   ULong  store_seq;
+   ULong  arg0;
+   ULong  arg1;
+   Long   ret_val;
+   ULong  first8;
+   UInt   tid;
+   UInt   kind;         /* RW_EV_SYSCALL / RW_EV_LOCK / RW_EV_SIGNAL */
+   Int    err_no;
+   HChar  name[32];
+   HChar  detail[96];
 } SysRec;
 
 #define RW_MAX_MARKS 32
@@ -248,6 +254,14 @@ static SizeT              last_watch_sz   = 8;
 static Bool               has_stop_regs   = False;
 static VexGuestS390XState stop_regs;            /* guest GPRs at crash/stop */
 static ThreadId           stop_regs_tid   = 1;
+
+/* Cached DWARF variable & type tables (populated on session entry) */
+static DiVarDesc*   rw_vars     = NULL;
+static UInt         rw_n_vars   = 0;
+static DiTypeDesc*  rw_types    = NULL;
+static UInt         rw_n_types  = 0;
+static DiFieldDesc* rw_fields   = NULL;
+static UInt         rw_n_fields = 0;
 
 /*--------------------------------------------------------------------*/
 /*--- EBCDIC CP1047 -> ASCII & memory read/write helpers           ---*/
@@ -565,6 +579,50 @@ static void rw_pre_mem_write ( CorePart part, ThreadId tid, const HChar* s,
    }
 }
 
+static void rw_record_event ( ThreadId tid, UInt kind, const HChar* name,
+                              ULong arg0, ULong arg1, Long ret_val, Int err_no,
+                              const HChar* detail, ULong first8 )
+{
+   SysRec* sy;
+   if (!rw_recording || !sys_ring) return;
+   if (tid < 1 || tid >= VG_N_THREADS) tid = 1;
+   sy = &sys_ring[g_sys_seq % sys_cap];
+   g_sys_seq++;
+   sy->sys_seq   = g_sys_seq;
+   sy->exec_seq  = (t_exec_seq && t_exec_seq[tid]) ? t_exec_seq[tid] : g_exec_seq;
+   sy->store_seq = g_store_seq;
+   sy->arg0      = arg0;
+   sy->arg1      = arg1;
+   sy->ret_val   = ret_val;
+   sy->first8    = first8;
+   sy->tid       = (UInt)tid;
+   sy->kind      = kind;
+   sy->err_no    = err_no;
+   if (name && name[0])
+      VG_(snprintf)(sy->name, sizeof(sy->name), "%s", name);
+   else
+      VG_(snprintf)(sy->name, sizeof(sy->name), "%s", "sys");
+   if (detail && detail[0])
+      VG_(snprintf)(sy->detail, sizeof(sy->detail), "%s", detail);
+   else
+      sy->detail[0] = '\0';
+}
+
+static void rw_on_zos_event ( ThreadId tid, UInt kind, const HChar* name,
+                              ULong arg0, ULong arg1, Long ret_val, Int err_no,
+                              const HChar* detail )
+{
+   rw_record_event(tid, kind, name, arg0, arg1, ret_val, err_no, detail, 0);
+}
+
+static void rw_on_signal ( ThreadId tid, Int sigNo, Bool alt_stack )
+{
+   const HChar* sn = VG_(signame)(sigNo);
+   rw_record_event(tid, RW_EV_SIGNAL, sn ? sn : "SIG",
+                   (ULong)(UInt)sigNo, alt_stack ? 1ULL : 0ULL, 0, 0,
+                   "delivered", 0);
+}
+
 static void rw_post_mem_write ( CorePart part, ThreadId tid, Addr a, SizeT len )
 {
    SysStage* st;
@@ -578,24 +636,28 @@ static void rw_post_mem_write ( CorePart part, ThreadId tid, Addr a, SizeT len )
    if (len > st->len) len = st->len;
    sname = st->name ? st->name : "syscall";
    if (sys_ring) {
-      SysRec* sy = &sys_ring[g_sys_seq % sys_cap];
       ULong f8 = 0;
       SizeT fn = (len < 8) ? len : 8;
+      ULong cur_es = (t_exec_seq && t_exec_seq[tid]) ? t_exec_seq[tid] : g_exec_seq;
+      Bool merged = False;
       if (VG_(zos_readable)(a, fn)) {
          UChar tmp[8] = { 0,0,0,0,0,0,0,0 };
          VG_(memcpy)(tmp, (const void*)a, fn);
          VG_(memcpy)(&f8, tmp, 8);
       }
-      g_sys_seq++;
-      sy->sys_seq   = g_sys_seq;
-      sy->exec_seq  = (t_exec_seq && t_exec_seq[tid]) ? t_exec_seq[tid] : g_exec_seq;
-      sy->store_seq = g_store_seq;
-      sy->addr      = a;
-      sy->len       = len;
-      sy->first8    = f8;
-      sy->name      = sname;
-      sy->tid       = (UInt)tid;
-      sy->_pad      = 0;
+      if (g_sys_seq > 0) {
+         SysRec* prev = &sys_ring[(g_sys_seq - 1) % sys_cap];
+         if (prev->tid == (UInt)tid && prev->kind == RW_EV_SYSCALL
+             && prev->exec_seq == cur_es) {
+            if (prev->first8 == 0 && f8 != 0) prev->first8 = f8;
+            if (prev->arg1 == 0) prev->arg1 = (ULong)len;
+            merged = True;
+         }
+      }
+      if (!merged) {
+         rw_record_event(tid, RW_EV_SYSCALL, sname,
+                         (ULong)a, (ULong)len, (Long)len, 0, NULL, f8);
+      }
    }
    while (off < len) {
       SizeT chunk = (len - off >= 8) ? 8 : (len - off >= 4) ? 4
@@ -1775,8 +1837,31 @@ static void rw_cmd_stores ( ULong count )
 }
 
 /*--------------------------------------------------------------------*/
-/*--- DWARF symbolic variables (p, locals, vars, rw/who <var>)     ---*/
+/*--- DWARF symbolic variables & C expressions (p, locals, vars)   ---*/
 /*--------------------------------------------------------------------*/
+
+static void rw_refresh_dwarf_cache ( void )
+{
+   DiEpoch ep = VG_(current_DiEpoch)();
+   if (rw_vars)   { VG_(free)(rw_vars);   rw_vars   = NULL; rw_n_vars   = 0; }
+   if (rw_types)  { VG_(free)(rw_types);  rw_types  = NULL; rw_n_types  = 0; }
+   if (rw_fields) { VG_(free)(rw_fields); rw_fields = NULL; rw_n_fields = 0; }
+   VG_(di_collect_vars_and_types)(ep, &rw_vars, &rw_n_vars,
+                                  &rw_types, &rw_n_types,
+                                  &rw_fields, &rw_n_fields);
+}
+
+static const DiTypeDesc* rw_get_type ( UInt tidx )
+{
+   if (tidx == 0 || tidx > rw_n_types || !rw_types) return NULL;
+   return &rw_types[tidx - 1];
+}
+
+static SizeT rw_type_sz ( UInt tidx )
+{
+   const DiTypeDesc* td = rw_get_type(tidx);
+   return td ? (SizeT)td->sz : 0;
+}
 
 typedef struct {
    const HChar* want;
@@ -1800,56 +1885,211 @@ static Bool rw_var_find_cb ( const HChar* name, Addr addr, SizeT sz,
    return True;
 }
 
-static Bool rw_resolve_var ( const HChar* name, Addr* addr_out,
-                             SizeT* sz_out, Bool* is_local_out )
+static Bool rw_resolve_var_typed ( const HChar* name, Addr* addr_out,
+                                   SizeT* sz_out, UInt* type_out,
+                                   Bool* is_local_out )
 {
    DiEpoch ep = VG_(current_DiEpoch)();
    const ExecRec* er = get_exec(cur_view_exec);
    Addr ip = er ? er->ip : (has_stop_regs ? (Addr)stop_regs.guest_IA : 0);
    Addr sp = er ? er->sp : (has_stop_regs ? (Addr)stop_regs.guest_r4 : 0);
-   VarFindCtx ctx;
+   UInt i;
+   const DiVarDesc* best_loc = NULL;
+   ULong best_span = ~0ULL;
 
    if (!name || !name[0]) return False;
-   ctx.want     = name;
-   ctx.addr     = 0;
-   ctx.sz       = 0;
-   ctx.is_local = False;
-   ctx.found    = False;
 
-   /* Locals in scope at current rewound (ip, sp) take precedence */
-   if (ip)
-      VG_(di_enum_vars)(ep, ip, sp, True, rw_var_find_cb, &ctx);
-   if (!ctx.found)
-      VG_(di_enum_vars)(ep, ip, sp, False, rw_var_find_cb, &ctx);
-   if (ctx.found) {
-      if (addr_out)     *addr_out     = ctx.addr;
-      if (sz_out)       *sz_out       = ctx.sz;
-      if (is_local_out) *is_local_out = ctx.is_local;
+   /* Pass 1: cached DWARF locals matching [ip_lo, ip_hi] (prefer narrowest scope) */
+   if (ip && rw_vars) {
+      for (i = 0; i < rw_n_vars; i++) {
+         const DiVarDesc* v = &rw_vars[i];
+         if (!v->is_local || !v->name) continue;
+         if (ip >= v->ip_lo && ip <= v->ip_hi && VG_(strcmp)(v->name, name) == 0) {
+            ULong span = v->ip_hi - v->ip_lo;
+            if (!best_loc || span < best_span) {
+               best_loc  = v;
+               best_span = span;
+            }
+         }
+      }
+      if (best_loc) {
+         if (addr_out)     *addr_out     = (Addr)((Long)sp + best_loc->sp_off);
+         if (sz_out)       *sz_out       = best_loc->sz;
+         if (type_out)     *type_out     = best_loc->type_idx;
+         if (is_local_out) *is_local_out = True;
+         return True;
+      }
    }
-   return ctx.found;
+
+   /* Pass 2: cached DWARF globals */
+   if (rw_vars) {
+      for (i = 0; i < rw_n_vars; i++) {
+         const DiVarDesc* v = &rw_vars[i];
+         if (v->is_local || !v->name) continue;
+         if (VG_(strcmp)(v->name, name) == 0) {
+            if (addr_out)     *addr_out     = v->addr;
+            if (sz_out)       *sz_out       = v->sz;
+            if (type_out)     *type_out     = v->type_idx;
+            if (is_local_out) *is_local_out = False;
+            return True;
+         }
+      }
+   }
+
+   /* Pass 3: fallback to dynamic VG_(di_enum_vars) for non-SP-relative locs */
+   {
+      VarFindCtx ctx;
+      ctx.want = name; ctx.addr = 0; ctx.sz = 0;
+      ctx.is_local = False; ctx.found = False;
+      if (ip) VG_(di_enum_vars)(ep, ip, sp, True, rw_var_find_cb, &ctx);
+      if (!ctx.found) VG_(di_enum_vars)(ep, ip, sp, False, rw_var_find_cb, &ctx);
+      if (ctx.found) {
+         if (addr_out)     *addr_out     = ctx.addr;
+         if (sz_out)       *sz_out       = ctx.sz;
+         if (type_out)     *type_out     = 0;
+         if (is_local_out) *is_local_out = ctx.is_local;
+         return True;
+      }
+   }
+   return False;
 }
 
-static void rw_print_var_val ( const HChar* name, Addr addr, SizeT sz,
-                               Bool is_local )
+static Bool rw_resolve_var ( const HChar* name, Addr* addr_out,
+                             SizeT* sz_out, Bool* is_local_out )
 {
+   return rw_resolve_var_typed(name, addr_out, sz_out, NULL, is_local_out);
+}
+
+static Bool rw_read_cstr_preview ( Addr a, HChar* out, SizeT cap )
+{
+   SizeT i = 0;
+   if (!a || cap < 4 || !VG_(zos_readable)(a, 1)) return False;
+   while (i + 1 < cap && VG_(zos_readable)(a + i, 1)) {
+      UChar c = *(const UChar*)(a + i);
+      if (c == 0) break;
+      if (c < 0x20 || c > 0x7e) return False;
+      out[i++] = (HChar)c;
+   }
+   out[i] = '\0';
+   return i > 0;
+}
+
+static UInt rw_fmt_typed_val ( HChar* buf, SizeT cap, Addr addr, SizeT sz,
+                               UInt tidx, UInt depth )
+{
+   const DiTypeDesc* td = rw_get_type(tidx);
    ULong v = 0;
-   SizeT rsz = (sz == 1 || sz == 2 || sz == 4 || sz == 8) ? sz : 8;
-   if (read_mem_val(addr, rsz, &v)) {
-      if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+   if (cap < 2) return 0;
+
+   if (td && td->kind == DI_TY_STRUCT && td->n_fields > 0 && depth < 2) {
+      UInt pos = (UInt)VG_(snprintf)(buf, cap, "{ ");
+      UInt k, lim = td->n_fields < 10 ? td->n_fields : 10;
+      for (k = 0; k < lim && pos + 8 < cap; k++) {
+         const DiFieldDesc* fd = &rw_fields[td->first_field + k];
+         SizeT fsz = rw_type_sz(fd->type_idx);
+         if (k > 0) pos += (UInt)VG_(snprintf)(buf + pos, cap - pos, ", ");
+         pos += (UInt)VG_(snprintf)(buf + pos, cap - pos, "%s = ",
+                                    fd->name ? fd->name : "?");
+         pos += rw_fmt_typed_val(buf + pos, cap - pos,
+                                 addr + fd->offset, fsz, fd->type_idx, depth + 1);
+      }
+      if (td->n_fields > lim && pos + 6 < cap)
+         pos += (UInt)VG_(snprintf)(buf + pos, cap - pos, ", ...");
+      if (pos + 3 < cap)
+         pos += (UInt)VG_(snprintf)(buf + pos, cap - pos, " }");
+      return pos;
+   }
+
+   if (td && td->kind == DI_TY_ARRAY && td->elem_type) {
+      const DiTypeDesc* et = rw_get_type(td->elem_type);
+      SizeT esz = et ? (SizeT)et->sz : 1;
+      if (esz == 1 && et && et->kind == DI_TY_BASE) {
+         HChar preview[48];
+         if (rw_read_cstr_preview(addr, preview, sizeof(preview)))
+            return (UInt)VG_(snprintf)(buf, cap, "\"%s\"", preview);
+      }
+      if (esz > 0 && (esz == 1 || esz == 2 || esz == 4 || esz == 8) && depth < 2) {
+         UInt cnt = (UInt)(sz / esz);
+         UInt lim = cnt < 8 ? cnt : 8;
+         UInt pos = (UInt)VG_(snprintf)(buf, cap, "[");
+         UInt k;
+         for (k = 0; k < lim && pos + 8 < cap; k++) {
+            if (k > 0) pos += (UInt)VG_(snprintf)(buf + pos, cap - pos, ", ");
+            pos += rw_fmt_typed_val(buf + pos, cap - pos,
+                                    addr + k * esz, esz, td->elem_type, depth + 1);
+         }
+         if (cnt > lim && pos + 6 < cap)
+            pos += (UInt)VG_(snprintf)(buf + pos, cap - pos, ", ...");
+         if (pos + 2 < cap)
+            pos += (UInt)VG_(snprintf)(buf + pos, cap - pos, "]");
+         return pos;
+      }
+   }
+
+   if (td && td->kind == DI_TY_PTR) {
+      SizeT psz = (sz == 4 || sz == 8) ? sz : 8;
+      if (!read_mem_val(addr, psz, &v))
+         return (UInt)VG_(snprintf)(buf, cap, "<unreadable>");
+      if (v == 0)
+         return (UInt)VG_(snprintf)(buf, cap, "0x0 (NULL)");
+      {
+         const DiTypeDesc* et = rw_get_type(td->elem_type);
+         if (et && et->kind == DI_TY_BASE && et->sz == 1) {
+            HChar preview[40];
+            if (rw_read_cstr_preview((Addr)v, preview, sizeof(preview)))
+               return (UInt)VG_(snprintf)(buf, cap, "0x%llx \"%s\"", v, preview);
+         }
+      }
+      return (UInt)VG_(snprintf)(buf, cap, "0x%llx", v);
+   }
+
+   if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+      if (!read_mem_val(addr, sz, &v))
+         return (UInt)VG_(snprintf)(buf, cap, "<unreadable>");
+      if (td && td->kind == DI_TY_BASE && td->enc == 'U')
+         return (UInt)VG_(snprintf)(buf, cap, "0x%llx (%llu)", v, v);
+      {
          Long sv = (sz == 1) ? (Long)(Char)v
                  : (sz == 2) ? (Long)(Short)v
                  : (sz == 4) ? (Long)(Int)v : (Long)v;
-         VG_(umsg)("  %s (%s, %lluB @ 0x%lx) = 0x%llx (%lld)\n",
-                   name, is_local ? "local" : "global",
-                   (ULong)sz, addr, v, sv);
-      } else {
-         VG_(umsg)("  %s (%s, %lluB @ 0x%lx):\n",
-                   name, is_local ? "local" : "global", (ULong)sz, addr);
-         rw_cmd_x(addr, sz > 64 ? 64 : sz);
+         return (UInt)VG_(snprintf)(buf, cap, "0x%llx (%lld)", v, sv);
       }
-   } else {
-      VG_(umsg)("  %s (%s, %lluB @ 0x%lx) = <unreadable>\n",
-                name, is_local ? "local" : "global", (ULong)sz, addr);
+   }
+
+   return (UInt)VG_(snprintf)(buf, cap, "<%lluB @ 0x%lx>", (ULong)sz, addr);
+}
+
+static void rw_print_var_val_typed ( const HChar* name, Addr addr, SizeT sz,
+                                     UInt tidx, Bool is_local )
+{
+   const DiTypeDesc* td = rw_get_type(tidx);
+   if (td && (td->kind == DI_TY_STRUCT || td->kind == DI_TY_ARRAY || td->kind == DI_TY_PTR)) {
+      HChar vbuf[320];
+      rw_fmt_typed_val(vbuf, sizeof(vbuf), addr, sz, tidx, 0);
+      VG_(umsg)("  %s (%s, %lluB @ 0x%lx) = %s\n",
+                name, is_local ? "local" : "global", (ULong)sz, addr, vbuf);
+      return;
+   }
+   {
+      ULong v = 0;
+      SizeT rsz = (sz == 1 || sz == 2 || sz == 4 || sz == 8) ? sz : 8;
+      if (read_mem_val(addr, rsz, &v)) {
+         if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+            Long sv = (sz == 1) ? (Long)(Char)v
+                    : (sz == 2) ? (Long)(Short)v
+                    : (sz == 4) ? (Long)(Int)v : (Long)v;
+            VG_(umsg)("  %s (%s, %lluB @ 0x%lx) = 0x%llx (%lld)\n",
+                      name, is_local ? "local" : "global",
+                      (ULong)sz, addr, v, sv);
+         } else {
+            VG_(umsg)("  %s (%s, %lluB @ 0x%lx):\n",
+                      name, is_local ? "local" : "global", (ULong)sz, addr);
+            rw_cmd_x(addr, sz > 64 ? 64 : sz);
+         }
+      } else {
+         VG_(umsg)("  %s (%s, %lluB @ 0x%lx) = <unreadable>\n",
+                   name, is_local ? "local" : "global", (ULong)sz, addr);
+      }
    }
 }
 
@@ -1866,7 +2106,7 @@ static Bool rw_var_list_cb ( const HChar* name, Addr addr, SizeT sz,
    if (!name || !name[0]) return True;
    if (ctx->pat && ctx->pat[0] && !VG_(strstr)(name, ctx->pat))
       return True;
-   rw_print_var_val(name, addr, sz, is_local);
+   rw_print_var_val_typed(name, addr, sz, 0, is_local);
    ctx->count++;
    return ctx->count < ctx->limit;
 }
@@ -1877,12 +2117,46 @@ static void rw_cmd_locals ( void )
    const ExecRec* er = get_exec(cur_view_exec);
    Addr ip = er ? er->ip : (has_stop_regs ? (Addr)stop_regs.guest_IA : 0);
    Addr sp = er ? er->sp : (has_stop_regs ? (Addr)stop_regs.guest_r4 : 0);
-   VarListCtx ctx = { NULL, 0, 64 };
+   UInt count = 0;
+
    VG_(umsg)("Local variables at seq=%llu (ip=0x%lx, sp=0x%lx):\n",
              cur_view_exec, ip, sp);
-   if (ip)
+   if (ip && rw_vars) {
+      const HChar* seen[64];
+      UInt n_seen = 0, i, j;
+      for (i = 0; i < rw_n_vars && n_seen < 64; i++) {
+         const DiVarDesc* v = &rw_vars[i];
+         Bool dup = False;
+         if (!v->is_local || !v->name || !v->name[0]) continue;
+         if (ip < v->ip_lo || ip > v->ip_hi) continue;
+         for (j = 0; j < n_seen; j++)
+            if (VG_(strcmp)(seen[j], v->name) == 0) { dup = True; break; }
+         if (dup) continue;
+         seen[n_seen++] = v->name;
+         /* Pick narrowest scope for this name */
+         {
+            const DiVarDesc* best = v;
+            ULong bspan = v->ip_hi - v->ip_lo;
+            for (j = i + 1; j < rw_n_vars; j++) {
+               const DiVarDesc* w = &rw_vars[j];
+               if (w->is_local && w->name && ip >= w->ip_lo && ip <= w->ip_hi
+                   && VG_(strcmp)(w->name, v->name) == 0) {
+                  ULong wsp = w->ip_hi - w->ip_lo;
+                  if (wsp < bspan) { best = w; bspan = wsp; }
+               }
+            }
+            rw_print_var_val_typed(best->name, (Addr)((Long)sp + best->sp_off),
+                                   best->sz, best->type_idx, True);
+            count++;
+         }
+      }
+   }
+   if (count == 0 && ip) {
+      VarListCtx ctx = { NULL, 0, 64 };
       VG_(di_enum_vars)(ep, ip, sp, True, rw_var_list_cb, &ctx);
-   if (ctx.count == 0)
+      count = ctx.count;
+   }
+   if (count == 0)
       VG_(umsg)("  (no DWARF local variables in scope)\n");
 }
 
@@ -1892,11 +2166,27 @@ static void rw_cmd_vars ( const HChar* pat )
    const ExecRec* er = get_exec(cur_view_exec);
    Addr ip = er ? er->ip : (has_stop_regs ? (Addr)stop_regs.guest_IA : 0);
    Addr sp = er ? er->sp : (has_stop_regs ? (Addr)stop_regs.guest_r4 : 0);
-   VarListCtx ctx = { (pat && pat[0]) ? pat : NULL, 0, 64 };
+   const HChar* filter = (pat && pat[0]) ? pat : NULL;
+   UInt count = 0;
+
    VG_(umsg)("Global variables%s%s:\n",
-             ctx.pat ? " matching " : "", ctx.pat ? ctx.pat : "");
-   VG_(di_enum_vars)(ep, ip, sp, False, rw_var_list_cb, &ctx);
-   if (ctx.count == 0)
+             filter ? " matching " : "", filter ? filter : "");
+   if (rw_vars) {
+      UInt i;
+      for (i = 0; i < rw_n_vars && count < 64; i++) {
+         const DiVarDesc* v = &rw_vars[i];
+         if (v->is_local || !v->name || !v->name[0]) continue;
+         if (filter && !VG_(strstr)(v->name, filter)) continue;
+         rw_print_var_val_typed(v->name, v->addr, v->sz, v->type_idx, False);
+         count++;
+      }
+   }
+   if (count == 0) {
+      VarListCtx ctx = { filter, 0, 64 };
+      VG_(di_enum_vars)(ep, ip, sp, False, rw_var_list_cb, &ctx);
+      count = ctx.count;
+   }
+   if (count == 0)
       VG_(umsg)("  (no matching DWARF global variables found)\n");
 }
 
@@ -2134,31 +2424,50 @@ static void rw_cmd_thread_jump ( UInt tid )
    VG_(umsg)("No recorded execution events for T%u.\n", tid);
 }
 
-static void rw_cmd_syscalls ( ULong count )
+static void rw_print_sys_rec ( const SysRec* sy )
 {
-   ULong lo, s;
-   UInt max_c = (count == 0) ? 16 : (count > 64 ? 64 : (UInt)count);
-   const SysRec* shown[64];
-   UInt n = 0;
-   Int k;
+   const HChar* tag = (sy->kind == RW_EV_LOCK)   ? "LCK"
+                    : (sy->kind == RW_EV_SIGNAL) ? "SIG" : "SYS";
+   HChar extra[160];
+   UInt pos = 0;
+   extra[0] = '\0';
 
-   if (!sys_ring || g_sys_seq == 0) {
-      VG_(umsg)("No syscall write events recorded.\n");
+   if (sy->kind == RW_EV_SIGNAL) {
+      VG_(umsg)("  #%llu [seq=%llu store=%llu T%u %s] %s(sig=%llu)%s%s\n",
+                sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag,
+                sy->name, sy->arg0,
+                sy->detail[0] ? " " : "", sy->detail);
       return;
    }
-   lo = (g_sys_seq > sys_cap) ? (g_sys_seq - sys_cap) : 0;
-   for (s = g_sys_seq; s > lo && n < max_c; s--) {
-      const SysRec* sy = &sys_ring[(s - 1) % sys_cap];
-      if (sy->exec_seq <= cur_view_exec)
-         shown[n++] = sy;
+   if (sy->kind == RW_EV_LOCK) {
+      if (sy->err_no)
+         VG_(umsg)("  #%llu [seq=%llu store=%llu T%u %s] %s(0x%llx) ret=%lld errno=%d\n",
+                   sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag,
+                   sy->name, sy->arg0, sy->ret_val, sy->err_no);
+      else
+         VG_(umsg)("  #%llu [seq=%llu store=%llu T%u %s] %s(0x%llx) ret=%lld\n",
+                   sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag,
+                   sy->name, sy->arg0, sy->ret_val);
+      return;
    }
-   VG_(umsg)("Recent syscall writes (up to seq=%llu, %llu total):\n",
-             cur_view_exec, g_sys_seq);
-   for (k = (Int)n - 1; k >= 0; k--) {
-      const SysRec* sy = shown[k];
+
+   /* RW_EV_SYSCALL */
+   if (sy->detail[0])
+      pos += (UInt)VG_(snprintf)(extra + pos, sizeof(extra) - pos, " \"%s\"", sy->detail);
+   if (sy->arg1 > 0)
+      pos += (UInt)VG_(snprintf)(extra + pos, sizeof(extra) - pos,
+                                 " arg0=%llu len=%llu", sy->arg0, sy->arg1);
+   else if (sy->arg0 != 0 || !sy->detail[0])
+      pos += (UInt)VG_(snprintf)(extra + pos, sizeof(extra) - pos, " arg0=%llu", sy->arg0);
+
+   pos += (UInt)VG_(snprintf)(extra + pos, sizeof(extra) - pos, " ret=%lld", sy->ret_val);
+   if (sy->err_no != 0)
+      pos += (UInt)VG_(snprintf)(extra + pos, sizeof(extra) - pos, " errno=%d", sy->err_no);
+
+   if (sy->first8 != 0) {
       UChar raw[8];
       HChar asc[9], ebc[9];
-      UInt j, m = (sy->len < 8) ? (UInt)sy->len : 8;
+      UInt j, m = (sy->arg1 > 0 && sy->arg1 < 8) ? (UInt)sy->arg1 : 8;
       VG_(memcpy)(raw, &sy->first8, 8);
       for (j = 0; j < m; j++) {
          asc[j] = (raw[j] >= 0x20 && raw[j] <= 0x7e) ? (HChar)raw[j] : '.';
@@ -2166,11 +2475,40 @@ static void rw_cmd_syscalls ( ULong count )
       }
       asc[m] = '\0';
       ebc[m] = '\0';
-      VG_(umsg)("  #%llu [seq=%llu store=%llu T%u] %s buf=0x%lx len=%llu A|%s| E|%s|\n",
-                sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid,
-                sy->name ? sy->name : "sys", sy->addr, (ULong)sy->len,
-                asc, ebc);
+      pos += (UInt)VG_(snprintf)(extra + pos, sizeof(extra) - pos, " A|%s| E|%s|", asc, ebc);
    }
+   VG_(umsg)("  #%llu [seq=%llu store=%llu T%u %s] %s%s\n",
+             sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag,
+             sy->name, extra);
+}
+
+static void rw_cmd_events ( ULong count, UInt filter_kind )
+{
+   ULong lo, s;
+   UInt max_c = (count == 0) ? 24 : (count > 64 ? 64 : (UInt)count);
+   const SysRec* shown[64];
+   UInt n = 0;
+   Int k;
+   const HChar* label = (filter_kind == RW_EV_SYSCALL) ? "syscalls"
+                      : (filter_kind == RW_EV_LOCK)    ? "lock events"
+                      : (filter_kind == RW_EV_SIGNAL)  ? "signals"
+                      : "events (syscalls/locks/signals)";
+
+   if (!sys_ring || g_sys_seq == 0) {
+      VG_(umsg)("No %s recorded.\n", label);
+      return;
+   }
+   lo = (g_sys_seq > sys_cap) ? (g_sys_seq - sys_cap) : 0;
+   for (s = g_sys_seq; s > lo && n < max_c; s--) {
+      const SysRec* sy = &sys_ring[(s - 1) % sys_cap];
+      if (sy->exec_seq > cur_view_exec) continue;
+      if (filter_kind && sy->kind != filter_kind) continue;
+      shown[n++] = sy;
+   }
+   VG_(umsg)("Recent %s (up to seq=%llu, %u shown, %llu total events):\n",
+             label, cur_view_exec, n, g_sys_seq);
+   for (k = (Int)n - 1; k >= 0; k--)
+      rw_print_sys_rec(shown[k]);
 }
 
 /*--------------------------------------------------------------------*/
@@ -2266,6 +2604,50 @@ static void rw_addrset_add ( VgHashTable* ht, Addr a, UInt* count, UInt limit )
    }
 }
 
+static void rw_save_add_range ( VgHashTable* mem_set, UInt* n_mems,
+                                Addr a, SizeT sz )
+{
+   SizeT off;
+   if (!a || sz == 0) return;
+   if (sz > 512) sz = 512;
+   for (off = 0; off < sz; off += RW_MEM_CHUNK_SZ)
+      rw_addrset_add(mem_set, (a + off) & (Addr)RW_MEM_CHUNK_MASK,
+                     n_mems, RW_SAVE_MAX_MEM_CHUNKS);
+   rw_addrset_add(mem_set, (a + sz - 1) & (Addr)RW_MEM_CHUNK_MASK,
+                  n_mems, RW_SAVE_MAX_MEM_CHUNKS);
+}
+
+static void rw_save_chase_ptrs ( VgHashTable* mem_set, UInt* n_mems,
+                                 Addr a, SizeT sz, UInt tidx,
+                                 UInt depth, UInt* budget )
+{
+   const DiTypeDesc* td;
+   if (!a || depth > 3 || *budget == 0) return;
+   (*budget)--;
+   rw_save_add_range(mem_set, n_mems, a, sz ? sz : 64);
+   td = rw_get_type(tidx);
+   if (!td) return;
+   if (td->kind == DI_TY_PTR) {
+      ULong pv = 0;
+      SizeT psz = (td->sz == 4 || td->sz == 8) ? td->sz : 8;
+      if (read_mem_val(a, psz, &pv) && pv >= 0x1000UL
+          && VG_(zos_readable)((Addr)pv, 1)) {
+         SizeT esz = rw_type_sz(td->elem_type);
+         rw_save_chase_ptrs(mem_set, n_mems, (Addr)pv, esz ? esz : 128,
+                            td->elem_type, depth + 1, budget);
+      }
+   } else if (td->kind == DI_TY_STRUCT) {
+      UInt k, lim = td->n_fields < 24 ? td->n_fields : 24;
+      for (k = 0; k < lim && *budget > 0; k++) {
+         const DiFieldDesc* fd = &rw_fields[td->first_field + k];
+         const DiTypeDesc* ft = rw_get_type(fd->type_idx);
+         if (ft && (ft->kind == DI_TY_PTR || ft->kind == DI_TY_STRUCT))
+            rw_save_chase_ptrs(mem_set, n_mems, a + fd->offset, ft->sz,
+                               fd->type_idx, depth + 1, budget);
+      }
+   }
+}
+
 static void rw_sort_syms ( RwFileSym* a, UInt n )
 {
    UInt gap, i, j;
@@ -2290,38 +2672,6 @@ static void rw_sort_mem ( RwFileMemChunk* a, UInt n )
          a[j] = tmp;
       }
    }
-}
-
-typedef struct {
-   RwStrTab*  st;
-   RwFileVar* arr;
-   UInt       used;
-   UInt       cap;
-} VarSaveCtx;
-
-static Bool rw_var_save_cb ( const HChar* name, Addr addr, SizeT sz,
-                             Bool is_local, void* opaque )
-{
-   VarSaveCtx* ctx = (VarSaveCtx*)opaque;
-   UInt i;
-   if (!name || !name[0] || !addr || !sz) return True;
-   if (ctx->used >= 4096) return False;
-   for (i = 0; i < ctx->used; i++)
-      if (ctx->arr[i].addr == (rw_u64)addr
-          && VG_(strcmp)(ctx->st->buf + ctx->arr[i].name_str, name) == 0)
-         return True;
-   if (ctx->used == ctx->cap) {
-      ctx->cap = ctx->cap ? ctx->cap * 2 : 64;
-      ctx->arr = ctx->arr
-         ? VG_(realloc)("rw.savevar", ctx->arr, ctx->cap * sizeof(RwFileVar))
-         : VG_(malloc)("rw.savevar", ctx->cap * sizeof(RwFileVar));
-   }
-   ctx->arr[ctx->used].addr     = (rw_u64)addr;
-   ctx->arr[ctx->used].sz       = (rw_u64)sz;
-   ctx->arr[ctx->used].name_str = rw_strtab_add(ctx->st, name);
-   ctx->arr[ctx->used].flags    = is_local ? 1U : 0U;
-   ctx->used++;
-   return True;
 }
 
 static Bool rw_write_all ( Int fd, const void* buf, SizeT len )
@@ -2350,16 +2700,20 @@ static void rw_save_trace ( const HChar* path )
    RwStrTab st;
    VgHashTable* ip_set;
    VgHashTable* mem_set;
-   UInt n_ips = 0, n_mems = 0;
+   VgHashTable* sp_set;
+   UInt n_ips = 0, n_mems = 0, n_sps = 0;
    ULong lo_e, n_e, lo_s, n_s, lo_r, n_r, lo_h, n_h, lo_y, n_y, i;
-   RwFileSym*      syms   = NULL;
-   VarSaveCtx      vctx;
-   RwFileExec*     fexec  = NULL;
-   RwFileStore*    fstore = NULL;
-   RwFileReg*      freg   = NULL;
-   RwFileHeap*     fheap  = NULL;
-   RwFileSys*      fsys   = NULL;
-   RwFileMemChunk* fmem   = NULL;
+   RwFileSym*      syms    = NULL;
+   RwFileVar*      fvars   = NULL;
+   RwFileType*     ftypes  = NULL;
+   RwFileField*    ffields = NULL;
+   UInt            n_fvars = 0, n_ftypes = 0, n_ffields = 0;
+   RwFileExec*     fexec   = NULL;
+   RwFileStore*    fstore  = NULL;
+   RwFileReg*      freg    = NULL;
+   RwFileHeap*     fheap   = NULL;
+   RwFileSys*      fsys    = NULL;
+   RwFileMemChunk* fmem    = NULL;
    SrcBlob         sblobs[RW_SAVE_MAX_SRC_FILES];
    UInt            n_src = 0, total_src_bytes = 0;
    RwFileHeader    hdr;
@@ -2379,8 +2733,7 @@ static void rw_save_trace ( const HChar* path )
    rw_strtab_init(&st);
    ip_set  = VG_(HT_construct)("rw.save_ips");
    mem_set = VG_(HT_construct)("rw.save_mem");
-   VG_(memset)(&vctx, 0, sizeof(vctx));
-   vctx.st = &st;
+   sp_set  = VG_(HT_construct)("rw.save_sps");
    VG_(memset)(sblobs, 0, sizeof(sblobs));
 
    lo_e = (g_exec_seq > exec_cap) ? (g_exec_seq - exec_cap) : 0;
@@ -2394,9 +2747,11 @@ static void rw_save_trace ( const HChar* path )
    lo_y = (g_sys_seq > sys_cap) ? (g_sys_seq - sys_cap) : 0;
    n_y  = g_sys_seq - lo_y;
 
-   /* Collect unique IPs & touched 64B cachelines */
-   if (has_stop_regs)
+   /* Collect unique IPs, stack frames, & touched 64B cachelines */
+   if (has_stop_regs) {
       rw_addrset_add(ip_set, (Addr)stop_regs.guest_IA, &n_ips, 65536);
+      rw_addrset_add(sp_set, (Addr)stop_regs.guest_r4, &n_sps, 512);
+   }
 
    if (n_e > 0) {
       fexec = VG_(malloc)("rw.fexec", (SizeT)n_e * sizeof(RwFileExec));
@@ -2410,6 +2765,7 @@ static void rw_save_trace ( const HChar* path )
          fexec[i].tid       = er->tid;
          fexec[i]._pad      = 0;
          rw_addrset_add(ip_set, er->ip, &n_ips, 65536);
+         rw_addrset_add(sp_set, er->sp, &n_sps, 512);
       }
    }
 
@@ -2457,7 +2813,7 @@ static void rw_save_trace ( const HChar* path )
       fheap = VG_(malloc)("rw.fheap", (SizeT)n_h * sizeof(RwFileHeap));
       for (i = 0; i < n_h; i++) {
          const HeapRec* hr = &heap_ring[(lo_h + i) % heap_cap];
-         SizeT span = hr->sz > 256 ? 256 : hr->sz, off;
+         SizeT span = hr->sz > 512 ? 512 : hr->sz;
          fheap[i].ptr       = hr->ptr;
          fheap[i].sz        = hr->sz;
          fheap[i].seq       = hr->seq;
@@ -2471,9 +2827,7 @@ static void rw_save_trace ( const HChar* path )
          fheap[i]._pad      = 0;
          rw_addrset_add(ip_set, hr->alloc_ip, &n_ips, 65536);
          rw_addrset_add(ip_set, hr->free_ip,  &n_ips, 65536);
-         for (off = 0; off < span; off += RW_MEM_CHUNK_SZ)
-            rw_addrset_add(mem_set, (hr->ptr + off) & (Addr)RW_MEM_CHUNK_MASK,
-                           &n_mems, RW_SAVE_MAX_MEM_CHUNKS);
+         rw_save_add_range(mem_set, &n_mems, hr->ptr, span);
       }
    }
 
@@ -2481,31 +2835,84 @@ static void rw_save_trace ( const HChar* path )
       fsys = VG_(malloc)("rw.fsys", (SizeT)n_y * sizeof(RwFileSys));
       for (i = 0; i < n_y; i++) {
          const SysRec* sy = &sys_ring[(lo_y + i) % sys_cap];
-         fsys[i].sys_seq   = sy->sys_seq;
-         fsys[i].exec_seq  = sy->exec_seq;
-         fsys[i].store_seq = sy->store_seq;
-         fsys[i].addr      = sy->addr;
-         fsys[i].len       = sy->len;
-         fsys[i].first8    = sy->first8;
-         fsys[i].name_str  = rw_strtab_add(&st, sy->name);
-         fsys[i].tid       = sy->tid;
+         fsys[i].sys_seq    = sy->sys_seq;
+         fsys[i].exec_seq   = sy->exec_seq;
+         fsys[i].store_seq  = sy->store_seq;
+         fsys[i].arg0       = sy->arg0;
+         fsys[i].arg1       = sy->arg1;
+         fsys[i].ret_val    = sy->ret_val;
+         fsys[i].first8     = sy->first8;
+         fsys[i].name_str   = rw_strtab_add(&st, sy->name);
+         fsys[i].detail_str = rw_strtab_add(&st, sy->detail);
+         fsys[i].tid        = sy->tid;
+         fsys[i].kind       = sy->kind;
+         fsys[i].err_no     = sy->err_no;
+         fsys[i]._pad       = 0;
       }
    }
 
-   /* Collect DWARF variables (globals + stop-point locals) & their memory chunks */
-   {
+   /* Export DWARF variables (globals + all frame-locals) & type/field tables */
+   if (rw_n_types > 0 && rw_types) {
+      n_ftypes = rw_n_types;
+      ftypes = VG_(malloc)("rw.ftypes", (SizeT)n_ftypes * sizeof(RwFileType));
+      for (i = 0; i < n_ftypes; i++) {
+         ftypes[i].kind        = rw_types[i].kind;
+         ftypes[i].sz          = rw_types[i].sz;
+         ftypes[i].enc         = rw_types[i].enc;
+         ftypes[i].elem_type   = rw_types[i].elem_type;
+         ftypes[i].first_field = rw_types[i].first_field;
+         ftypes[i].n_fields    = rw_types[i].n_fields;
+         ftypes[i].name_str    = rw_strtab_add(&st, rw_types[i].name);
+         ftypes[i]._pad        = 0;
+      }
+   }
+   if (rw_n_fields > 0 && rw_fields) {
+      n_ffields = rw_n_fields;
+      ffields = VG_(malloc)("rw.ffields", (SizeT)n_ffields * sizeof(RwFileField));
+      for (i = 0; i < n_ffields; i++) {
+         ffields[i].name_str = rw_strtab_add(&st, rw_fields[i].name);
+         ffields[i].offset   = rw_fields[i].offset;
+         ffields[i].type_idx = rw_fields[i].type_idx;
+         ffields[i]._pad     = 0;
+      }
+   }
+   if (rw_n_vars > 0 && rw_vars) {
+      UInt ptr_budget = 256;
       const ExecRec* er = get_exec(g_exec_seq);
       Addr stop_ip = has_stop_regs ? (Addr)stop_regs.guest_IA : (er ? er->ip : 0);
       Addr stop_sp = has_stop_regs ? (Addr)stop_regs.guest_r4 : (er ? er->sp : 0);
-      if (stop_ip)
-         VG_(di_enum_vars)(ep, stop_ip, stop_sp, True, rw_var_save_cb, &vctx);
-      VG_(di_enum_vars)(ep, stop_ip, stop_sp, False, rw_var_save_cb, &vctx);
-      for (i = 0; i < vctx.used; i++) {
-         Addr va = (Addr)vctx.arr[i].addr;
-         SizeT vsz = (SizeT)(vctx.arr[i].sz > 256 ? 256 : vctx.arr[i].sz), off;
-         for (off = 0; off < vsz; off += RW_MEM_CHUNK_SZ)
-            rw_addrset_add(mem_set, (va + off) & (Addr)RW_MEM_CHUNK_MASK,
-                           &n_mems, RW_SAVE_MAX_MEM_CHUNKS);
+      n_fvars = rw_n_vars;
+      fvars = VG_(malloc)("rw.fvars", (SizeT)n_fvars * sizeof(RwFileVar));
+      for (i = 0; i < n_fvars; i++) {
+         const DiVarDesc* v = &rw_vars[i];
+         fvars[i].addr     = (rw_u64)v->addr;
+         fvars[i].ip_lo    = (rw_u64)v->ip_lo;
+         fvars[i].ip_hi    = (rw_u64)v->ip_hi;
+         fvars[i].sp_off   = (rw_i64)v->sp_off;
+         fvars[i].sz       = (rw_u64)v->sz;
+         fvars[i].name_str = rw_strtab_add(&st, v->name);
+         fvars[i].type_idx = v->type_idx;
+         fvars[i].flags    = v->is_local ? 1U : 0U;
+         fvars[i]._pad     = 0;
+         if (!v->is_local && v->addr) {
+            rw_save_chase_ptrs(mem_set, &n_mems, v->addr, v->sz,
+                               v->type_idx, 0, &ptr_budget);
+         } else if (v->is_local && stop_ip && stop_ip >= v->ip_lo && stop_ip <= v->ip_hi) {
+            Addr la = (Addr)((Long)stop_sp + v->sp_off);
+            rw_save_chase_ptrs(mem_set, &n_mems, la, v->sz,
+                               v->type_idx, 0, &ptr_budget);
+         }
+      }
+   }
+   /* Snapshot XPLINK stack frame bytes around each distinct recorded SP so
+      offline per-frame locals work even if initialized before recording. */
+   if (n_sps > 0) {
+      AddrSetNode* sn;
+      VG_(HT_ResetIter)(sp_set);
+      while ((sn = VG_(HT_Next)(sp_set)) != NULL) {
+         Addr sp = (Addr)sn->node.key;
+         if (sp > 0x1000UL)
+            rw_save_add_range(mem_set, &n_mems, sp + 2048, 512);
       }
    }
 
@@ -2639,7 +3046,9 @@ static void rw_save_trace ( const HChar* path )
    }
    hdr.strtab_bytes = st.used;
    hdr.n_syms       = n_ips;
-   hdr.n_vars       = vctx.used;
+   hdr.n_vars       = n_fvars;
+   hdr.n_types      = n_ftypes;
+   hdr.n_fields     = n_ffields;
    hdr.n_exec       = (rw_u32)n_e;
    hdr.n_store      = (rw_u32)n_s;
    hdr.n_reg        = (rw_u32)n_r;
@@ -2655,15 +3064,17 @@ static void rw_save_trace ( const HChar* path )
    } else {
       fd = (Int)sr_Res(sr);
       ok = rw_write_all(fd, &hdr, sizeof(hdr));
-      if (ok && st.used)   ok = rw_write_all(fd, st.buf, st.used);
-      if (ok && n_ips)     ok = rw_write_all(fd, syms,   (SizeT)n_ips * sizeof(RwFileSym));
-      if (ok && vctx.used) ok = rw_write_all(fd, vctx.arr, (SizeT)vctx.used * sizeof(RwFileVar));
-      if (ok && n_e)       ok = rw_write_all(fd, fexec,  (SizeT)n_e * sizeof(RwFileExec));
-      if (ok && n_s)       ok = rw_write_all(fd, fstore, (SizeT)n_s * sizeof(RwFileStore));
-      if (ok && n_r)       ok = rw_write_all(fd, freg,   (SizeT)n_r * sizeof(RwFileReg));
-      if (ok && n_h)       ok = rw_write_all(fd, fheap,  (SizeT)n_h * sizeof(RwFileHeap));
-      if (ok && n_y)       ok = rw_write_all(fd, fsys,   (SizeT)n_y * sizeof(RwFileSys));
-      if (ok && n_mems)    ok = rw_write_all(fd, fmem,   (SizeT)n_mems * sizeof(RwFileMemChunk));
+      if (ok && st.used)   ok = rw_write_all(fd, st.buf,   st.used);
+      if (ok && n_ips)     ok = rw_write_all(fd, syms,     (SizeT)n_ips * sizeof(RwFileSym));
+      if (ok && n_fvars)   ok = rw_write_all(fd, fvars,    (SizeT)n_fvars * sizeof(RwFileVar));
+      if (ok && n_ftypes)  ok = rw_write_all(fd, ftypes,   (SizeT)n_ftypes * sizeof(RwFileType));
+      if (ok && n_ffields) ok = rw_write_all(fd, ffields,  (SizeT)n_ffields * sizeof(RwFileField));
+      if (ok && n_e)       ok = rw_write_all(fd, fexec,    (SizeT)n_e * sizeof(RwFileExec));
+      if (ok && n_s)       ok = rw_write_all(fd, fstore,   (SizeT)n_s * sizeof(RwFileStore));
+      if (ok && n_r)       ok = rw_write_all(fd, freg,     (SizeT)n_r * sizeof(RwFileReg));
+      if (ok && n_h)       ok = rw_write_all(fd, fheap,    (SizeT)n_h * sizeof(RwFileHeap));
+      if (ok && n_y)       ok = rw_write_all(fd, fsys,     (SizeT)n_y * sizeof(RwFileSys));
+      if (ok && n_mems)    ok = rw_write_all(fd, fmem,     (SizeT)n_mems * sizeof(RwFileMemChunk));
       for (i = 0; ok && i < n_src; i++) {
          RwFileSrc sh;
          sh.path_str = sblobs[i].path_str;
@@ -2673,22 +3084,25 @@ static void rw_save_trace ( const HChar* path )
       }
       VG_(close)(fd);
       if (ok) {
-         VG_(umsg)("Rewind: saved trace '%s' (%llu insns, %llu stores, %u syms, %u vars, %u mem64, %u src)\n",
-                   path, n_e, n_s, n_ips, vctx.used, n_mems, n_src);
+         VG_(umsg)("Rewind: saved trace '%s' (%llu insns, %llu stores, %u syms, %u vars, %u types, %u mem64, %u src)\n",
+                   path, n_e, n_s, n_ips, n_fvars, n_ftypes, n_mems, n_src);
       } else {
          VG_(umsg)("Rewind: I/O error writing trace '%s'.\n", path);
       }
    }
 
    for (i = 0; i < n_src; i++) VG_(free)(sblobs[i].data);
-   if (fmem)     VG_(free)(fmem);
-   if (fsys)     VG_(free)(fsys);
-   if (fheap)    VG_(free)(fheap);
-   if (freg)     VG_(free)(freg);
-   if (fstore)   VG_(free)(fstore);
-   if (fexec)    VG_(free)(fexec);
-   if (vctx.arr) VG_(free)(vctx.arr);
-   if (syms)     VG_(free)(syms);
+   if (fmem)    VG_(free)(fmem);
+   if (fsys)    VG_(free)(fsys);
+   if (fheap)   VG_(free)(fheap);
+   if (freg)    VG_(free)(freg);
+   if (fstore)  VG_(free)(fstore);
+   if (fexec)   VG_(free)(fexec);
+   if (ffields) VG_(free)(ffields);
+   if (ftypes)  VG_(free)(ftypes);
+   if (fvars)   VG_(free)(fvars);
+   if (syms)    VG_(free)(syms);
+   VG_(HT_destruct)(sp_set,  VG_(free));
    VG_(HT_destruct)(mem_set, VG_(free));
    VG_(HT_destruct)(ip_set,  VG_(free));
    rw_strtab_free(&st);
@@ -2773,37 +3187,219 @@ static Bool rw_is_ident_char ( HChar c )
    return rw_is_ident_start(c) || (c >= '0' && c <= '9');
 }
 
-static ULong parse_expr_checked ( const HChar* s, const HChar** endp,
-                                  Bool* ok, SizeT* sym_sz_out )
+typedef struct {
+   Addr  addr;
+   SizeT sz;
+   UInt  type_idx;
+   Bool  is_local;
+   Bool  is_addr_of;
+} CExprRes;
+
+static Bool rw_eval_cexpr_rec ( const HChar* s, const HChar** endp,
+                                CExprRes* out, HChar* err, SizeT err_cap,
+                                UInt depth )
 {
-   ULong v = 0;
-   Bool valid = False;
-   if (sym_sz_out) *sym_sz_out = 0;
+   HChar ops[8];
+   UInt n_ops = 0;
+   if (depth > 8) {
+      VG_(snprintf)(err, err_cap, "expression too deeply nested");
+      return False;
+   }
+   VG_(memset)(out, 0, sizeof(*out));
    s = skip_ws(s);
-   if (*s == '&' || rw_is_ident_start(*s)) {
+   while ((*s == '*' || *s == '&') && n_ops < 8) {
+      ops[n_ops++] = *s++;
+      s = skip_ws(s);
+   }
+
+   if (*s == '(') {
+      const HChar* q = NULL;
+      if (!rw_eval_cexpr_rec(s + 1, &q, out, err, err_cap, depth + 1))
+         return False;
+      s = skip_ws(q);
+      if (*s != ')') {
+         VG_(snprintf)(err, err_cap, "missing ')'");
+         return False;
+      }
+      s++;
+   } else if (rw_is_ident_start(*s)) {
       HChar name[128];
       UInt ni = 0;
-      Addr va = 0;
-      SizeT vsz = 0;
-      Bool is_loc = False;
-      if (*s == '&') s++;
       while (rw_is_ident_char(*s) && ni < sizeof(name) - 1)
          name[ni++] = *s++;
       name[ni] = '\0';
-      if (ni > 0 && rw_resolve_var(name, &va, &vsz, &is_loc)) {
-         v = (ULong)va;
-         valid = True;
-         if (sym_sz_out) *sym_sz_out = vsz;
-         if (*s == '+') {
-            Bool off_ok = False;
-            const HChar* q = NULL;
-            ULong off = parse_val_checked(s + 1, &q, &off_ok);
-            if (off_ok) { v += off; s = q; }
-         }
+      if (!rw_resolve_var_typed(name, &out->addr, &out->sz,
+                                &out->type_idx, &out->is_local)) {
+         VG_(snprintf)(err, err_cap,
+                       "variable '%s' not found in DWARF locals or globals", name);
+         return False;
       }
-      if (endp) *endp = s;
-      if (ok) *ok = valid;
-      return v;
+   } else {
+      return False;
+   }
+
+   /* Postfix chain: .field, ->field, [idx] */
+   while (True) {
+      if (*s == '.' || (s[0] == '-' && s[1] == '>')) {
+         Bool is_arrow = (s[0] == '-');
+         HChar fname[128];
+         UInt fi = 0, k;
+         const DiTypeDesc* td;
+         const DiFieldDesc* found_f = NULL;
+
+         s += is_arrow ? 2 : 1;
+         s = skip_ws(s);
+         while (rw_is_ident_char(*s) && fi < sizeof(fname) - 1)
+            fname[fi++] = *s++;
+         fname[fi] = '\0';
+         if (fi == 0) {
+            VG_(snprintf)(err, err_cap, "expected field name after '%s'",
+                          is_arrow ? "->" : ".");
+            return False;
+         }
+         if (is_arrow) {
+            ULong pv = 0;
+            SizeT psz = (out->sz == 4 || out->sz == 8) ? out->sz : 8;
+            if (!read_mem_val(out->addr, psz, &pv) || pv == 0) {
+               VG_(snprintf)(err, err_cap, "cannot dereference %s pointer for '->%s'",
+                             pv == 0 ? "NULL" : "unreadable", fname);
+               return False;
+            }
+            out->addr = (Addr)pv;
+            td = rw_get_type(out->type_idx);
+            if (td && td->kind == DI_TY_PTR)
+               out->type_idx = td->elem_type;
+         }
+         td = rw_get_type(out->type_idx);
+         if (!td || td->kind != DI_TY_STRUCT) {
+            VG_(snprintf)(err, err_cap, "cannot access field '%s' on non-struct type", fname);
+            return False;
+         }
+         for (k = 0; k < td->n_fields; k++) {
+            const DiFieldDesc* fd = &rw_fields[td->first_field + k];
+            if (fd->name && VG_(strcmp)(fd->name, fname) == 0) {
+               found_f = fd;
+               break;
+            }
+         }
+         if (!found_f) {
+            VG_(snprintf)(err, err_cap, "struct has no field '%s'", fname);
+            return False;
+         }
+         out->addr    += found_f->offset;
+         out->type_idx = found_f->type_idx;
+         out->sz       = rw_type_sz(found_f->type_idx);
+         if (out->sz == 0) out->sz = 8;
+      } else if (*s == '[') {
+         Bool neg = False, iok = False;
+         const HChar* q = NULL;
+         ULong uval;
+         Long idx;
+         const DiTypeDesc* td;
+         UInt et = 0;
+         SizeT esz = 0;
+
+         s = skip_ws(s + 1);
+         if (*s == '-') { neg = True; s++; }
+         uval = parse_val_checked(s, &q, &iok);
+         if (!iok) {
+            VG_(snprintf)(err, err_cap, "invalid array index");
+            return False;
+         }
+         s = skip_ws(q);
+         if (*s != ']') {
+            VG_(snprintf)(err, err_cap, "missing ']'");
+            return False;
+         }
+         s++;
+         idx = neg ? -(Long)uval : (Long)uval;
+         td = rw_get_type(out->type_idx);
+         if (td && td->kind == DI_TY_ARRAY) {
+            et  = td->elem_type;
+            esz = rw_type_sz(et);
+            if (esz == 0) esz = 1;
+            out->addr     = (Addr)((Long)out->addr + idx * (Long)esz);
+            out->type_idx = et;
+            out->sz       = esz;
+         } else if (td && td->kind == DI_TY_PTR) {
+            ULong pv = 0;
+            SizeT psz = (out->sz == 4 || out->sz == 8) ? out->sz : 8;
+            if (!read_mem_val(out->addr, psz, &pv) || pv == 0) {
+               VG_(snprintf)(err, err_cap, "cannot index NULL/unreadable pointer");
+               return False;
+            }
+            et  = td->elem_type;
+            esz = rw_type_sz(et);
+            if (esz == 0) esz = 1;
+            out->addr     = (Addr)((Long)pv + idx * (Long)esz);
+            out->type_idx = et;
+            out->sz       = esz;
+         } else {
+            VG_(snprintf)(err, err_cap, "cannot subscript non-array/pointer");
+            return False;
+         }
+      } else {
+         break;
+      }
+   }
+
+   /* Apply unary prefix ops innermost-first */
+   while (n_ops > 0) {
+      HChar op = ops[--n_ops];
+      if (op == '*') {
+         if (out->is_addr_of) {
+            out->is_addr_of = False;
+         } else {
+            ULong pv = 0;
+            SizeT psz = (out->sz == 4 || out->sz == 8) ? out->sz : 8;
+            const DiTypeDesc* td = rw_get_type(out->type_idx);
+            if (!read_mem_val(out->addr, psz, &pv) || pv == 0) {
+               VG_(snprintf)(err, err_cap, "cannot dereference %s pointer",
+                             pv == 0 ? "NULL" : "unreadable");
+               return False;
+            }
+            out->addr = (Addr)pv;
+            if (td && (td->kind == DI_TY_PTR || td->kind == DI_TY_ARRAY)) {
+               out->type_idx = td->elem_type;
+               out->sz       = rw_type_sz(out->type_idx);
+            } else {
+               out->type_idx = 0;
+               out->sz       = 8;
+            }
+            if (out->sz == 0) out->sz = 8;
+         }
+      } else if (op == '&') {
+         out->is_addr_of = True;
+      }
+   }
+
+   if (depth == 0 && *s == '+') {
+      Bool off_ok = False;
+      const HChar* q = NULL;
+      ULong off = parse_val_checked(s + 1, &q, &off_ok);
+      if (off_ok) { out->addr += (Addr)off; s = q; }
+   }
+
+   if (endp) *endp = s;
+   return True;
+}
+
+static ULong parse_expr_checked ( const HChar* s, const HChar** endp,
+                                  Bool* ok, SizeT* sym_sz_out )
+{
+   if (sym_sz_out) *sym_sz_out = 0;
+   s = skip_ws(s);
+   if (*s == '&' || *s == '*' || *s == '(' || rw_is_ident_start(*s)) {
+      CExprRes res;
+      HChar err[128];
+      err[0] = '\0';
+      if (rw_eval_cexpr_rec(s, endp, &res, err, sizeof(err), 0)) {
+         if (sym_sz_out) *sym_sz_out = res.sz;
+         if (ok) *ok = True;
+         return (ULong)res.addr;
+      }
+      if (ok) *ok = False;
+      return 0;
    }
    return parse_val_checked(s, endp, ok);
 }
@@ -2817,29 +3413,30 @@ static void rw_cmd_print ( const HChar* arg )
 {
    const HChar* s = skip_ws(arg);
    if (!*s) {
-      VG_(umsg)("Usage: p|print <var|&var|$reg|0xADDR>\n");
+      VG_(umsg)("Usage: p|print <var|&var|*ptr|ptr->field|s.field|arr[i]|$reg|0xADDR>\n");
       return;
    }
-   if (*s == '&' || rw_is_ident_start(*s)) {
-      HChar name[128];
-      UInt ni = 0;
-      Bool addr_of = (*s == '&');
-      Addr va = 0;
-      SizeT vsz = 0;
-      Bool is_loc = False;
-      if (addr_of) s++;
-      while (rw_is_ident_char(*s) && ni < sizeof(name) - 1)
-         name[ni++] = *s++;
-      name[ni] = '\0';
-      if (!rw_resolve_var(name, &va, &vsz, &is_loc)) {
-         VG_(umsg)("p: variable '%s' not found in DWARF locals or globals.\n", name);
+   if (*s == '&' || *s == '*' || *s == '(' || rw_is_ident_start(*s)) {
+      CExprRes res;
+      HChar err[128];
+      HChar label[128];
+      const HChar* q = NULL;
+      SizeT llen;
+      err[0] = '\0';
+      if (!rw_eval_cexpr_rec(s, &q, &res, err, sizeof(err), 0)) {
+         VG_(umsg)("p: %s\n", err[0] ? err : "invalid expression");
          return;
       }
-      if (addr_of) {
-         VG_(umsg)("  &%s (%s, %lluB) = 0x%lx\n",
-                   name, is_loc ? "local" : "global", (ULong)vsz, va);
+      llen = (q && q > s) ? (SizeT)(q - s) : VG_(strlen)(s);
+      if (llen >= sizeof(label)) llen = sizeof(label) - 1;
+      VG_(memcpy)(label, s, llen);
+      label[llen] = '\0';
+      if (res.is_addr_of) {
+         VG_(umsg)("  %s (%s, %lluB) = 0x%lx\n",
+                   label, res.is_local ? "local" : "global",
+                   (ULong)res.sz, res.addr);
       } else {
-         rw_print_var_val(name, va, vsz, is_loc);
+         rw_print_var_val_typed(label, res.addr, res.sz, res.type_idx, res.is_local);
       }
       return;
    }
@@ -2881,7 +3478,7 @@ static Bool rw_exec_cmd ( const HChar* line )
                 "  status              show current seq, store_seq, location\n"
                 "  regs                show current IA/SP/LR and GPRs (historical when rewound)\n"
                 "  list [N]            show +/-N lines of source around current location [3]\n"
-                "  p|print <var|$reg>  print DWARF variable (at rewound state) or register\n"
+                "  p|print <expr>      print DWARF var/*ptr/ptr->f/s.f/arr[i]/$reg\n"
                 "  locals              list all DWARF local variables in scope\n"
                 "  vars [pat]          list DWARF global variables (optional substring)\n"
                 "  b|back [N]          rewind N instructions (default 1)\n"
@@ -2889,15 +3486,18 @@ static Bool rw_exec_cmd ( const HChar* line )
                 "  bl [N] / fl [N]     rewind / advance N source lines\n"
                 "  rn [N]              reverse-next: rewind N source lines over calls\n"
                 "  rfin                reverse-finish: rewind to caller before current function\n"
-                "  rw [var|addr [sz]]  reverse watchpoint (rewind before prev write)\n"
-                "  fw [var|addr [sz]]  forward watchpoint (replay through next write)\n"
-                "  who [var|addr [sz]] list all recorded writes to var or [addr, addr+sz)\n"
+                "  rw [expr [sz]]      reverse watchpoint (rewind before prev write)\n"
+                "  fw [expr [sz]]      forward watchpoint (replay through next write)\n"
+                "  who [expr [sz]]     list all recorded writes to expr or [addr, addr+sz)\n"
                 "  find <val>          find & rewind before store that wrote <val>\n"
-                "  blame <var|addr|v>  multi-hop data-flow & heap blame chain\n"
+                "  blame <expr|val>    multi-hop data-flow & heap blame chain\n"
                 "  heap [addr|$reg]    show heap block alloc/free history (or recent)\n"
                 "  calls [N]           recent function calls with XPLINK args r1..r3\n"
                 "  gf|goto-fn <pat>    rewind to previous call matching <pat>\n"
-                "  syscalls [N]        recent native syscall write timeline\n"
+                "  events [N]          unified syscall, lock, and signal timeline\n"
+                "  syscalls [N]        recent native syscalls (args, ret, errno, path)\n"
+                "  locks [N]           recent pthread mutex/cond/rwlock/thread events\n"
+                "  signals [N]         recent delivered and fatal signals\n"
                 "  threads             summarize all recorded threads\n"
                 "  thread <tid>        jump to thread <tid>'s nearest execution event\n"
                 "  mark|jump <name>    save / jump to a named bookmark (marks lists all)\n"
@@ -2987,9 +3587,18 @@ static Bool rw_exec_cmd ( const HChar* line )
       ULong t = parse_val_checked(p, NULL, &ok);
       if (!ok || t == 0) VG_(umsg)("thread: invalid thread id '%s'\n", p);
       else               rw_cmd_thread_jump((UInt)t);
+   } else if (VG_(strcmp)(cmd, "events") == 0) {
+      ULong n = *p ? parse_val(p, NULL) : 24;
+      rw_cmd_events(n, 0);
    } else if (VG_(strcmp)(cmd, "syscalls") == 0) {
-      ULong n = *p ? parse_val(p, NULL) : 16;
-      rw_cmd_syscalls(n);
+      ULong n = *p ? parse_val(p, NULL) : 24;
+      rw_cmd_events(n, RW_EV_SYSCALL);
+   } else if (VG_(strcmp)(cmd, "locks") == 0) {
+      ULong n = *p ? parse_val(p, NULL) : 24;
+      rw_cmd_events(n, RW_EV_LOCK);
+   } else if (VG_(strcmp)(cmd, "signals") == 0) {
+      ULong n = *p ? parse_val(p, NULL) : 24;
+      rw_cmd_events(n, RW_EV_SIGNAL);
    } else if (VG_(strcmp)(cmd, "save") == 0) {
       HChar fpath[256];
       UInt fi = 0;
@@ -3206,9 +3815,15 @@ static void rw_enter_session ( Int fatalsig, Long exit_rc, ThreadId stop_tid,
                                const HChar* reason )
 {
    UInt i;
+   if (fatalsig > 0 && rw_recording) {
+      const HChar* sn = VG_(signame)(fatalsig);
+      rw_record_event(stop_tid, RW_EV_SIGNAL, sn ? sn : "SIG",
+                      (ULong)(UInt)fatalsig, 0, 0, 0, "fatal", 0);
+   }
    rw_recording    = False;
    rw_invalidate_page_cache();
    rw_ensure_debuginfo_loaded();
+   rw_refresh_dwarf_cache();
    rw_session_ran  = True;
    rw_in_stop_at    = (reason != NULL);
    rw_continue_req  = False;
@@ -3729,6 +4344,8 @@ static void rw_post_clo_init ( void )
    VG_(track_change_mem_mprotect)(rw_change_mem_mprotect);
    VG_(track_new_mem_mmap)       (rw_new_mem_mmap);
    VG_(track_zos_native_post)    (rw_zos_native_post);
+   VG_(track_pre_deliver_signal) (rw_on_signal);
+   VG_(zos_set_event_cb)         (rw_on_zos_event);
 }
 
 static void rw_fini ( Int exitcode )
@@ -3765,7 +4382,7 @@ static void rw_fini ( Int exitcode )
 static void rw_pre_clo_init ( void )
 {
    VG_(details_name)            ("Rewind");
-   VG_(details_version)         ("0.6");
+   VG_(details_version)         ("0.8");
    VG_(details_description)     ("a VEX time-travel & reverse-watchpoint debugger for z/OS");
    VG_(details_copyright_author)("Copyright (C) 2026 zopencommunity/valgrindport, GNU GPL'd.");
    VG_(details_bug_reports_to)  (VG_BUGS_TO);

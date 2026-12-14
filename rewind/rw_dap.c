@@ -614,14 +614,16 @@ int rw_run_dap ( const char* initial_trace_path )
          jb_free(&body);
       } else if (strcmp(cmd, "dataBreakpointInfo") == 0) {
          char nm[128] = "";
-         const RwFileVar* v = NULL;
+         RwEvalRes res;
+         bool ok = false;
          JBuf body;
          if (args) (void)json_get_str(args, "name", nm, sizeof(nm));
-         if (ds.loaded && nm[0]) v = rw_find_var(&ds.t, nm);
+         if (ds.loaded && nm[0])
+            ok = rw_eval_cexpr(&ds.t, nm, NULL, &res, NULL, 0);
          jb_init(&body);
-         if (v) {
+         if (ok && res.addr) {
             jb_printf(&body, "{\"dataId\":\"0x%" PRIx64 ":%" PRIu64 "\",\"description\":",
-                      v->addr, v->sz ? v->sz : 8);
+                      res.addr, res.sz ? res.sz : 8);
             jb_str(&body, nm);
             jb_raw(&body, ",\"accessTypes\":[\"write\"]}");
          } else {
@@ -769,20 +771,56 @@ int rw_run_dap ( const char* initial_trace_path )
          jb_raw(&body, "{\"variables\":[");
          if (args) (void)json_get_int(args, "variablesReference", &vref);
          if (ds.loaded && vref == 1) {
-            uint32_t i;
-            for (i = 0; i < ds.t.hdr.n_vars; i++) {
+            const RwFileExec* er = rw_get_exec(&ds.t, ds.t.cur_view_exec);
+            uint64_t cur_ip = er ? er->ip : ds.t.hdr.stop_ia;
+            uint64_t cur_sp = er ? er->sp : ds.t.hdr.stop_gpr[4];
+            const char* seen[128];
+            uint32_t n_seen = 0, i, j, emitted = 0;
+
+            /* Pass 1: in-scope locals at current rewound (ip, sp) */
+            for (i = 0; i < ds.t.hdr.n_vars && n_seen < 64; i++) {
                const RwFileVar* v = &ds.t.vars[i];
-               char vbuf[96];
-               uint64_t val = 0;
-               if (i) jb_raw(&body, ",");
-               if ((v->sz == 1 || v->sz == 2 || v->sz == 4 || v->sz == 8)
-                   && rw_vmem_read_val(&ds.t, v->addr, (size_t)v->sz, &val)) {
-                  snprintf(vbuf, sizeof(vbuf), "0x%" PRIx64 " (%" PRId64 ")", val, (int64_t)val);
-               } else {
-                  snprintf(vbuf, sizeof(vbuf), "@ 0x%" PRIx64 " (%" PRIu64 "B)", v->addr, v->sz);
+               const char* nm = rw_tstr(&ds.t, v->name_str);
+               bool dup = false;
+               if (!(v->flags & 1U) || !nm[0]) continue;
+               if (cur_ip < v->ip_lo || cur_ip > v->ip_hi) continue;
+               for (j = 0; j < n_seen; j++)
+                  if (strcmp(seen[j], nm) == 0) { dup = true; break; }
+               if (dup) continue;
+               seen[n_seen++] = nm;
+               {
+                  const RwFileVar* best = v;
+                  uint64_t bspan = v->ip_hi - v->ip_lo;
+                  uint64_t va;
+                  char vbuf[256];
+                  for (j = i + 1; j < ds.t.hdr.n_vars; j++) {
+                     const RwFileVar* w = &ds.t.vars[j];
+                     if ((w->flags & 1U) && cur_ip >= w->ip_lo && cur_ip <= w->ip_hi
+                         && strcmp(rw_tstr(&ds.t, w->name_str), nm) == 0) {
+                        uint64_t wsp = w->ip_hi - w->ip_lo;
+                        if (wsp < bspan) { best = w; bspan = wsp; }
+                     }
+                  }
+                  va = (uint64_t)((int64_t)cur_sp + best->sp_off);
+                  rw_fmt_typed_val(&ds.t, vbuf, sizeof(vbuf), va, best->sz, best->type_idx, 0);
+                  if (emitted++) jb_raw(&body, ",");
+                  jb_raw(&body, "{\"name\":");
+                  jb_str(&body, nm);
+                  jb_raw(&body, ",\"value\":");
+                  jb_str(&body, vbuf);
+                  jb_printf(&body, ",\"memoryReference\":\"0x%" PRIx64 "\",\"variablesReference\":0}", va);
                }
+            }
+            /* Pass 2: globals */
+            for (i = 0; i < ds.t.hdr.n_vars && emitted < 128; i++) {
+               const RwFileVar* v = &ds.t.vars[i];
+               const char* nm = rw_tstr(&ds.t, v->name_str);
+               char vbuf[256];
+               if ((v->flags & 1U) || !nm[0]) continue;
+               rw_fmt_typed_val(&ds.t, vbuf, sizeof(vbuf), v->addr, v->sz, v->type_idx, 0);
+               if (emitted++) jb_raw(&body, ",");
                jb_raw(&body, "{\"name\":");
-               jb_str(&body, rw_tstr(&ds.t, v->name_str));
+               jb_str(&body, nm);
                jb_raw(&body, ",\"value\":");
                jb_str(&body, vbuf);
                jb_printf(&body, ",\"memoryReference\":\"0x%" PRIx64 "\",\"variablesReference\":0}", v->addr);
@@ -869,24 +907,26 @@ int rw_run_dap ( const char* initial_trace_path )
          }
          jb_init(&body);
          if (ds.loaded && expr[0]) {
-            const RwFileVar* v = rw_find_var(&ds.t, expr);
-            if (v && strcmp(ctx, "repl") != 0) {
-               uint64_t val = 0;
-               char vbuf[128];
-               if ((v->sz == 1 || v->sz == 2 || v->sz == 4 || v->sz == 8)
-                   && rw_vmem_read_val(&ds.t, v->addr, (size_t)v->sz, &val)) {
-                  snprintf(vbuf, sizeof(vbuf), "0x%" PRIx64 " (%" PRId64 ") @ 0x%" PRIx64,
-                           val, (int64_t)val, v->addr);
-               } else {
-                  snprintf(vbuf, sizeof(vbuf), "@ 0x%" PRIx64 " (%" PRIu64 "B)", v->addr, v->sz);
-               }
+            RwEvalRes res;
+            const char* endp = NULL;
+            bool is_cexpr = rw_eval_cexpr(&ds.t, expr, &endp, &res, NULL, 0);
+            if (is_cexpr && endp) {
+               while (*endp == ' ' || *endp == '\t') endp++;
+               if (*endp != '\0') is_cexpr = false;
+            }
+            if (is_cexpr && strcmp(ctx, "repl") != 0) {
+               char vbuf[320];
+               if (res.is_addr_of)
+                  snprintf(vbuf, sizeof(vbuf), "0x%" PRIx64, res.addr);
+               else
+                  rw_fmt_typed_val(&ds.t, vbuf, sizeof(vbuf), res.addr, res.sz, res.type_idx, 0);
                jb_raw(&body, "{\"result\":");
                jb_str(&body, vbuf);
-               jb_printf(&body, ",\"memoryReference\":\"0x%" PRIx64 "\",\"variablesReference\":0}", v->addr);
+               jb_printf(&body, ",\"memoryReference\":\"0x%" PRIx64 "\",\"variablesReference\":0}", res.addr);
             } else {
                char* out;
                char cmdbuf[300];
-               if (v || expr[0] == '$' || expr[0] == '&')
+               if (is_cexpr || expr[0] == '$' || expr[0] == '&' || expr[0] == '*')
                   snprintf(cmdbuf, sizeof(cmdbuf), "p %s", expr);
                else
                   snprintf(cmdbuf, sizeof(cmdbuf), "%s", expr);

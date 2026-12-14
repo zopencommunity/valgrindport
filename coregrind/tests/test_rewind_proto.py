@@ -130,18 +130,26 @@ def gdb_pkt(payload):
 
 
 def gdb_recv(sock):
-    buf = b""
-    while b"$" not in buf:
+    while True:
         ch = sock.recv(1)
         if not ch:
             raise RuntimeError("EOF from GDB server")
-        buf += ch
-    buf = buf.split(b"$", 1)[1]
-    while b"#" not in buf:
-        buf += sock.recv(4096)
-    payload, rest = buf.split(b"#", 1)
-    while len(rest) < 2:
-        rest += sock.recv(2 - len(rest))
+        if ch == b"$":
+            break
+    payload = bytearray()
+    while True:
+        ch = sock.recv(1)
+        if not ch:
+            raise RuntimeError("EOF in GDB packet")
+        if ch == b"#":
+            break
+        payload += ch
+    cs = b""
+    while len(cs) < 2:
+        chunk = sock.recv(2 - len(cs))
+        if not chunk:
+            raise RuntimeError("EOF in GDB checksum")
+        cs += chunk
     sock.sendall(b"+")
     return payload.decode("ascii")
 
@@ -213,8 +221,65 @@ def test_gdb(viewer, trace):
             proc.kill()
 
 
+def test_dap_v8(viewer, trace):
+    proc = subprocess.Popen(
+        [viewer, "--dap"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        r, _ = dap_req(proc, 1, "initialize", {"adapterID": "valgrind-rewind"})
+        assert r["success"]
+        dap_recv(proc)  # initialized
+
+        r, _ = dap_req(proc, 2, "launch", {"trace": trace})
+        assert r["success"]
+        r, _ = dap_req(proc, 3, "configurationDone")
+        assert r["success"]
+        dap_recv(proc)  # stopped
+
+        # Hover on chained struct pointer expression & array element
+        r, _ = dap_req(proc, 4, "evaluate", {"expression": "g_head->next->val", "context": "hover"})
+        assert r["success"] and "242" in r["body"]["result"], r
+        r, _ = dap_req(proc, 5, "evaluate", {"expression": "g_arr[2]", "context": "hover"})
+        assert r["success"] and "333" in r["body"]["result"], r
+
+        # Data breakpoint directly on struct field expression!
+        r, _ = dap_req(proc, 6, "dataBreakpointInfo", {"name": "g_head->next->val"})
+        did = r["body"]["dataId"]
+        assert did and did.startswith("0x"), r
+        r, _ = dap_req(proc, 7, "setDataBreakpoints",
+                       {"breakpoints": [{"dataId": did, "accessType": "write"}]})
+        assert r["success"] and r["body"]["breakpoints"][0]["verified"]
+
+        # Reverse-continue into already-returned callee helper_mutate()
+        r, _ = dap_req(proc, 8, "reverseContinue", {"threadId": 1})
+        assert r["success"]
+        ev = dap_recv(proc)
+        assert ev["body"]["reason"] == "data breakpoint"
+
+        # Hover now reflects pre-mutation value (200) AND Variables shows historical locals (local_acc = 777)
+        r, _ = dap_req(proc, 9, "evaluate", {"expression": "g_head->next->val", "context": "hover"})
+        assert r["success"] and "200" in r["body"]["result"], r
+        r, _ = dap_req(proc, 10, "variables", {"variablesReference": 1})
+        vmap = {v["name"]: v for v in r["body"]["variables"]}
+        assert "local_acc" in vmap and "777" in vmap["local_acc"]["value"], vmap
+
+        r, _ = dap_req(proc, 11, "disconnect")
+        assert r["success"]
+        proc.wait(timeout=5)
+        assert proc.returncode == 0
+        print("DAP_V8 OK")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit("usage: test_rewind_proto.py <valgrind-rewind> <trace.rw>")
+    if len(sys.argv) < 3 or len(sys.argv) > 4:
+        sys.exit("usage: test_rewind_proto.py <valgrind-rewind> <crash.rw> [v8.rw]")
     test_dap(sys.argv[1], sys.argv[2])
     test_gdb(sys.argv[1], sys.argv[2])
+    if len(sys.argv) == 4:
+        test_dap_v8(sys.argv[1], sys.argv[3])

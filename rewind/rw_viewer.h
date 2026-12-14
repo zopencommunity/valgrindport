@@ -28,12 +28,22 @@ typedef struct {
 } SrcEntry;
 
 typedef struct {
+   uint64_t addr;
+   uint64_t sz;
+   uint32_t type_idx;
+   bool     is_local;
+   bool     is_addr_of;
+} RwEvalRes;
+
+typedef struct {
    RwFileHeader    hdr;
    bool            swap_endian;
    bool            guest_be;
    char*           strtab;
    RwFileSym*      syms;
    RwFileVar*      vars;
+   RwFileType*     types;
+   RwFileField*    fields;
    RwFileExec*     execs;
    RwFileStore*    stores;
    RwFileReg*      regs;
@@ -72,6 +82,15 @@ void              rw_goto_exec       ( Trace* t, uint64_t seq );
 bool              rw_ranges_overlap  ( uint64_t a1, uint64_t n1, uint64_t a2, uint64_t n2 );
 uint64_t          rw_get_active_gpr  ( const Trace* t, uint32_t r );
 const RwFileVar*  rw_find_var        ( const Trace* t, const char* name );
+bool              rw_resolve_var_at  ( const Trace* t, const char* name,
+                                       uint64_t ip, uint64_t sp,
+                                       uint64_t* addr_out, uint64_t* sz_out,
+                                       uint32_t* type_out, bool* is_local_out );
+bool              rw_eval_cexpr      ( Trace* t, const char* expr, const char** endp,
+                                       RwEvalRes* out, char* err, size_t err_cap );
+void              rw_fmt_typed_val   ( Trace* t, char* buf, size_t cap,
+                                       uint64_t addr, uint64_t sz,
+                                       uint32_t type_idx, uint32_t depth );
 void              rw_step_lines      ( Trace* t, int64_t delta, bool skip_callees );
 bool              rw_step_out_fwd    ( Trace* t );
 bool              rw_step_out_rev    ( Trace* t );

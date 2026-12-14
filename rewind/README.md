@@ -21,18 +21,19 @@ valgrind-rewind crash.rw
 ```
 
 Key commands inside `rewind>`:
-- **Symbolic inspection:** `p <var|&var|$reg>`, `locals`, `vars [pat]`, `x <var|addr> [len]` (dual ASCII + EBCDIC CP1047)
-- **Reverse / forward watchpoints & blame:** `rw <var|addr>`, `fw <var|addr>`, `who <var|addr>`, `find <val>`, `blame <var|addr|val>`
-- **Navigation & timelines:** `b`/`f`, `bl`/`fl`, `rn` (reverse-next over calls), `rfin` (reverse-finish to caller), `calls`, `gf <func>`, `syscalls`, `threads`, `thread <tid>`, `mark`/`jump`/`marks`, `diff [s1] [s2]`
+- **Symbolic C expression inspection:** `p <var|&var|*ptr|ptr->field|s.field|arr[i]|$reg>` (with DWARF struct/array/string pretty-printing), `locals` (per-frame historical locals at any rewound frame), `vars [pat]`, `x <expr> [len]` (dual ASCII + EBCDIC CP1047)
+- **Reverse / forward watchpoints & blame:** `rw <expr>`, `fw <expr>`, `who <expr>`, `find <val>`, `blame <expr|val>`
+- **Navigation & timelines:** `b`/`f`, `bl`/`fl`, `rn` (reverse-next over calls), `rfin` (reverse-finish to caller), `calls`, `gf <func>`, `events` / `syscalls` (args, path, `ret`, `errno`, ASCII/EBCDIC data) / `locks` (`pthread_*`) / `signals`, `threads`, `thread <tid>`, `mark`/`jump`/`marks`, `diff [s1] [s2]`
 
 ## 3. VS Code / Cursor / Neovim DAP (`valgrind-rewind --dap`)
 
 `valgrind-rewind --dap` implements the Debug Adapter Protocol over stdio with:
 - **`supportsStepBack: true`** (native Step Back & Reverse Continue buttons)
-- **`supportsDataBreakpoints: true`** (right-click a variable â *Break on Value Change* â Reverse Continue)
+- **`supportsDataBreakpoints: true`** (watch globals, frame locals, or struct fields like `node->next->val` â Reverse Continue)
+- **`supportsEvaluateForHovers: true`** (hover over `ptr->field`, `arr[i]`, or `*ptr` at any rewound frame)
 - **`supportsReadMemoryRequest: true`** (Hex Memory Viewer at any rewound timestamp)
 - **`source` (`sourceReference`)** (displays embedded z/OS source files even on a workstation without the source tree)
-- **Debug Console** (runs any `rewind>` command such as `blame 0xdeadbeef`, `calls`, `syscalls`, `threads`)
+- **Debug Console** (runs any `rewind>` command such as `blame 0xdeadbeef`, `events`, `syscalls`, `locks`, `signals`, `calls`, `threads`)
 
 Example `.vscode/launch.json` (using any generic stdio DAP bridge or `debugAdapterExecutable`):
 ```json

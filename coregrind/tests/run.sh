@@ -287,6 +287,29 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
       check "rewind: v0.10 abend S0C4/CEE3204S + CEEDUMP export & --dump reload" \
         'grep -q "System Abend : S0C4" rw_v10_abend.out && grep -q "LE Condition: CEE3204S" rw_v10_abend.out && grep -q "System Abend : S0C4" rw_v10_dump.out && grep -q "crash_use (rewind_test.c:41)" rw_v10_dump.out && grep -q "00000000deadbeef" rw_v10_dump.out'
     fi
+    # Rewind v0.11: LZ compression, fork() trace trees (procs/child), real IBM CEEDUMP DSA/ipcs, BPX4TTY Memcheck
+    if [ -f "$here/rewind_v11_test.c" ]; then
+      clang -m64 -g -fzos-le-char-mode=ascii -o rewind_v11_test "$here/rewind_v11_test.c" || exit 2
+      rm -f rw_v11.*.rw CEEDUMP.*
+      "$MC" ./rewind_v11_test > mc_v11_tty.out 2>&1
+      check "memcheck: BPX4TTY (ttyname) clean" 'grep -q "v11 OK:" mc_v11_tty.out && grep -q "ERROR SUMMARY: 0 errors" mc_v11_tty.out'
+      "$BDIR/rewind-s390x-zos" --compress=yes --save="rw_v11.%p.rw" \
+        --commands="cdump V11_DSA_CHECK; q" ./rewind_v11_test > rw_v11_run.out 2>&1
+      V11_PPID=$(sed -n 's/.*v11 OK: parent=\([0-9]*\) child=\([0-9]*\).*/\1/p' rw_v11_run.out | head -n 1)
+      V11_CPID=$(sed -n 's/.*v11 OK: parent=\([0-9]*\) child=\([0-9]*\).*/\2/p' rw_v11_run.out | head -n 1)
+      if [ -n "$V11_PPID" ] && [ -n "$V11_CPID" ] && [ -f "rw_v11.${V11_PPID}.rw" ]; then
+        "$RW_VIEW" -q "rw_v11.${V11_PPID}.rw" -c "p v11_parent_val; procs; ipcs; dsa; child ${V11_CPID}; p v11_child_val; q" > rw_v11_off.out 2>&1
+        check "rewind: v0.11 compressed ZRWZ + fork procs/child + ipcs/dsa" \
+          'grep -q "compressed " rw_v11_run.out && grep -q "0x1111000011110000" rw_v11_off.out && grep -q "Child #1" rw_v11_off.out && grep -q "Switched to child trace" rw_v11_off.out && grep -q "0x2222333344445555" rw_v11_off.out && grep -q "XPLINK-64 DSA Chain" rw_v11_off.out && grep -q "IPCS / z/OS Dump Summary" rw_v11_off.out'
+      fi
+      V11_IBM_CEE=$(ls CEEDUMP.* 2>/dev/null | head -n 1)
+      if [ -n "$V11_IBM_CEE" ]; then
+        "$RW_VIEW" -q --dump "$V11_IBM_CEE" -c "ipcs; dsa; bt; q" > rw_v11_ibmcee.out 2>&1
+        check "rewind: v0.11 real IBM LE CEEDUMP DSA traceback + storage" \
+          'grep -q "ASID:" rw_v11_ibmcee.out && grep -q "vgPlain_zos_trigger_cdump" rw_v11_ibmcee.out && grep -q "CELQLIB" rw_v11_ibmcee.out && grep -q "XPLINK-64 DSA Chain" rw_v11_ibmcee.out'
+        rm -f CEEDUMP.*
+      fi
+    fi
   fi
 fi
 # dlsym miss on global symbol object (triggers LE CEE3594I -> CEEHDSFX root-frame stack walk)

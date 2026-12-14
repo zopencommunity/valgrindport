@@ -71,6 +71,7 @@ typedef struct {
    uint32_t        n_frames;
    uint32_t        cur_frame;
    uint64_t        frames_exec_seq;
+   char            loaded_path[512];
 } Trace;
 
 /* Output stream for CLI commands (stdout normally; redirected to tmpfile

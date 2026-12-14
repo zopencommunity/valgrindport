@@ -18,6 +18,7 @@
 
 #include "rw_viewer.h"
 #include "rw_zos.h"
+#include "rw_lz.h"
 
 FILE* rw_out = NULL;
 #define printf(...) fprintf(rw_out ? rw_out : stdout, __VA_ARGS__)
@@ -102,6 +103,77 @@ static bool read_exact ( FILE* f, void* dst, size_t n )
    return n == 0 || fread(dst, 1, n, f) == n;
 }
 
+typedef struct {
+   FILE*          f;
+   uint8_t*       buf;
+   size_t         pos;
+   size_t         len;
+} RwSrc;
+
+static bool src_read ( RwSrc* s, void* dst, size_t n )
+{
+   if (n == 0) return true;
+   if (s->buf) {
+      if (s->pos + n > s->len) return false;
+      memcpy(dst, s->buf + s->pos, n);
+      s->pos += n;
+      return true;
+   }
+   return fread(dst, 1, n, s->f) == n;
+}
+
+static void src_close ( RwSrc* s )
+{
+   if (s->f)   { fclose(s->f); s->f = NULL; }
+   if (s->buf) { free(s->buf); s->buf = NULL; }
+}
+
+static bool decompress_zrwz ( FILE* f, uint8_t** out_buf, size_t* out_len )
+{
+   uint8_t hdr8[8];
+   uint64_t total = 0;
+   uint8_t* dst;
+   size_t got = 0;
+   uint8_t* cbuf = NULL;
+   size_t ccap = 0;
+   if (!read_exact(f, hdr8, 8)) return false;
+   total = ((uint64_t)hdr8[0] << 56) | ((uint64_t)hdr8[1] << 48)
+         | ((uint64_t)hdr8[2] << 40) | ((uint64_t)hdr8[3] << 32)
+         | ((uint64_t)hdr8[4] << 24) | ((uint64_t)hdr8[5] << 16)
+         | ((uint64_t)hdr8[6] << 8)  |  (uint64_t)hdr8[7];
+   if (total < sizeof(RwFileHeader) || total > (1024ULL << 20)) return false;
+   dst = (uint8_t*)malloc((size_t)total);
+   if (!dst) return false;
+   while (got < (size_t)total) {
+      uint8_t bh[8];
+      uint32_t olen, clen;
+      if (!read_exact(f, bh, 8)) goto zfail;
+      olen = ((uint32_t)bh[0]<<24)|((uint32_t)bh[1]<<16)|((uint32_t)bh[2]<<8)|bh[3];
+      clen = ((uint32_t)bh[4]<<24)|((uint32_t)bh[5]<<16)|((uint32_t)bh[6]<<8)|bh[7];
+      if (olen == 0 || got + olen > (size_t)total || clen > olen) goto zfail;
+      if (clen == olen) {
+         if (!read_exact(f, dst + got, olen)) goto zfail;
+      } else {
+         if (clen > ccap) {
+            cbuf = (uint8_t*)realloc(cbuf, clen);
+            if (!cbuf) goto zfail;
+            ccap = clen;
+         }
+         if (!read_exact(f, cbuf, clen)) goto zfail;
+         if (!rw_lz_decompress_block(cbuf, clen, dst + got, olen)) goto zfail;
+      }
+      got += olen;
+   }
+   free(cbuf);
+   *out_buf = dst;
+   *out_len = (size_t)total;
+   return true;
+zfail:
+   free(cbuf);
+   free(dst);
+   return false;
+}
+
 /*--------------------------------------------------------------------*/
 /*--- Trace loader                                                 ---*/
 /*--------------------------------------------------------------------*/
@@ -131,15 +203,36 @@ static bool trace_load_static_dump ( Trace* t, const char* path );
 
 static bool trace_load ( Trace* t, const char* path )
 {
-   FILE* f = fopen(path, "rb");
+   RwSrc src;
+   uint8_t m4[4];
    uint32_t i, j;
+   memset(&src, 0, sizeof(src));
    memset(t, 0, sizeof(*t));
-   if (!f) {
+   snprintf(t->loaded_path, sizeof(t->loaded_path), "%s", path);
+   src.f = fopen(path, "rb");
+   if (!src.f) {
       fprintf(stderr, "valgrind-rewind: cannot open '%s'\n", path);
       return false;
    }
-   if (!read_exact(f, &t->hdr, sizeof(t->hdr))) {
-      fclose(f);
+   if (!read_exact(src.f, m4, 4)) {
+      src_close(&src);
+      return trace_load_static_dump(t, path);
+   }
+   if (m4[0] == RW_LZ_MAGIC_0 && m4[1] == RW_LZ_MAGIC_1
+       && m4[2] == RW_LZ_MAGIC_2 && m4[3] == RW_LZ_MAGIC_3) {
+      if (!decompress_zrwz(src.f, &src.buf, &src.len)) {
+         fprintf(stderr, "valgrind-rewind: corrupt compressed trace '%s'\n", path);
+         src_close(&src);
+         return false;
+      }
+      fclose(src.f);
+      src.f = NULL;
+      src.pos = 0;
+   } else {
+      fseek(src.f, 0, SEEK_SET);
+   }
+   if (!src_read(&src, &t->hdr, sizeof(t->hdr))) {
+      src_close(&src);
       return trace_load_static_dump(t, path);
    }
    if (t->hdr.endian_magic == RW_ENDIAN_MAGIC) {
@@ -147,7 +240,7 @@ static bool trace_load ( Trace* t, const char* path )
    } else if (bswap32(t->hdr.endian_magic) == RW_ENDIAN_MAGIC) {
       t->swap_endian = true;
    } else {
-      fclose(f);
+      src_close(&src);
       return trace_load_static_dump(t, path);
    }
    if (t->swap_endian) {
@@ -185,19 +278,19 @@ static bool trace_load ( Trace* t, const char* path )
    if (t->hdr.magic != RW_FILE_MAGIC_0 || t->hdr.version != RW_FILE_VERSION) {
       fprintf(stderr, "valgrind-rewind: unsupported magic/version (0x%x v%u)\n",
               t->hdr.magic, t->hdr.version);
-      fclose(f);
+      src_close(&src);
       return false;
    }
    t->guest_be = (t->hdr.flags & 1U) != 0;
 
    if (t->hdr.strtab_bytes) {
       t->strtab = (char*)malloc(t->hdr.strtab_bytes + 1);
-      if (!t->strtab || !read_exact(f, t->strtab, t->hdr.strtab_bytes)) goto fail;
+      if (!t->strtab || !src_read(&src, t->strtab, t->hdr.strtab_bytes)) goto fail;
       t->strtab[t->hdr.strtab_bytes] = '\0';
    }
    if (t->hdr.n_syms) {
       t->syms = (RwFileSym*)malloc(t->hdr.n_syms * sizeof(RwFileSym));
-      if (!t->syms || !read_exact(f, t->syms, t->hdr.n_syms * sizeof(RwFileSym))) goto fail;
+      if (!t->syms || !src_read(&src, t->syms, t->hdr.n_syms * sizeof(RwFileSym))) goto fail;
       if (t->swap_endian) {
          for (i = 0; i < t->hdr.n_syms; i++) {
             t->syms[i].ip       = bswap64(t->syms[i].ip);
@@ -210,7 +303,7 @@ static bool trace_load ( Trace* t, const char* path )
    }
    if (t->hdr.n_vars) {
       t->vars = (RwFileVar*)malloc(t->hdr.n_vars * sizeof(RwFileVar));
-      if (!t->vars || !read_exact(f, t->vars, t->hdr.n_vars * sizeof(RwFileVar))) goto fail;
+      if (!t->vars || !src_read(&src, t->vars, t->hdr.n_vars * sizeof(RwFileVar))) goto fail;
       if (t->swap_endian) {
          for (i = 0; i < t->hdr.n_vars; i++) {
             t->vars[i].addr     = bswap64(t->vars[i].addr);
@@ -226,7 +319,7 @@ static bool trace_load ( Trace* t, const char* path )
    }
    if (t->hdr.n_types) {
       t->types = (RwFileType*)malloc(t->hdr.n_types * sizeof(RwFileType));
-      if (!t->types || !read_exact(f, t->types, t->hdr.n_types * sizeof(RwFileType))) goto fail;
+      if (!t->types || !src_read(&src, t->types, t->hdr.n_types * sizeof(RwFileType))) goto fail;
       if (t->swap_endian) {
          for (i = 0; i < t->hdr.n_types; i++) {
             t->types[i].kind        = bswap32(t->types[i].kind);
@@ -241,7 +334,7 @@ static bool trace_load ( Trace* t, const char* path )
    }
    if (t->hdr.n_fields) {
       t->fields = (RwFileField*)malloc(t->hdr.n_fields * sizeof(RwFileField));
-      if (!t->fields || !read_exact(f, t->fields, t->hdr.n_fields * sizeof(RwFileField))) goto fail;
+      if (!t->fields || !src_read(&src, t->fields, t->hdr.n_fields * sizeof(RwFileField))) goto fail;
       if (t->swap_endian) {
          for (i = 0; i < t->hdr.n_fields; i++) {
             t->fields[i].name_str = bswap32(t->fields[i].name_str);
@@ -252,7 +345,7 @@ static bool trace_load ( Trace* t, const char* path )
    }
    if (t->hdr.n_exec) {
       t->execs = (RwFileExec*)malloc(t->hdr.n_exec * sizeof(RwFileExec));
-      if (!t->execs || !read_exact(f, t->execs, t->hdr.n_exec * sizeof(RwFileExec))) goto fail;
+      if (!t->execs || !src_read(&src, t->execs, t->hdr.n_exec * sizeof(RwFileExec))) goto fail;
       if (t->swap_endian) {
          for (i = 0; i < t->hdr.n_exec; i++) {
             t->execs[i].seq       = bswap64(t->execs[i].seq);
@@ -266,7 +359,7 @@ static bool trace_load ( Trace* t, const char* path )
    }
    if (t->hdr.n_store) {
       t->stores = (RwFileStore*)malloc(t->hdr.n_store * sizeof(RwFileStore));
-      if (!t->stores || !read_exact(f, t->stores, t->hdr.n_store * sizeof(RwFileStore))) goto fail;
+      if (!t->stores || !src_read(&src, t->stores, t->hdr.n_store * sizeof(RwFileStore))) goto fail;
       if (t->swap_endian) {
          for (i = 0; i < t->hdr.n_store; i++) {
             t->stores[i].store_seq    = bswap64(t->stores[i].store_seq);
@@ -285,7 +378,7 @@ static bool trace_load ( Trace* t, const char* path )
    }
    if (t->hdr.n_reg) {
       t->regs = (RwFileReg*)malloc(t->hdr.n_reg * sizeof(RwFileReg));
-      if (!t->regs || !read_exact(f, t->regs, t->hdr.n_reg * sizeof(RwFileReg))) goto fail;
+      if (!t->regs || !src_read(&src, t->regs, t->hdr.n_reg * sizeof(RwFileReg))) goto fail;
       if (t->swap_endian) {
          for (i = 0; i < t->hdr.n_reg; i++) {
             t->regs[i].exec_seq = bswap64(t->regs[i].exec_seq);
@@ -297,7 +390,7 @@ static bool trace_load ( Trace* t, const char* path )
    }
    if (t->hdr.n_heap) {
       t->heaps = (RwFileHeap*)malloc(t->hdr.n_heap * sizeof(RwFileHeap));
-      if (!t->heaps || !read_exact(f, t->heaps, t->hdr.n_heap * sizeof(RwFileHeap))) goto fail;
+      if (!t->heaps || !src_read(&src, t->heaps, t->hdr.n_heap * sizeof(RwFileHeap))) goto fail;
       if (t->swap_endian) {
          for (i = 0; i < t->hdr.n_heap; i++) {
             t->heaps[i].ptr       = bswap64(t->heaps[i].ptr);
@@ -315,7 +408,7 @@ static bool trace_load ( Trace* t, const char* path )
    }
    if (t->hdr.n_sys) {
       t->syss = (RwFileSys*)malloc(t->hdr.n_sys * sizeof(RwFileSys));
-      if (!t->syss || !read_exact(f, t->syss, t->hdr.n_sys * sizeof(RwFileSys))) goto fail;
+      if (!t->syss || !src_read(&src, t->syss, t->hdr.n_sys * sizeof(RwFileSys))) goto fail;
       if (t->swap_endian) {
          for (i = 0; i < t->hdr.n_sys; i++) {
             t->syss[i].sys_seq    = bswap64(t->syss[i].sys_seq);
@@ -336,7 +429,7 @@ static bool trace_load ( Trace* t, const char* path )
    }
    if (t->hdr.n_mem) {
       t->mems = (RwFileMemChunk*)malloc(t->hdr.n_mem * sizeof(RwFileMemChunk));
-      if (!t->mems || !read_exact(f, t->mems, t->hdr.n_mem * sizeof(RwFileMemChunk))) goto fail;
+      if (!t->mems || !src_read(&src, t->mems, t->hdr.n_mem * sizeof(RwFileMemChunk))) goto fail;
       if (t->swap_endian) {
          for (i = 0; i < t->hdr.n_mem; i++)
             t->mems[i].base_addr = bswap64(t->mems[i].base_addr);
@@ -347,7 +440,7 @@ static bool trace_load ( Trace* t, const char* path )
       if (!t->srcs) goto fail;
       for (i = 0; i < t->hdr.n_src; i++) {
          RwFileSrc sh;
-         if (!read_exact(f, &sh, sizeof(sh))) goto fail;
+         if (!src_read(&src, &sh, sizeof(sh))) goto fail;
          if (t->swap_endian) {
             sh.path_str = bswap32(sh.path_str);
             sh.len      = bswap32(sh.len);
@@ -355,11 +448,11 @@ static bool trace_load ( Trace* t, const char* path )
          t->srcs[i].path_str = sh.path_str;
          t->srcs[i].len      = sh.len;
          t->srcs[i].data     = (char*)malloc(sh.len + 1);
-         if (!t->srcs[i].data || !read_exact(f, t->srcs[i].data, sh.len)) goto fail;
+         if (!t->srcs[i].data || !src_read(&src, t->srcs[i].data, sh.len)) goto fail;
          t->srcs[i].data[sh.len] = '\0';
       }
    }
-   fclose(f);
+   src_close(&src);
    t->cur_view_exec = t->hdr.g_exec_seq;
    t->mem_store_seq = t->hdr.g_store_seq;
    t->last_watch_sz = 8;
@@ -367,7 +460,7 @@ static bool trace_load ( Trace* t, const char* path )
 
 fail:
    fprintf(stderr, "valgrind-rewind: failed reading '%s'\n", path);
-   fclose(f);
+   src_close(&src);
    trace_free(t);
    return false;
 }
@@ -577,12 +670,29 @@ static bool trace_load_ceedump ( Trace* t, uint8_t* raw, size_t fsize, const cha
    uint32_t n_syms = 0, cap_syms = 0;
    uint64_t tb_ips[RW_MAX_FRAMES];
    uint32_t n_tb = 0;
+   /* Real IBM LE CEE3DMP DSA traceback tables (Table 1 + Table 2) */
+   char     dsa_fn[RW_MAX_FRAMES + 1][128];
+   char     dsa_mod[RW_MAX_FRAMES + 1][64];
+   uint64_t dsa_eoff[RW_MAX_FRAMES + 1];
+   uint64_t dsa_sp[RW_MAX_FRAMES + 1];
+   uint64_t dsa_eaddr[RW_MAX_FRAMES + 1];
+   uint32_t dsa_stmt[RW_MAX_FRAMES + 1];
+   uint32_t max_dsa = 0, pending_dsa = 0;
+   int      tb_sec = 0; /* 1=DSA/Entry/Offset, 2=DSA/DSA Addr/E Addr */
+   char     asid_info[160] = "";
    char enclave[256] = "";
    bool saw_cee = false, saw_gpr = false;
    size_t sample = fsize < 4096 ? fsize : 4096;
    size_t ebc_hits = 0, asc_hits = 0, i;
    char* text;
    char* p;
+
+   memset(dsa_fn, 0, sizeof(dsa_fn));
+   memset(dsa_mod, 0, sizeof(dsa_mod));
+   memset(dsa_eoff, 0, sizeof(dsa_eoff));
+   memset(dsa_sp, 0, sizeof(dsa_sp));
+   memset(dsa_eaddr, 0, sizeof(dsa_eaddr));
+   memset(dsa_stmt, 0, sizeof(dsa_stmt));
 
    for (i = 0; i < sample; i++) {
       uint8_t c = raw[i];
@@ -617,6 +727,17 @@ static bool trace_load_ceedump ( Trace* t, uint8_t* raw, size_t fsize, const cha
       if (nl) *nl = '\0';
       if (strstr(p, "CEE3DMP") || strstr(p, "CEEDUMP") || strstr(p, "Condition Information"))
          saw_cee = true;
+      if (!asid_info[0] && strstr(p, "ASID:") && strstr(p, "PID:")) {
+         const char* s = p;
+         size_t ai = 0;
+         while (*s == ' ') s++;
+         while (*s && *s != '\r' && ai + 1 < sizeof(asid_info)) {
+            if (*s == ' ' && ai > 0 && asid_info[ai - 1] == ' ') { s++; continue; }
+            asid_info[ai++] = *s++;
+         }
+         while (ai > 0 && asid_info[ai - 1] == ' ') ai--;
+         asid_info[ai] = '\0';
+      }
       if (!enclave[0]) {
          char* e = strstr(p, "Information for enclave ");
          if (e) {
@@ -672,9 +793,104 @@ static bool trace_load_ceedump ( Trace* t, uint8_t* raw, size_t fsize, const cha
          lp += 3;
       }
 
-      /* Parse traceback frames: "  #N  0x<ip>  <desc>" */
+      /* Real IBM LE CEE3DMP DSA traceback tables */
       lp = p;
       while (*lp == ' ' || *lp == '\t') lp++;
+      if (strstr(lp, "DSA") && strstr(lp, "Entry") && strstr(lp, "Offset")) {
+         tb_sec = 1;
+         pending_dsa = 0;
+      } else if (strstr(lp, "DSA") && strstr(lp, "DSA Addr") && strstr(lp, "Addr")) {
+         tb_sec = 2;
+         pending_dsa = 0;
+      } else if (strstr(lp, "Fully Qualified Names") || strstr(lp, "Condition Information")
+                 || strstr(lp, "GPREG STORAGE") || strstr(lp, "Saved Registers")) {
+         tb_sec = 0;
+         pending_dsa = 0;
+      } else if (tb_sec == 1) {
+         if (*lp == '\0' || *lp == '\r') {
+            tb_sec = 0;
+            pending_dsa = 0;
+         } else if (lp[0] >= '1' && lp[0] <= '9') {
+            char* q = lp;
+            uint32_t dnum = (uint32_t)strtoul(q, &q, 10);
+            if (dnum >= 1 && dnum <= RW_MAX_FRAMES && (*q == ' ' || *q == '\t')) {
+               char* e0;
+               size_t el = 0;
+               while (*q == ' ' || *q == '\t') q++;
+               e0 = q;
+               while (*q && *q != ' ' && *q != '\t' && *q != '\r') { q++; el++; }
+               if (el >= sizeof(dsa_fn[0])) el = sizeof(dsa_fn[0]) - 1;
+               memcpy(dsa_fn[dnum], e0, el);
+               dsa_fn[dnum][el] = '\0';
+               if (dnum > max_dsa) max_dsa = dnum;
+               while (*q == ' ' || *q == '\t') q++;
+               if (*q == '+' && is_hex_ch(q[1])) {
+                  dsa_eoff[dnum] = strtoull(q + 1, &q, 16);
+                  while (*q == ' ' || *q == '\t') q++;
+                  if (*q >= '0' && *q <= '9') {
+                     char* sq = q;
+                     uint32_t stn = (uint32_t)strtoul(sq, &sq, 10);
+                     if (*sq == ' ' || *sq == '\t') {
+                        dsa_stmt[dnum] = stn;
+                        q = sq;
+                        while (*q == ' ' || *q == '\t') q++;
+                     }
+                  }
+                  {
+                     size_t ml = 0;
+                     while (*q && *q != ' ' && *q != '\t' && *q != '\r' && ml + 1 < sizeof(dsa_mod[0]))
+                        dsa_mod[dnum][ml++] = *q++;
+                     dsa_mod[dnum][ml] = '\0';
+                  }
+                  pending_dsa = 0;
+               } else {
+                  pending_dsa = dnum;
+               }
+            }
+         } else if (pending_dsa >= 1 && pending_dsa <= RW_MAX_FRAMES && lp[0] == '+' && is_hex_ch(lp[1])) {
+            char* q = lp + 1;
+            dsa_eoff[pending_dsa] = strtoull(q, &q, 16);
+            while (*q == ' ' || *q == '\t') q++;
+            if (*q >= '0' && *q <= '9') {
+               char* sq = q;
+               uint32_t stn = (uint32_t)strtoul(sq, &sq, 10);
+               if (*sq == ' ' || *sq == '\t') {
+                  dsa_stmt[pending_dsa] = stn;
+                  q = sq;
+                  while (*q == ' ' || *q == '\t') q++;
+               }
+            }
+            {
+               size_t ml = 0;
+               while (*q && *q != ' ' && *q != '\t' && *q != '\r' && ml + 1 < sizeof(dsa_mod[0]))
+                  dsa_mod[pending_dsa][ml++] = *q++;
+               dsa_mod[pending_dsa][ml] = '\0';
+            }
+            pending_dsa = 0;
+         }
+      } else if (tb_sec == 2) {
+         if (*lp == '\0' || *lp == '\r') {
+            tb_sec = 0;
+         } else if (lp[0] >= '1' && lp[0] <= '9') {
+            char* q = lp;
+            uint32_t dnum = (uint32_t)strtoul(q, &q, 10);
+            if (dnum >= 1 && dnum <= RW_MAX_FRAMES && (*q == ' ' || *q == '\t')) {
+               uint64_t spv = 0, eav = 0;
+               while (*q == ' ' || *q == '\t') q++;
+               if (parse_hex_u64(q, 16, &spv)) {
+                  q += 16;
+                  while (*q == ' ' || *q == '\t') q++;
+                  if (parse_hex_u64(q, 16, &eav)) {
+                     dsa_sp[dnum]    = spv;
+                     dsa_eaddr[dnum] = eav;
+                     if (dnum > max_dsa) max_dsa = dnum;
+                  }
+               }
+            }
+         }
+      }
+
+      /* Parse traceback frames: "  #N  0x<ip>  <desc>" */
       if (lp[0] == '#' && lp[1] >= '0' && lp[1] <= '9') {
          char* q = lp + 1;
          while (*q >= '0' && *q <= '9') q++;
@@ -768,7 +984,7 @@ static bool trace_load_ceedump ( Trace* t, uint8_t* raw, size_t fsize, const cha
    }
    free(text);
 
-   if (!saw_cee && !saw_gpr && mb.n == 0 && n_tb == 0) {
+   if (!saw_cee && !saw_gpr && mb.n == 0 && n_tb == 0 && max_dsa == 0) {
       free(sb.buf);
       free(mb.chunks);
       free(syms);
@@ -776,16 +992,46 @@ static bool trace_load_ceedump ( Trace* t, uint8_t* raw, size_t fsize, const cha
       return false;
    }
 
+   /* Convert real IBM LE DSA traceback tables into symbols + exec frames if no #N frames */
+   uint64_t tb_sps[RW_MAX_FRAMES];
+   memset(tb_sps, 0, sizeof(tb_sps));
+   if (n_tb == 0 && max_dsa > 0) {
+      uint32_t d;
+      for (d = 1; d <= max_dsa && n_tb < RW_MAX_FRAMES; d++) {
+         uint64_t ip = dsa_eaddr[d] ? (dsa_eaddr[d] + dsa_eoff[d]) : 0;
+         if (!ip) continue;
+         tb_ips[n_tb] = ip;
+         tb_sps[n_tb] = dsa_sp[d];
+         n_tb++;
+         if (!t->hdr.stop_ia) t->hdr.stop_ia = ip;
+         if (n_syms == cap_syms) {
+            cap_syms = cap_syms ? cap_syms * 2 : 32;
+            syms = (RwFileSym*)realloc(syms, cap_syms * sizeof(RwFileSym));
+         }
+         memset(&syms[n_syms], 0, sizeof(RwFileSym));
+         syms[n_syms].ip      = ip;
+         syms[n_syms].fn_str  = dsb_add(&sb, dsa_fn[d]);
+         syms[n_syms].obj_str = dsb_add(&sb, dsa_mod[d]);
+         syms[n_syms].line    = dsa_stmt[d];
+         n_syms++;
+      }
+   }
+
    if (mb.n > 1) qsort(mb.chunks, mb.n, sizeof(RwFileMemChunk), cmp_mem_chunk);
    if (n_syms > 1) qsort(syms, n_syms, sizeof(RwFileSym), cmp_sym_ip);
 
-   t->guest_be         = true;
-   t->hdr.magic        = RW_FILE_MAGIC_0;
-   t->hdr.version      = RW_FILE_VERSION;
-   t->hdr.flags        = 1U;
-   t->hdr.stop_tid     = 1;
-   t->hdr.cmd_str      = dsb_add(&sb, enclave[0] ? enclave : path);
-   t->hdr.reason_str   = dsb_add(&sb, "LE CEEDUMP static dump");
+   {
+      char rbuf[224];
+      if (asid_info[0]) snprintf(rbuf, sizeof(rbuf), "LE CEEDUMP (%s)", asid_info);
+      else              snprintf(rbuf, sizeof(rbuf), "LE CEEDUMP static dump");
+      t->guest_be         = true;
+      t->hdr.magic        = RW_FILE_MAGIC_0;
+      t->hdr.version      = RW_FILE_VERSION;
+      t->hdr.flags        = 1U;
+      t->hdr.stop_tid     = 1;
+      t->hdr.cmd_str      = dsb_add(&sb, enclave[0] ? enclave : path);
+      t->hdr.reason_str   = dsb_add(&sb, rbuf);
+   }
    t->hdr.n_syms       = n_syms;
    t->hdr.n_mem        = mb.n;
    t->hdr.strtab_bytes = sb.used;
@@ -803,7 +1049,7 @@ static bool trace_load_ceedump ( Trace* t, uint8_t* raw, size_t fsize, const cha
          uint32_t fi = n_tb - 1 - k;
          t->execs[k].seq = (uint64_t)(k + 1);
          t->execs[k].ip  = tb_ips[fi];
-         t->execs[k].sp  = base_sp + (uint64_t)fi * 0x100ULL;
+         t->execs[k].sp  = tb_sps[fi] ? tb_sps[fi] : (base_sp + (uint64_t)fi * 0x100ULL);
          t->execs[k].lr  = (fi + 1 < n_tb) ? tb_ips[fi + 1] : t->hdr.stop_gpr[7];
          t->execs[k].tid = 1;
       }
@@ -830,6 +1076,7 @@ static bool trace_load_static_dump ( Trace* t, const char* path )
    uint8_t* raw;
    bool ok;
    memset(t, 0, sizeof(*t));
+   snprintf(t->loaded_path, sizeof(t->loaded_path), "%s", path);
    if (!f) {
       fprintf(stderr, "valgrind-rewind: cannot open '%s'\n", path);
       return false;
@@ -2130,6 +2377,151 @@ static void cmd_ceedump ( Trace* t, const char* path )
    }
 }
 
+static void cmd_dsa ( Trace* t )
+{
+   uint32_t nf = build_frames(t), i;
+   if (nf == 0) { printf("DSA Chain: (no frames)\n"); return; }
+   printf("XPLINK-64 DSA Chain (seq=%" PRIu64 ", %u frames):\n", t->cur_view_exec, nf);
+   printf("  %-4s %-18s %-10s %-18s %s\n", "DSA#", "DSA Addr (r4)", "FrameSz", "IP", "Entry / Module");
+   for (i = 0; i < nf; i++) {
+      char desc[256], fsz[24] = "-";
+      describe_ip(t, t->frames[i].ip, desc, sizeof(desc));
+      if (i + 1 < nf && t->frames[i + 1].sp > t->frames[i].sp) {
+         uint64_t d = t->frames[i + 1].sp - t->frames[i].sp;
+         snprintf(fsz, sizeof(fsz), "%" PRIu64 "B", d);
+      }
+      printf("  %-4u 0x%016" PRIx64 " %-10s 0x%016" PRIx64 " %s\n",
+             i + 1, t->frames[i].sp, fsz, t->frames[i].ip, desc);
+   }
+}
+
+static void cmd_ipcs ( Trace* t )
+{
+   const char* ab = NULL;
+   const char* ce = NULL;
+   const char* ds = NULL;
+   uint32_t i, below_bar = 0, above_bar = 0, n_reg = 0;
+   rw_zos_abend_info(t->hdr.fatalsig, &ab, &ce, &ds);
+   printf("IPCS / z/OS Dump Summary:\n");
+   printf("  File         : %s\n", t->loaded_path[0] ? t->loaded_path : "<unknown>");
+   printf("  Enclave/Cmd  : %s\n", t->hdr.cmd_str ? tstr(t, t->hdr.cmd_str) : "<unknown>");
+   if (t->hdr.reason_str)
+      printf("  Context      : %s\n", tstr(t, t->hdr.reason_str));
+   printf("  Abend / Cond : %s / %s (%s)\n", ab, ce, ds);
+   printf("  Storage      : %u chunks (%" PRIu64 " bytes mapped)\n",
+          t->hdr.n_mem, (uint64_t)t->hdr.n_mem * RW_MEM_CHUNK_SZ);
+   for (i = 0; i < t->hdr.n_mem; i++) {
+      if (t->mems[i].base_addr < 0x80000000ULL) below_bar++;
+      else above_bar++;
+   }
+   printf("  Bar Split    : %u below 2GB bar (<31-bit), %u above 2GB bar (64-bit)\n",
+          below_bar, above_bar);
+   if (t->hdr.n_mem > 0) {
+      uint64_t rstart = t->mems[0].base_addr;
+      uint64_t rend   = rstart + RW_MEM_CHUNK_SZ;
+      printf("  Mapped Virtual Storage Regions (first 24):\n");
+      for (i = 1; i <= t->hdr.n_mem; i++) {
+         uint64_t ba = (i < t->hdr.n_mem) ? t->mems[i].base_addr : 0;
+         if (i < t->hdr.n_mem && ba == rend) {
+            rend += RW_MEM_CHUNK_SZ;
+         } else {
+            if (n_reg < 24) {
+               printf("    #%-2u 0x%016" PRIx64 " - 0x%016" PRIx64 " (%8" PRIu64 "B) [%s]\n",
+                      n_reg + 1, rstart, rend, rend - rstart,
+                      rstart < 0x80000000ULL ? "31-bit/below-bar" : "64-bit/above-bar");
+            }
+            n_reg++;
+            if (i < t->hdr.n_mem) { rstart = ba; rend = ba + RW_MEM_CHUNK_SZ; }
+         }
+      }
+      if (n_reg > 24) printf("    (... %u total contiguous regions)\n", n_reg);
+   }
+}
+
+static bool find_child_trace_path ( const Trace* t, uint64_t child_pid, char* out, size_t cap )
+{
+   const char* lp = t->loaded_path;
+   const char* dot_rw;
+   const char* prev_dot;
+   FILE* f;
+   if (!lp[0]) return false;
+   dot_rw = strstr(lp, ".rw");
+   if (dot_rw && dot_rw[3] == '\0') {
+      /* Replace .<digits>.rw -> .<child_pid>.rw if present, else <stem>.<child_pid>.rw */
+      prev_dot = dot_rw - 1;
+      while (prev_dot > lp && *prev_dot >= '0' && *prev_dot <= '9') prev_dot--;
+      if (prev_dot > lp && *prev_dot == '.' && prev_dot + 1 < dot_rw) {
+         size_t plen = (size_t)(prev_dot - lp);
+         snprintf(out, cap, "%.*s.%" PRIu64 ".rw", (int)plen, lp, child_pid);
+         f = fopen(out, "rb");
+         if (f) { fclose(f); return true; }
+      }
+      {
+         size_t slen = (size_t)(dot_rw - lp);
+         snprintf(out, cap, "%.*s.%" PRIu64 ".rw", (int)slen, lp, child_pid);
+         f = fopen(out, "rb");
+         if (f) { fclose(f); return true; }
+      }
+   }
+   return false;
+}
+
+static void cmd_procs ( const Trace* t )
+{
+   uint64_t my_pid = 0, my_ppid = 0;
+   uint32_t i, n_kids = 0;
+   for (i = 0; i < t->hdr.n_sys; i++) {
+      const RwFileSys* sy = &t->syss[i];
+      if (sy->kind == RW_EV_ZOS && sy->name_str && strcmp(tstr(t, sy->name_str), "PROC") == 0) {
+         my_pid  = sy->arg0;
+         my_ppid = sy->arg1;
+      }
+   }
+   printf("Process Tree (trace: %s):\n", t->loaded_path[0] ? t->loaded_path : "<unknown>");
+   if (my_pid)
+      printf("  Current Process : PID=%" PRIu64 "  PPID=%" PRIu64 "\n", my_pid, my_ppid);
+   for (i = 0; i < t->hdr.n_sys; i++) {
+      const RwFileSys* sy = &t->syss[i];
+      if (sy->kind == RW_EV_SYSCALL && sy->name_str
+          && strcmp(tstr(t, sy->name_str), "fork") == 0 && sy->ret_val > 0) {
+         char cpath[512];
+         bool found = find_child_trace_path(t, (uint64_t)sy->ret_val, cpath, sizeof(cpath));
+         n_kids++;
+         printf("  Child #%-2u       : PID=%" PRId64 " (forked at seq=%" PRIu64 " T%u)%s%s\n",
+                n_kids, sy->ret_val, sy->exec_seq, sy->tid,
+                found ? "  trace=" : "  (no sibling .rw found)",
+                found ? cpath : "");
+      }
+   }
+   if (n_kids == 0)
+      printf("  (no forked child processes recorded in this trace)\n");
+   else
+      printf("  Tip: run 'child <pid>' to switch directly into a child trace.\n");
+}
+
+static void cmd_child ( Trace* t, uint64_t child_pid )
+{
+   char cpath[512];
+   Trace next_t;
+   if (!find_child_trace_path(t, child_pid, cpath, sizeof(cpath))) {
+      printf("child: no sibling .rw trace found for PID %" PRIu64 " next to '%s'\n",
+             child_pid, t->loaded_path);
+      return;
+   }
+   if (!trace_load(&next_t, cpath)) {
+      printf("child: failed loading '%s'\n", cpath);
+      return;
+   }
+   trace_free(t);
+   *t = next_t;
+   printf("Switched to child trace '%s' (%" PRIu64 " insns, %" PRIu64 " stores)\n",
+          cpath, t->hdr.g_exec_seq, t->hdr.g_store_seq);
+   {
+      const RwFileExec* er = get_exec(t, t->cur_view_exec);
+      if (er) print_loc(t, er);
+   }
+}
+
 static void cmd_bt ( Trace* t )
 {
    uint32_t nf = build_frames(t), i;
@@ -2670,6 +3062,8 @@ static bool exec_cmd ( Trace* t, const char* line )
              "  rsys/rlock/rsig/rzos [pat|err]         reverse to prev matching event\n"
              "  abend                                  z/OS S0Cx/CEE32xx analysis & blame\n"
              "  ceedump [file]                         export LE CEEDUMP at rewound state\n"
+             "  dsa / ipcs                             XPLINK-64 DSA chain / IPCS storage map\n"
+             "  procs / child <pid>                    fork() process tree / switch to child .rw\n"
              "  threads / thread T  thread summary / jump to thread T\n"
              "  mark|jump <name>    save / jump to bookmark (marks lists all)\n"
              "  diff [s1] [s2]      net memory changes between seq s1 and s2\n"
@@ -2943,6 +3337,17 @@ static bool exec_cmd ( Trace* t, const char* line )
          fpath[fi++] = *p++;
       fpath[fi] = '\0';
       cmd_ceedump(t, fpath);
+   } else if (strcmp(cmd, "dsa") == 0) {
+      cmd_dsa(t);
+   } else if (strcmp(cmd, "ipcs") == 0) {
+      cmd_ipcs(t);
+   } else if (strcmp(cmd, "procs") == 0) {
+      cmd_procs(t);
+   } else if (strcmp(cmd, "child") == 0) {
+      bool ok = false;
+      uint64_t cpid = parse_val(t, p, NULL, &ok);
+      if (!ok || !cpid) printf("child: invalid pid '%s'\n", p);
+      else              cmd_child(t, cpid);
    } else if (strcmp(cmd, "ralloc") == 0 || strcmp(cmd, "rfree") == 0) {
       bool want_free = (strcmp(cmd, "rfree") == 0);
       bool ok = true;

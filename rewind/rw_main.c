@@ -56,6 +56,7 @@ typedef Long   rw_i64;
 #include "rw_format.h"
 #include "rewind.h"
 #include "rw_zos.h"
+#include "rw_lz.h"
 
 /*--------------------------------------------------------------------*/
 /*--- Data structures: execution trace & reversible store undo log ---*/
@@ -172,6 +173,7 @@ static ULong        clo_stop_at_target  = 1; /* 0 = stop on every hit; N = stop 
 static ULong        rw_stop_at_hits     = 0;
 static const HChar* clo_record_from     = NULL;
 static const HChar* clo_save_file       = NULL;
+static Int          clo_compress        = 2; /* 0=no, 1=yes, 2=auto (>=256KB) */
 static Int          clo_snapshot_sig    = 0;
 static UInt         rw_snap_count       = 0;
 
@@ -2840,6 +2842,63 @@ static Bool rw_write_all ( Int fd, const void* buf, SizeT len )
 }
 
 typedef struct {
+   Int    fd;
+   Bool   compress;
+   UChar* inbuf;
+   UChar* outbuf;
+   UInt*  ht;
+   UInt   in_used;
+   ULong  written_bytes;
+} RwZWriter;
+
+static Bool rw_zw_flush ( RwZWriter* zw )
+{
+   UInt olen, clen;
+   UChar bh[8];
+   if (!zw->compress || zw->in_used == 0) return True;
+   olen = zw->in_used;
+   clen = rw_lz_compress_block(zw->inbuf, olen, zw->outbuf, olen, zw->ht);
+   if (clen == 0 || clen >= olen) clen = olen;
+   bh[0] = (UChar)((olen >> 24) & 0xFFU);
+   bh[1] = (UChar)((olen >> 16) & 0xFFU);
+   bh[2] = (UChar)((olen >>  8) & 0xFFU);
+   bh[3] = (UChar)( olen        & 0xFFU);
+   bh[4] = (UChar)((clen >> 24) & 0xFFU);
+   bh[5] = (UChar)((clen >> 16) & 0xFFU);
+   bh[6] = (UChar)((clen >>  8) & 0xFFU);
+   bh[7] = (UChar)( clen        & 0xFFU);
+   if (!rw_write_all(zw->fd, bh, 8)) return False;
+   if (!rw_write_all(zw->fd, (clen == olen) ? zw->inbuf : zw->outbuf, clen))
+      return False;
+   zw->written_bytes += 8ULL + (ULong)clen;
+   zw->in_used = 0;
+   return True;
+}
+
+static Bool rw_zw_write ( RwZWriter* zw, const void* data, SizeT len )
+{
+   const UChar* p = (const UChar*)data;
+   if (!len) return True;
+   if (!zw->compress) {
+      if (!rw_write_all(zw->fd, p, len)) return False;
+      zw->written_bytes += (ULong)len;
+      return True;
+   }
+   while (len > 0) {
+      SizeT space = (SizeT)(RW_LZ_BLOCK_SZ - zw->in_used);
+      SizeT take  = (len < space) ? len : space;
+      VG_(memcpy)(zw->inbuf + zw->in_used, p, take);
+      zw->in_used += (UInt)take;
+      p   += take;
+      len -= take;
+      if (zw->in_used == RW_LZ_BLOCK_SZ) {
+         if (!rw_zw_flush(zw)) return False;
+      }
+   }
+   return True;
+}
+
+typedef struct {
    UInt   path_str;
    UInt   len;
    HChar* data;
@@ -3211,36 +3270,84 @@ static void rw_save_trace ( const HChar* path )
 
    {
       HChar xpath[512];
+      ULong total_raw = (ULong)sizeof(hdr) + (ULong)st.used
+                      + (ULong)n_ips * sizeof(RwFileSym)
+                      + (ULong)n_fvars * sizeof(RwFileVar)
+                      + (ULong)n_ftypes * sizeof(RwFileType)
+                      + (ULong)n_ffields * sizeof(RwFileField)
+                      + (ULong)n_e * sizeof(RwFileExec)
+                      + (ULong)n_s * sizeof(RwFileStore)
+                      + (ULong)n_r * sizeof(RwFileReg)
+                      + (ULong)n_h * sizeof(RwFileHeap)
+                      + (ULong)n_y * sizeof(RwFileSys)
+                      + (ULong)n_mems * sizeof(RwFileMemChunk);
+      Bool want_comp;
+      for (i = 0; i < n_src; i++)
+         total_raw += (ULong)sizeof(RwFileSrc) + (ULong)sblobs[i].len;
+      want_comp = (clo_compress == 1) || (clo_compress == 2 && total_raw >= 262144ULL);
+
       rw_expand_path(path, xpath, sizeof(xpath));
       sr = VG_(open)(xpath, VKI_O_WRONLY | VKI_O_CREAT | VKI_O_TRUNC, 0644);
       if (sr_isError(sr)) {
          VG_(umsg)("Rewind: failed to open '%s' for writing.\n", xpath);
          ok = False;
       } else {
+         RwZWriter zw;
+         VG_(memset)(&zw, 0, sizeof(zw));
          fd = (Int)sr_Res(sr);
-         ok = rw_write_all(fd, &hdr, sizeof(hdr));
-         if (ok && st.used)   ok = rw_write_all(fd, st.buf,   st.used);
-         if (ok && n_ips)     ok = rw_write_all(fd, syms,     (SizeT)n_ips * sizeof(RwFileSym));
-         if (ok && n_fvars)   ok = rw_write_all(fd, fvars,    (SizeT)n_fvars * sizeof(RwFileVar));
-         if (ok && n_ftypes)  ok = rw_write_all(fd, ftypes,   (SizeT)n_ftypes * sizeof(RwFileType));
-         if (ok && n_ffields) ok = rw_write_all(fd, ffields,  (SizeT)n_ffields * sizeof(RwFileField));
-         if (ok && n_e)       ok = rw_write_all(fd, fexec,    (SizeT)n_e * sizeof(RwFileExec));
-         if (ok && n_s)       ok = rw_write_all(fd, fstore,   (SizeT)n_s * sizeof(RwFileStore));
-         if (ok && n_r)       ok = rw_write_all(fd, freg,     (SizeT)n_r * sizeof(RwFileReg));
-         if (ok && n_h)       ok = rw_write_all(fd, fheap,    (SizeT)n_h * sizeof(RwFileHeap));
-         if (ok && n_y)       ok = rw_write_all(fd, fsys,     (SizeT)n_y * sizeof(RwFileSys));
-         if (ok && n_mems)    ok = rw_write_all(fd, fmem,     (SizeT)n_mems * sizeof(RwFileMemChunk));
+         zw.fd = fd;
+         zw.compress = want_comp;
+         ok = True;
+         if (want_comp) {
+            UChar zhdr[12];
+            zw.inbuf  = VG_(malloc)("rw.lzin",  RW_LZ_BLOCK_SZ);
+            zw.outbuf = VG_(malloc)("rw.lzout", RW_LZ_BLOCK_SZ);
+            zw.ht     = VG_(malloc)("rw.lzht",  RW_LZ_HT_SIZE * sizeof(UInt));
+            zhdr[0] = RW_LZ_MAGIC_0; zhdr[1] = RW_LZ_MAGIC_1;
+            zhdr[2] = RW_LZ_MAGIC_2; zhdr[3] = RW_LZ_MAGIC_3;
+            zhdr[4]  = (UChar)((total_raw >> 56) & 0xFFU);
+            zhdr[5]  = (UChar)((total_raw >> 48) & 0xFFU);
+            zhdr[6]  = (UChar)((total_raw >> 40) & 0xFFU);
+            zhdr[7]  = (UChar)((total_raw >> 32) & 0xFFU);
+            zhdr[8]  = (UChar)((total_raw >> 24) & 0xFFU);
+            zhdr[9]  = (UChar)((total_raw >> 16) & 0xFFU);
+            zhdr[10] = (UChar)((total_raw >>  8) & 0xFFU);
+            zhdr[11] = (UChar)( total_raw        & 0xFFU);
+            ok = rw_write_all(fd, zhdr, 12);
+            zw.written_bytes = 12;
+         }
+         if (ok)              ok = rw_zw_write(&zw, &hdr, sizeof(hdr));
+         if (ok && st.used)   ok = rw_zw_write(&zw, st.buf,   st.used);
+         if (ok && n_ips)     ok = rw_zw_write(&zw, syms,     (SizeT)n_ips * sizeof(RwFileSym));
+         if (ok && n_fvars)   ok = rw_zw_write(&zw, fvars,    (SizeT)n_fvars * sizeof(RwFileVar));
+         if (ok && n_ftypes)  ok = rw_zw_write(&zw, ftypes,   (SizeT)n_ftypes * sizeof(RwFileType));
+         if (ok && n_ffields) ok = rw_zw_write(&zw, ffields,  (SizeT)n_ffields * sizeof(RwFileField));
+         if (ok && n_e)       ok = rw_zw_write(&zw, fexec,    (SizeT)n_e * sizeof(RwFileExec));
+         if (ok && n_s)       ok = rw_zw_write(&zw, fstore,   (SizeT)n_s * sizeof(RwFileStore));
+         if (ok && n_r)       ok = rw_zw_write(&zw, freg,     (SizeT)n_r * sizeof(RwFileReg));
+         if (ok && n_h)       ok = rw_zw_write(&zw, fheap,    (SizeT)n_h * sizeof(RwFileHeap));
+         if (ok && n_y)       ok = rw_zw_write(&zw, fsys,     (SizeT)n_y * sizeof(RwFileSys));
+         if (ok && n_mems)    ok = rw_zw_write(&zw, fmem,     (SizeT)n_mems * sizeof(RwFileMemChunk));
          for (i = 0; ok && i < n_src; i++) {
             RwFileSrc sh;
             sh.path_str = sblobs[i].path_str;
             sh.len      = sblobs[i].len;
-            ok = rw_write_all(fd, &sh, sizeof(sh))
-                 && rw_write_all(fd, sblobs[i].data, sblobs[i].len);
+            ok = rw_zw_write(&zw, &sh, sizeof(sh))
+                 && rw_zw_write(&zw, sblobs[i].data, sblobs[i].len);
          }
+         if (ok && want_comp) ok = rw_zw_flush(&zw);
+         if (zw.ht)     VG_(free)(zw.ht);
+         if (zw.outbuf) VG_(free)(zw.outbuf);
+         if (zw.inbuf)  VG_(free)(zw.inbuf);
          VG_(close)(fd);
          if (ok) {
-            VG_(umsg)("Rewind: saved trace '%s' (%llu insns, %llu stores, %u syms, %u vars, %u types, %u mem64, %u src)\n",
-                      xpath, n_e, n_s, n_ips, n_fvars, n_ftypes, n_mems, n_src);
+            if (want_comp) {
+               VG_(umsg)("Rewind: saved trace '%s' [compressed %lluB -> %lluB] (%llu insns, %llu stores, %u syms, %u vars, %u types, %u mem64, %u src)\n",
+                         xpath, total_raw, zw.written_bytes, n_e, n_s, n_ips, n_fvars, n_ftypes, n_mems, n_src);
+            } else {
+               VG_(umsg)("Rewind: saved trace '%s' (%llu insns, %llu stores, %u syms, %u vars, %u types, %u mem64, %u src)\n",
+                         xpath, n_e, n_s, n_ips, n_fvars, n_ftypes, n_mems, n_src);
+            }
          } else {
             VG_(umsg)("Rewind: I/O error writing trace '%s'.\n", xpath);
          }
@@ -4381,6 +4488,14 @@ static void rw_atfork_child ( ThreadId tid )
       if (t_exec_seq) t_exec_seq[i] = 0;
       if (sys_stage) { sys_stage[i].addr = 0; sys_stage[i].len = 0; sys_stage[i].name = NULL; }
    }
+   if (sys_ring) {
+      Bool prev_rec = rw_recording;
+      rw_recording = True;
+      rw_record_event(tid, RW_EV_ZOS, "PROC",
+                      (ULong)(UInt)VG_(getpid)(), (ULong)(UInt)VG_(getppid)(),
+                      0, 0, 0U, "fork child", 0);
+      rw_recording = prev_rec;
+   }
 }
 
 static void rw_enter_session ( Int fatalsig, Long exit_rc, ThreadId stop_tid,
@@ -4818,6 +4933,12 @@ static Bool rw_process_cmd_line_option ( const HChar* arg )
    else if VG_BOOL_CLO(arg, "--interactive",     clo_interactive)               {}
    else if VG_STR_CLO (arg, "--commands",        clo_commands)                  {}
    else if VG_STR_CLO (arg, "--save",            clo_save_file)                 {}
+   else if VG_STR_CLO (arg, "--compress",        optval) {
+      if (!optval || VG_(strcmp)(optval, "auto") == 0)     clo_compress = 2;
+      else if (VG_(strcmp)(optval, "yes") == 0)            clo_compress = 1;
+      else if (VG_(strcmp)(optval, "no") == 0)             clo_compress = 0;
+      else return False;
+   }
    else if VG_STR_CLO (arg, "--snapshot-sig",    optval) {
       if (optval) {
          if (VG_(strcmp)(optval, "USR1") == 0 || VG_(strcmp)(optval, "SIGUSR1") == 0)
@@ -4884,6 +5005,7 @@ static void rw_print_usage ( void )
 "    --app-only=no|yes         skip logging LE/system insns (all stores kept) [no]\n"
 "    --record-from=<func>      defer recording until first entry to <func>\n"
 "    --save=<file.rw>          write self-contained trace (%%p expands to PID)\n"
+"    --compress=auto|yes|no    compress .rw trace blocks [auto (>=256KB)]\n"
 "    --snapshot-sig=USR1|USR2  dump non-stopping .rw flight snapshot on signal\n"
 "    --dump-last=<N>           source lines to show on crash/stop [16]\n"
 "    --dump-on-exit=no|yes     print rewind summary on normal exit [no]\n"
@@ -4930,6 +5052,14 @@ static void rw_post_clo_init ( void )
    VG_(track_pre_deliver_signal) (rw_on_signal);
    VG_(zos_set_event_cb)         (rw_on_zos_event);
    VG_(atfork)                   (NULL, NULL, rw_atfork_child);
+   if (sys_ring) {
+      Bool prev_rec = rw_recording;
+      rw_recording = True;
+      rw_record_event(1, RW_EV_ZOS, "PROC",
+                      (ULong)(UInt)VG_(getpid)(), (ULong)(UInt)VG_(getppid)(),
+                      0, 0, 0U, "process start", 0);
+      rw_recording = prev_rec;
+   }
 }
 
 static void rw_fini ( Int exitcode )
@@ -4966,7 +5096,7 @@ static void rw_fini ( Int exitcode )
 static void rw_pre_clo_init ( void )
 {
    VG_(details_name)            ("Rewind");
-   VG_(details_version)         ("0.10");
+   VG_(details_version)         ("0.11");
    VG_(details_description)     ("a VEX time-travel & reverse-watchpoint debugger for z/OS");
    VG_(details_copyright_author)("Copyright (C) 2026 zopencommunity/valgrindport, GNU GPL'd.");
    VG_(details_bug_reports_to)  (VG_BUGS_TO);

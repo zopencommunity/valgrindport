@@ -5,7 +5,8 @@ Time-travel, reverse-watchpoint, and offline post-mortem debugger for native z/O
 ## 1. Record a self-contained `.rw` trace on z/OS
 
 ```bash
-# Record a crash or run into a portable .rw trace (%p expands to PID for fork() children)
+# Record a crash or run into a portable .rw trace (%p expands to PID for fork() children;
+# auto-compresses traces >=256KB via built-in LZ blocks, or force with --compress=yes|no)
 valgrind --tool=rewind --fast=yes --save=crash.%p.rw ./your_program [args...]
 
 # Flight-recorder mode: dump a live .rw snapshot on SIGUSR2 without stopping the process
@@ -34,7 +35,7 @@ Key commands inside `rewind>`:
 - **Reverse / forward watchpoints & blame:** `rw <expr> [==|!= val]`, `fw <expr> [==|!= val]`, `who <expr>`, `find <val>`, `blame <expr|val>`
 - **Reverse event & heap navigation:** `rsys [pat|err]` (jump to prev matching or failing syscall), `rlock [addr|pat]`, `rsig [pat]`, `ralloc <expr>` / `rfree <expr>` (jump straight to `malloc()`/`free()`)
 - **Navigation & timelines:** `b`/`f`, `bl`/`fl`, `rn` (reverse-next over calls), `rfin` (reverse-finish to caller), `calls`, `gf <func>`, `events` / `syscalls` (args, path, `ret`, `errno` + decoded z/OS `errno2` `JR*` reason codes, `F_SETTAG`/`F_CONTROL_CVT`, ASCII/EBCDIC data) / `locks` (`pthread_*`) / `signals` / `zos` (`SAM31`/`SAM64`/`BSM`/`BASSM` AMODE switches, `PC`, `SVC`), `rzos [pat]`, `threads`, `thread <tid>`, `mark`/`jump`/`marks`, `diff [s1] [s2]`
-- **z/OS Mainframe Diagnostics & Dumps:** `abend` (z/OS `S0Cx`/`CEE32xx` classification + auto-blame), `ceedump [file]` (generate an LE CEEDUMP at any rewound timestamp), `cdump [title]` (invoke native z/OS LE `cdump()` live at the rewound memory state), and `valgrind-rewind --dump <CEEDUMP | IPCS.dump>` to inspect static z/OS LE CEEDUMPs (ASCII or EBCDIC) and 4160-byte FBS IPCS `TDUMP`/`SYSMDUMP` files with the same CLI/DAP interface!
+- **z/OS Mainframe Diagnostics & Dumps:** `abend` (z/OS `S0Cx`/`CEE32xx` classification + auto-blame), `ceedump [file]` (generate an LE CEEDUMP at any rewound timestamp), `cdump [title]` (invoke native z/OS LE `cdump()` live at the rewound memory state), `dsa` (XPLINK-64 DSA chain & frame sizes), `ipcs` (IPCS-style below/above-2GB-bar virtual storage map), `procs` / `child <pid>` (multi-process `fork()` trace tree navigation), and `valgrind-rewind --dump <CEEDUMP | IPCS.dump>` to inspect real IBM LE CEEDUMPs (ASCII or EBCDIC, full DSA traceback + `GPREG STORAGE`) and 4160-byte FBS IPCS `TDUMP`/`SYSMDUMP` files with the same CLI/DAP interface!
 
 ## 3. VS Code / Cursor / Neovim DAP (`valgrind-rewind --dap` + `rewind/vscode/`)
 

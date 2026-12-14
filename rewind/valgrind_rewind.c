@@ -512,9 +512,85 @@ static void goto_exec ( Trace* t, uint64_t seq )
    if (!t->hdr.n_exec) return;
    if (seq < lo) seq = lo;
    if (seq > t->hdr.g_exec_seq) seq = t->hdr.g_exec_seq;
-   t->cur_view_exec = seq;
+   t->cur_view_exec   = seq;
+   t->cur_frame       = 0;
+   t->frames_exec_seq = 0;
    er = get_exec(t, seq);
    if (er) sync_memory_to(t, er->store_seq);
+}
+
+static uint32_t build_frames ( Trace* t )
+{
+   const RwFileExec* cur;
+   uint64_t cur_sp, s, lo;
+   uint32_t cur_tid, nf = 0;
+
+   if (t->frames_exec_seq == t->cur_view_exec && t->n_frames > 0)
+      return t->n_frames;
+
+   t->n_frames = 0;
+   t->frames_exec_seq = t->cur_view_exec;
+   cur = get_exec(t, t->cur_view_exec);
+   if (!cur) return 0;
+
+   cur_sp  = cur->sp;
+   cur_tid = cur->tid;
+   s       = t->cur_view_exec;
+   lo      = min_exec_seq(t);
+
+   while (cur && nf < RW_MAX_FRAMES) {
+      const RwFileSym* csym = find_sym(t, cur->ip);
+      uint32_t cur_fn = csym ? csym->fn_str : 0;
+      t->frames[nf].exec_seq = cur->seq;
+      t->frames[nf].ip       = cur->ip;
+      t->frames[nf].sp       = cur->sp;
+      t->frames[nf].lr       = cur->lr;
+      t->frames[nf].tid      = cur->tid;
+      nf++;
+      cur = NULL;
+      while (s > lo) {
+         const RwFileExec* prev;
+         s--;
+         prev = get_exec(t, s);
+         if (prev && prev->tid == cur_tid && prev->sp > cur_sp) {
+            /* Skip the callee's own prologue instruction(s) executed before
+               its SP decrement so we land at the actual caller call site. */
+            uint64_t caller_sp = prev->sp;
+            const RwFileExec* caller = prev;
+            if (cur_fn) {
+               uint64_t k = s;
+               while (k > lo) {
+                  const RwFileSym* psym = find_sym(t, caller->ip);
+                  if (!psym || psym->fn_str != cur_fn) break;
+                  k--;
+                  {
+                     const RwFileExec* p2 = get_exec(t, k);
+                     if (!p2 || p2->tid != cur_tid || p2->sp != caller_sp) break;
+                     caller = p2;
+                     s = k;
+                  }
+               }
+               {
+                  const RwFileSym* psym = find_sym(t, caller->ip);
+                  if (psym && psym->fn_str == cur_fn) break;
+               }
+            }
+            cur_sp = caller->sp;
+            cur    = caller;
+            break;
+         }
+      }
+   }
+   t->n_frames = nf;
+   if (t->cur_frame >= nf) t->cur_frame = 0;
+   return nf;
+}
+
+static const RwFrame* active_frame ( Trace* t )
+{
+   if (build_frames(t) == 0) return NULL;
+   if (t->cur_frame >= t->n_frames) t->cur_frame = 0;
+   return &t->frames[t->cur_frame];
 }
 
 /*--------------------------------------------------------------------*/
@@ -949,7 +1025,8 @@ static void cmd_who ( const Trace* t, uint64_t addr, uint64_t sz, uint32_t limit
       printf("  (no recorded writes in %" PRIu64 " stores)\n", t->hdr.g_store_seq - lo);
 }
 
-static void cmd_rwatch ( Trace* t, uint64_t addr, uint64_t sz )
+static void cmd_rwatch_cond ( Trace* t, uint64_t addr, uint64_t sz,
+                              bool has_cond, bool cond_eq, uint64_t cond_val )
 {
    uint64_t s, lo = min_store_seq(t);
    t->last_watch_a  = addr;
@@ -957,19 +1034,27 @@ static void cmd_rwatch ( Trace* t, uint64_t addr, uint64_t sz )
    for (s = t->mem_store_seq; s > lo; s--) {
       const RwFileStore* sr = get_store(t, s);
       if (sr && ranges_overlap(sr->addr, sr->sz, addr, sz)) {
+         if (has_cond) {
+            bool matched = cond_eq ? (sr->new_val == cond_val)
+                                   : (sr->new_val != cond_val);
+            if (!matched) continue;
+         }
          sync_memory_to(t, sr->store_seq - 1);
          if (sr->exec_seq >= min_exec_seq(t) && sr->exec_seq <= t->hdr.g_exec_seq)
             t->cur_view_exec = sr->exec_seq;
+         t->cur_frame = 0;
+         t->frames_exec_seq = 0;
          printf("Reverse watchpoint hit (rewound to BEFORE store #%" PRIu64 "):\n", sr->store_seq);
          print_store_rec(t, 1, sr);
          print_source_lines(t, sr->ip, 0);
          return;
       }
    }
-   printf("No earlier write to 0x%" PRIx64 " (%" PRIu64 "B) in undo log.\n", addr, sz);
+   printf("No earlier matching write to 0x%" PRIx64 " (%" PRIu64 "B) in undo log.\n", addr, sz);
 }
 
-static void cmd_fwatch ( Trace* t, uint64_t addr, uint64_t sz )
+static void cmd_fwatch_cond ( Trace* t, uint64_t addr, uint64_t sz,
+                              bool has_cond, bool cond_eq, uint64_t cond_val )
 {
    uint64_t s;
    t->last_watch_a  = addr;
@@ -977,16 +1062,23 @@ static void cmd_fwatch ( Trace* t, uint64_t addr, uint64_t sz )
    for (s = t->mem_store_seq + 1; s <= t->hdr.g_store_seq; s++) {
       const RwFileStore* sr = get_store(t, s);
       if (sr && ranges_overlap(sr->addr, sr->sz, addr, sz)) {
+         if (has_cond) {
+            bool matched = cond_eq ? (sr->new_val == cond_val)
+                                   : (sr->new_val != cond_val);
+            if (!matched) continue;
+         }
          sync_memory_to(t, sr->store_seq);
          if (sr->exec_seq >= min_exec_seq(t) && sr->exec_seq <= t->hdr.g_exec_seq)
             t->cur_view_exec = sr->exec_seq;
+         t->cur_frame = 0;
+         t->frames_exec_seq = 0;
          printf("Forward watchpoint hit (replayed through store #%" PRIu64 "):\n", sr->store_seq);
          print_store_rec(t, 1, sr);
          print_source_lines(t, sr->ip, 0);
          return;
       }
    }
-   printf("No later write to 0x%" PRIx64 " (%" PRIu64 "B) in undo log.\n", addr, sz);
+   printf("No later matching write to 0x%" PRIx64 " (%" PRIu64 "B) in undo log.\n", addr, sz);
 }
 
 static void cmd_find ( Trace* t, uint64_t needle )
@@ -1287,6 +1379,104 @@ static void cmd_events ( const Trace* t, uint64_t count, uint32_t filter_kind )
       print_sys_rec(t, shown[i]);
 }
 
+static void cmd_rev_event ( Trace* t, uint32_t filter_kind, const char* pat )
+{
+   int64_t i;
+   bool want_err = (pat && (strcmp(pat, "err") == 0 || strcmp(pat, "error") == 0));
+   uint64_t want_addr = 0;
+   bool has_addr = false;
+
+   if (!t->hdr.n_sys) { printf("No timeline events recorded.\n"); return; }
+   if (filter_kind == RW_EV_LOCK && pat && pat[0] == '0' && (pat[1] == 'x' || pat[1] == 'X')) {
+      want_addr = strtoull(pat, NULL, 16);
+      has_addr = true;
+   }
+   for (i = (int64_t)t->hdr.n_sys - 1; i >= 0; i--) {
+      const RwFileSys* sy = &t->syss[i];
+      const char* nm = sy->name_str ? tstr(t, sy->name_str) : "";
+      const char* dt = sy->detail_str ? tstr(t, sy->detail_str) : "";
+      if (sy->exec_seq >= t->cur_view_exec) continue;
+      if (filter_kind && sy->kind != filter_kind) continue;
+      if (want_err) {
+         if (sy->err_no == 0 && sy->ret_val >= 0) continue;
+      } else if (has_addr) {
+         if (sy->arg0 != want_addr) continue;
+      } else if (pat && pat[0]) {
+         if (!strstr(nm, pat) && !strstr(dt, pat)) continue;
+      }
+      goto_exec(t, sy->exec_seq);
+      printf("Rewound to event:\n");
+      print_sys_rec(t, sy);
+      {
+         const RwFileExec* er = get_exec(t, t->cur_view_exec);
+         if (er) { print_loc(t, er); print_source_lines(t, er->ip, 1); }
+      }
+      return;
+   }
+   printf("No earlier matching event before seq=%" PRIu64 ".\n", t->cur_view_exec);
+}
+
+static void cmd_rheap ( Trace* t, uint64_t a, bool want_free )
+{
+   const RwFileHeap* hr = find_heap_rec(t, a);
+   if (!hr && a) {
+      uint64_t pv = 0;
+      if (vmem_read_val(t, a, 8, &pv) && pv >= 0x1000ULL)
+         hr = find_heap_rec(t, pv);
+   }
+   if (!hr) {
+      printf("%s: address 0x%" PRIx64 " is not inside (nor pointing to) any recorded heap block.\n",
+             want_free ? "rfree" : "ralloc", a);
+      return;
+   }
+   if (want_free && !hr->freed) {
+      printf("rfree: heap block 0x%" PRIx64 " (%" PRIu64 "B) was never freed (still LIVE).\n",
+             hr->ptr, hr->sz);
+      return;
+   }
+   {
+      uint64_t target = want_free ? hr->free_seq : hr->alloc_seq;
+      const RwFileExec* er;
+      goto_exec(t, target);
+      printf("Jumped to heap %s (seq=%" PRIu64 "):\n",
+             want_free ? "FREE" : "ALLOC", t->cur_view_exec);
+      (void)print_heap_info(t, hr->ptr, true);
+      er = get_exec(t, t->cur_view_exec);
+      if (er) print_loc(t, er);
+   }
+}
+
+static void cmd_bt ( Trace* t )
+{
+   uint32_t nf = build_frames(t), i;
+   if (nf == 0) { printf("Backtrace: (no execution frames)\n"); return; }
+   printf("Backtrace at seq=%" PRIu64 " (mem_store=%" PRIu64 ", active frame #%u):\n",
+          t->cur_view_exec, t->mem_store_seq, t->cur_frame);
+   for (i = 0; i < nf; i++) {
+      char desc[256];
+      describe_ip(t, t->frames[i].ip, desc, sizeof(desc));
+      printf("  %s #%u [seq=%" PRIu64 " sp=0x%" PRIx64 "] %s\n",
+             (i == t->cur_frame) ? "=>" : "  ",
+             i, t->frames[i].exec_seq, t->frames[i].sp, desc);
+   }
+}
+
+static void cmd_select_frame ( Trace* t, uint32_t idx )
+{
+   uint32_t nf = build_frames(t);
+   char desc[256];
+   if (nf == 0) { printf("No frames available.\n"); return; }
+   if (idx >= nf) {
+      printf("Frame #%u out of range (0..%u).\n", idx, nf - 1);
+      return;
+   }
+   t->cur_frame = idx;
+   describe_ip(t, t->frames[idx].ip, desc, sizeof(desc));
+   printf("Selected frame #%u [seq=%" PRIu64 " sp=0x%" PRIx64 "]: %s\n",
+          idx, t->frames[idx].exec_seq, t->frames[idx].sp, desc);
+   print_source_lines(t, t->frames[idx].ip, 1);
+}
+
 static void cmd_threads ( const Trace* t )
 {
    struct { uint32_t tid; uint64_t insns, stores, fseq, lseq, lip; } st[32];
@@ -1538,15 +1728,13 @@ static uint64_t parse_val ( const Trace* t, const char* s, const char** endp, bo
    return v;
 }
 
-static bool eval_cexpr_rec ( Trace* t, const char* s, const char** endp,
-                             RwEvalRes* out, char* err, size_t err_cap,
-                             uint32_t depth )
+static bool eval_cexpr_at_rec ( Trace* t, const char* s, const char** endp,
+                                uint64_t cur_ip, uint64_t cur_sp,
+                                RwEvalRes* out, char* err, size_t err_cap,
+                                uint32_t depth )
 {
    char ops[8];
    uint32_t n_ops = 0;
-   const RwFileExec* er = get_exec(t, t->cur_view_exec);
-   uint64_t cur_ip = er ? er->ip : t->hdr.stop_ia;
-   uint64_t cur_sp = er ? er->sp : t->hdr.stop_gpr[4];
 
    if (depth > 8) {
       if (err && err_cap) snprintf(err, err_cap, "expression too deeply nested");
@@ -1561,7 +1749,7 @@ static bool eval_cexpr_rec ( Trace* t, const char* s, const char** endp,
 
    if (*s == '(') {
       const char* q = NULL;
-      if (!eval_cexpr_rec(t, s + 1, &q, out, err, err_cap, depth + 1))
+      if (!eval_cexpr_at_rec(t, s + 1, &q, cur_ip, cur_sp, out, err, err_cap, depth + 1))
          return false;
       s = skip_ws(q);
       if (*s != ')') {
@@ -1730,6 +1918,16 @@ static bool eval_cexpr_rec ( Trace* t, const char* s, const char** endp,
    return true;
 }
 
+static bool eval_cexpr_rec ( Trace* t, const char* s, const char** endp,
+                             RwEvalRes* out, char* err, size_t err_cap,
+                             uint32_t depth )
+{
+   const RwFrame* fr = active_frame(t);
+   uint64_t cur_ip = fr ? fr->ip : t->hdr.stop_ia;
+   uint64_t cur_sp = fr ? fr->sp : t->hdr.stop_gpr[4];
+   return eval_cexpr_at_rec(t, s, endp, cur_ip, cur_sp, out, err, err_cap, depth);
+}
+
 static uint64_t parse_expr ( Trace* t, const char* s, const char** endp,
                              bool* ok, uint64_t* sym_sz )
 {
@@ -1768,19 +1966,22 @@ static bool exec_cmd ( Trace* t, const char* line )
              "  regs                show IA/SP/LR and GPRs (historical when rewound)\n"
              "  list [N]            show +/-N lines of embedded/local source [3]\n"
              "  p|print <expr>      print DWARF var/*ptr/ptr->f/s.f/arr[i]/$reg\n"
-             "  locals / vars [pat] list in-scope locals (at rewound frame) or globals\n"
+             "  locals / vars [pat] list in-scope locals (at selected frame) or globals\n"
+             "  bt / frame|up|down  show call stack / switch active caller frame\n"
              "  b|f [N]             rewind / advance N instructions [1]\n"
              "  bl|fl [N]           rewind / advance N source lines [1]\n"
              "  rn [N] / rfin       reverse-next over calls / reverse-finish to caller\n"
-             "  rw|fw [expr]        reverse / forward watchpoint\n"
+             "  rw|fw [e [==|!= V]] reverse / forward watchpoint (optional condition)\n"
              "  who [expr]          all recorded writes to expr or address\n"
              "  find <val>          find & rewind before store that wrote <val>\n"
              "  blame <expr|val>    multi-hop data-flow & heap blame chain\n"
              "  heap [addr]         heap block alloc/free history\n"
+             "  ralloc|rfree <expr> jump directly to heap block's malloc() or free()\n"
              "  calls [N] / gf <p>  function calls / jump to earlier call matching <p>\n"
              "  events [N]          unified syscall, lock, and signal timeline\n"
              "  syscalls [N]        native syscalls (args, ret, errno, path)\n"
              "  locks [N] / signals pthread sync events / delivered & fatal signals\n"
+             "  rsys|rlock|rsig [p] rewind to prev syscall (or 'err') / lock / signal\n"
              "  threads / thread T  thread summary / jump to thread T\n"
              "  mark|jump <name>    save / jump to bookmark (marks lists all)\n"
              "  diff [s1] [s2]      net memory changes between seq s1 and s2\n"
@@ -1800,11 +2001,28 @@ static bool exec_cmd ( Trace* t, const char* line )
       cmd_regs(t);
    } else if (strcmp(cmd, "list") == 0 || strcmp(cmd, "src") == 0) {
       uint64_t n = *p ? parse_val(t, p, NULL, NULL) : 3;
-      const RwFileExec* er = get_exec(t, t->cur_view_exec);
-      if (er) {
-         print_loc(t, er);
-         print_source_lines(t, er->ip, (uint32_t)(n > 20 ? 20 : n));
+      const RwFrame* fr = active_frame(t);
+      if (fr) {
+         char desc[256];
+         describe_ip(t, fr->ip, desc, sizeof(desc));
+         printf("  [frame #%u seq=%" PRIu64 " T%u] %s\n", t->cur_frame, fr->exec_seq, fr->tid, desc);
+         print_source_lines(t, fr->ip, (uint32_t)(n > 20 ? 20 : n));
       }
+   } else if (strcmp(cmd, "bt") == 0) {
+      cmd_bt(t);
+   } else if (strcmp(cmd, "frame") == 0 || strcmp(cmd, "fr") == 0) {
+      if (!*p) cmd_select_frame(t, t->cur_frame);
+      else     cmd_select_frame(t, (uint32_t)parse_val(t, p, NULL, NULL));
+   } else if (strcmp(cmd, "up") == 0) {
+      uint64_t n = *p ? parse_val(t, p, NULL, NULL) : 1;
+      uint32_t nf = build_frames(t);
+      uint32_t tgt = t->cur_frame + (uint32_t)(n ? n : 1);
+      if (nf > 0 && tgt >= nf) tgt = nf - 1;
+      cmd_select_frame(t, tgt);
+   } else if (strcmp(cmd, "down") == 0) {
+      uint64_t n = *p ? parse_val(t, p, NULL, NULL) : 1;
+      uint32_t d = (uint32_t)(n ? n : 1);
+      cmd_select_frame(t, (t->cur_frame > d) ? (t->cur_frame - d) : 0);
    } else if (strcmp(cmd, "p") == 0 || strcmp(cmd, "print") == 0) {
       if (!*p) { printf("Usage: p <var|&var|*ptr|ptr->f|s.f|arr[i]|$reg|0xADDR>\n"); return true; }
       if (*p == '&' || *p == '*' || *p == '(' || is_id_start(*p)) {
@@ -1833,13 +2051,13 @@ static bool exec_cmd ( Trace* t, const char* line )
          else printf("  %s = 0x%" PRIx64 " (%" PRId64 ")\n", p, v, (int64_t)v);
       }
    } else if (strcmp(cmd, "locals") == 0) {
-      const RwFileExec* er = get_exec(t, t->cur_view_exec);
-      uint64_t cur_ip = er ? er->ip : t->hdr.stop_ia;
-      uint64_t cur_sp = er ? er->sp : t->hdr.stop_gpr[4];
+      const RwFrame* fr = active_frame(t);
+      uint64_t cur_ip = fr ? fr->ip : t->hdr.stop_ia;
+      uint64_t cur_sp = fr ? fr->sp : t->hdr.stop_gpr[4];
       const char* seen[64];
       uint32_t n_seen = 0, i, j, shown = 0;
-      printf("Local variables at seq=%" PRIu64 " (ip=0x%" PRIx64 ", sp=0x%" PRIx64 "):\n",
-             t->cur_view_exec, cur_ip, cur_sp);
+      printf("Local variables at seq=%" PRIu64 " (frame #%u, ip=0x%" PRIx64 ", sp=0x%" PRIx64 "):\n",
+             t->cur_view_exec, t->cur_frame, cur_ip, cur_sp);
       for (i = 0; i < t->hdr.n_vars && n_seen < 64; i++) {
          const RwFileVar* v = &t->vars[i];
          const char* nm = tstr(t, v->name_str);
@@ -1929,27 +2147,31 @@ static bool exec_cmd ( Trace* t, const char* line )
                     : (ssz ? ssz : (*p ? 16 : t->last_watch_sz));
          cmd_x(t, a, n);
       }
-   } else if (strcmp(cmd, "rw") == 0) {
+   } else if (strcmp(cmd, "rw") == 0 || strcmp(cmd, "fw") == 0) {
+      bool is_fwd = (strcmp(cmd, "fw") == 0);
       const char* q = NULL;
-      bool ok = true;
-      uint64_t ssz = 0;
+      bool ok = true, has_cond = false, cond_eq = true;
+      uint64_t cond_val = 0, ssz = 0, sz;
       uint64_t a = *p ? parse_expr(t, p, &q, &ok, &ssz) : t->last_watch_a;
-      if (!ok) printf("rw: invalid variable/address '%s'\n", p);
+      if (!ok) printf("%s: invalid variable/address '%s'\n", cmd, p);
       else {
-         uint64_t sz = (q && *skip_ws(q)) ? parse_val(t, q, NULL, NULL)
-                     : (ssz ? ssz : t->last_watch_sz);
-         cmd_rwatch(t, a, sz ? sz : 8);
-      }
-   } else if (strcmp(cmd, "fw") == 0) {
-      const char* q = NULL;
-      bool ok = true;
-      uint64_t ssz = 0;
-      uint64_t a = *p ? parse_expr(t, p, &q, &ok, &ssz) : t->last_watch_a;
-      if (!ok) printf("fw: invalid variable/address '%s'\n", p);
-      else {
-         uint64_t sz = (q && *skip_ws(q)) ? parse_val(t, q, NULL, NULL)
-                     : (ssz ? ssz : t->last_watch_sz);
-         cmd_fwatch(t, a, sz ? sz : 8);
+         const char* r = q ? skip_ws(q) : "";
+         sz = ssz ? ssz : t->last_watch_sz;
+         if (*r && !(r[0] == '=' && r[1] == '=') && !(r[0] == '!' && r[1] == '=')) {
+            bool sz_ok = false;
+            const char* r2 = NULL;
+            uint64_t psz = parse_val(t, r, &r2, &sz_ok);
+            if (sz_ok && psz > 0) { sz = psz; r = r2 ? skip_ws(r2) : ""; }
+         }
+         if ((r[0] == '=' && r[1] == '=') || (r[0] == '!' && r[1] == '=')) {
+            bool cok = false;
+            cond_eq  = (r[0] == '=');
+            cond_val = parse_val(t, r + 2, NULL, &cok);
+            if (!cok) { printf("%s: invalid condition '%s'\n", cmd, r); return true; }
+            has_cond = true;
+         }
+         if (is_fwd) cmd_fwatch_cond(t, a, sz ? sz : 8, has_cond, cond_eq, cond_val);
+         else        cmd_rwatch_cond(t, a, sz ? sz : 8, has_cond, cond_eq, cond_val);
       }
    } else if (strcmp(cmd, "who") == 0) {
       const char* q = NULL;
@@ -2013,6 +2235,21 @@ static bool exec_cmd ( Trace* t, const char* line )
       cmd_events(t, *p ? parse_val(t, p, NULL, NULL) : 24, RW_EV_LOCK);
    } else if (strcmp(cmd, "signals") == 0) {
       cmd_events(t, *p ? parse_val(t, p, NULL, NULL) : 24, RW_EV_SIGNAL);
+   } else if (strcmp(cmd, "rsys") == 0 || strcmp(cmd, "rlock") == 0 || strcmp(cmd, "rsig") == 0) {
+      uint32_t fk = (strcmp(cmd, "rsys") == 0) ? RW_EV_SYSCALL
+                  : (strcmp(cmd, "rlock") == 0) ? RW_EV_LOCK : RW_EV_SIGNAL;
+      char pat[128]; size_t pi = 0;
+      while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && pi < sizeof(pat) - 1)
+         pat[pi++] = *p++;
+      pat[pi] = '\0';
+      cmd_rev_event(t, fk, pat);
+   } else if (strcmp(cmd, "ralloc") == 0 || strcmp(cmd, "rfree") == 0) {
+      bool want_free = (strcmp(cmd, "rfree") == 0);
+      bool ok = true;
+      uint64_t ssz = 0;
+      uint64_t a = *p ? parse_expr(t, p, NULL, &ok, &ssz) : t->last_watch_a;
+      if (!ok || !a) printf("%s: invalid variable/address '%s'\n", cmd, p);
+      else           cmd_rheap(t, a, want_free);
    } else if (strcmp(cmd, "threads") == 0) {
       cmd_threads(t);
    } else if (strcmp(cmd, "thread") == 0) {
@@ -2116,6 +2353,9 @@ void              rw_goto_exec      ( Trace* t, uint64_t seq ) { goto_exec(t, se
 bool              rw_ranges_overlap ( uint64_t a1, uint64_t n1, uint64_t a2, uint64_t n2 ) { return ranges_overlap(a1, n1, a2, n2); }
 uint64_t          rw_get_active_gpr ( const Trace* t, uint32_t r ) { return get_active_gpr(t, r); }
 const RwFileVar*  rw_find_var       ( const Trace* t, const char* name ) { return find_var(t, name); }
+const RwFileType* rw_get_type       ( const Trace* t, uint32_t tidx ) { return get_type(t, tidx); }
+uint32_t          rw_build_frames   ( Trace* t ) { return build_frames(t); }
+const RwFrame*    rw_active_frame   ( Trace* t ) { return active_frame(t); }
 bool              rw_resolve_var_at ( const Trace* t, const char* name,
                                       uint64_t ip, uint64_t sp,
                                       uint64_t* addr_out, uint64_t* sz_out,
@@ -2125,6 +2365,11 @@ bool              rw_resolve_var_at ( const Trace* t, const char* name,
 bool              rw_eval_cexpr     ( Trace* t, const char* expr, const char** endp,
                                       RwEvalRes* out, char* err, size_t err_cap ) {
    return eval_cexpr_rec(t, expr, endp, out, err, err_cap, 0);
+}
+bool              rw_eval_cexpr_at  ( Trace* t, const char* expr, const char** endp,
+                                      uint64_t ip, uint64_t sp,
+                                      RwEvalRes* out, char* err, size_t err_cap ) {
+   return eval_cexpr_at_rec(t, expr, endp, ip, sp, out, err, err_cap, 0);
 }
 void              rw_fmt_typed_val  ( Trace* t, char* buf, size_t cap,
                                       uint64_t addr, uint64_t sz,

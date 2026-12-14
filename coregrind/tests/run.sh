@@ -244,6 +244,31 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
       "$RW_VIEW" rw_v8.rw -c "events 64; syscalls 40; locks 20; signals 10; p *g_head; p g_head->next->val; p g_arr[2]; rw g_head->next->val; p g_head->next->val; locals; q" > rw_v8_off.out 2>&1
       check "rewind: v0.8 offline .rw v2 C exprs + hist locals + events" \
         'grep -q "label = 0x.* \"head\"" rw_v8_off.out && grep -q "g_head->next->val.* = 0xf2 (242)" rw_v8_off.out && grep -q "g_arr\[2\].* = 0x14d (333)" rw_v8_off.out && grep -q "g_head->next->val.* = 0xc8 (200)" rw_v8_off.out && grep -q "local_acc (local, 4B @ 0x.* = 0x309 (777)" rw_v8_off.out && grep -q "rewind_v8_missing.*ret=-1 errno=" rw_v8_off.out && grep -q "A|HELLO_V8|" rw_v8_off.out && grep -q "LCK\] pthread_mutex_lock" rw_v8_off.out && grep -q "SIG\] SIGUSR1" rw_v8_off.out'
+      if command -v python3 >/dev/null 2>&1 && [ -f "$here/test_rewind_proto.py" ]; then
+        python3 "$here/test_rewind_proto.py" "$RW_VIEW" rw_crash.rw rw_v8.rw > rw_proto_v9.out 2>&1
+        check "rewind: v0.9 DAP expandable trees + caller frames" 'grep -q "DAP_V8 OK" rw_proto_v9.out'
+      fi
+      "$RW_VIEW" rw_v8.rw -c "rsig SIGUSR1; rlock; rsys err; rw g_head->next->val == 242; bt; up; locals; q" > rw_v9_nav.out 2>&1
+      check "rewind: v0.9 offline bt/up + rsys/rlock/rsig + cond rw" \
+        'grep -q "SIG\] SIGUSR1" rw_v9_nav.out && grep -q "LCK\] pthread_mutex_" rw_v9_nav.out && grep -q "rewind_v8_missing.*errno=" rw_v9_nav.out && grep -q "helper_mutate (rewind_v8_test.c:42)" rw_v9_nav.out && grep -q "Selected frame #1.*main (rewind_v8_test.c:91)" rw_v9_nav.out'
+    fi
+    # Rewind v0.9: flight-recorder API (rewind.h), --snapshot-sig=USR2, %p PID save, conditional rw, ralloc/rfree
+    if [ -f "$here/rewind_v9_test.c" ]; then
+      clang -m64 -g -fzos-le-char-mode=ascii -I"$here/../../rewind" -o rewind_v9_test "$here/rewind_v9_test.c" || exit 2
+      rm -f rw_v9_api.*.rw rw_v9_final.rw rw_v9_final.rw.snap*.rw
+      "$BDIR/rewind-s390x-zos" --save=rw_v9_final.rw --snapshot-sig=USR2 \
+        --commands="marks; rfree g_box; ralloc g_box; rw g_counter == 30; p g_counter; q" \
+        ./rewind_v9_test > rw_v9_live.out 2>&1
+      V9_API_TRACE=$(ls rw_v9_api.*.rw 2>/dev/null | head -n 1)
+      V9_SIG_TRACE=$(ls rw_v9_final.rw.snap*.rw 2>/dev/null | head -n 1)
+      check "rewind: v0.9 flight-recorder API + snapshot-sig + cond rw + ralloc/rfree" \
+        'grep -q "v9 OK:.*counter=70 mark=1 save=1 usr2=1" rw_v9_live.out && grep -q "before_30" rw_v9_live.out && grep -q "g_counter.* = 0x14 (20)" rw_v9_live.out && grep -q "Jumped to heap FREE" rw_v9_live.out && grep -q "Jumped to heap ALLOC" rw_v9_live.out && [ -n "$V9_API_TRACE" ] && [ -n "$V9_SIG_TRACE" ]'
+      if [ -n "$V9_API_TRACE" ] && [ -n "$V9_SIG_TRACE" ]; then
+        "$RW_VIEW" "$V9_API_TRACE" -c "p g_counter; q" > rw_v9_api_off.out 2>&1
+        "$RW_VIEW" "$V9_SIG_TRACE" -c "p g_counter; q" > rw_v9_sig_off.out 2>&1
+        check "rewind: v0.9 live snapshot .rw replay (API=50, USR2=60)" \
+          'grep -q "g_counter.* = 0x32 (50)" rw_v9_api_off.out && grep -q "g_counter.* = 0x3c (60)" rw_v9_sig_off.out'
+      fi
     fi
   fi
 fi

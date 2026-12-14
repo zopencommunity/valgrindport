@@ -266,7 +266,33 @@ def test_dap_v8(viewer, trace):
         vmap = {v["name"]: v for v in r["body"]["variables"]}
         assert "local_acc" in vmap and "777" in vmap["local_acc"]["value"], vmap
 
-        r, _ = dap_req(proc, 11, "disconnect")
+        # Expandable pointer->struct tree: g_head -> next -> val (200) & label ("tail")
+        assert "g_head" in vmap and vmap["g_head"]["variablesReference"] >= 10000, vmap.get("g_head")
+        r, _ = dap_req(proc, 11, "variables", {"variablesReference": vmap["g_head"]["variablesReference"]})
+        n1_fields = {v["name"]: v for v in r["body"]["variables"]}
+        assert "next" in n1_fields and n1_fields["next"]["variablesReference"] >= 10000, n1_fields
+        r, _ = dap_req(proc, 12, "variables", {"variablesReference": n1_fields["next"]["variablesReference"]})
+        n2_fields = {v["name"]: v for v in r["body"]["variables"]}
+        assert "val" in n2_fields and "200" in n2_fields["val"]["value"], n2_fields
+        assert "label" in n2_fields and "tail" in n2_fields["label"]["value"], n2_fields
+
+        # Expandable array tree: g_arr -> [0..3]
+        assert "g_arr" in vmap and vmap["g_arr"]["variablesReference"] >= 10000, vmap.get("g_arr")
+        r, _ = dap_req(proc, 13, "variables", {"variablesReference": vmap["g_arr"]["variablesReference"]})
+        arr_elems = {v["name"]: v for v in r["body"]["variables"]}
+        assert "[0]" in arr_elems and "10" in arr_elems["[0]"]["value"], arr_elems
+
+        # Caller frame switching via stackTrace + scopes(frameId=2) -> main's locals
+        r, _ = dap_req(proc, 14, "stackTrace", {"threadId": 1})
+        frames = r["body"]["stackFrames"]
+        assert len(frames) >= 2 and frames[0]["name"] == "helper_mutate" and frames[1]["name"] == "main", frames
+        r, _ = dap_req(proc, 15, "scopes", {"frameId": 2})
+        f2_vref = r["body"]["scopes"][0]["variablesReference"]
+        r, _ = dap_req(proc, 16, "variables", {"variablesReference": f2_vref})
+        f2_vmap = {v["name"]: v for v in r["body"]["variables"]}
+        assert "r" in f2_vmap and "local_acc" not in f2_vmap, f2_vmap
+
+        r, _ = dap_req(proc, 17, "disconnect")
         assert r["success"]
         proc.wait(timeout=5)
         assert proc.returncode == 0

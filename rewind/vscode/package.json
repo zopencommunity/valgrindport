@@ -1,0 +1,62 @@
+{
+  "name": "valgrind-rewind",
+  "displayName": "Valgrind Rewind (z/OS Time-Travel Debugger)",
+  "description": "Time-travel and reverse-watchpoint debugging for Valgrind Rewind (.rw) traces captured on z/OS (local or over SSH).",
+  "version": "0.9.0",
+  "publisher": "zopencommunity",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Debuggers"
+  ],
+  "activationEvents": [
+    "onDebug:valgrind-rewind"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "debuggers": [
+      {
+        "type": "valgrind-rewind",
+        "label": "Valgrind Rewind (.rw trace)",
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "trace"
+            ],
+            "properties": {
+              "trace": {
+                "type": "string",
+                "description": "Path to a .rw trace file captured with valgrind --tool=rewind --save=..."
+              },
+              "viewerPath": {
+                "type": "string",
+                "default": "valgrind-rewind",
+                "description": "Path to the valgrind-rewind binary (local or on remote sshHost)."
+              },
+              "sshHost": {
+                "type": "string",
+                "default": "",
+                "description": "Optional SSH destination (e.g. user@zoshost) to replay remote .rw traces without copying them."
+              },
+              "sshArgs": {
+                "type": "array",
+                "items": { "type": "string" },
+                "default": [],
+                "description": "Optional extra ssh arguments (e.g. [\"-J\", \"jumpuser@jumphost\"])."
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "valgrind-rewind",
+            "request": "launch",
+            "name": "Replay Valgrind Rewind Trace",
+            "trace": "${workspaceFolder}/crash.rw"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -5,12 +5,20 @@ Time-travel, reverse-watchpoint, and offline post-mortem debugger for native z/O
 ## 1. Record a self-contained `.rw` trace on z/OS
 
 ```bash
-# Record a crash or run into a portable .rw trace (with embedded symbols, DWARF vars, source, and memory)
-valgrind --tool=rewind --fast=yes --save=crash.rw ./your_program [args...]
+# Record a crash or run into a portable .rw trace (%p expands to PID for fork() children)
+valgrind --tool=rewind --fast=yes --save=crash.%p.rw ./your_program [args...]
+
+# Flight-recorder mode: dump a live .rw snapshot on SIGUSR2 without stopping the process
+valgrind --tool=rewind --fast=yes --save=daemon.rw --snapshot-sig=USR2 ./your_server
 
 # Or inspect interactively live on crash/exit
 valgrind --tool=rewind --interactive=yes ./your_program
 ```
+
+You can also `#include "rewind.h"` in C/C++ programs to control recording in-process (compiles to zero-overhead NOPs outside Valgrind):
+- `VALGRIND_REWIND_START()` / `VALGRIND_REWIND_STOP()`
+- `VALGRIND_REWIND_MARK("txn-42")` â drop a named timeline bookmark
+- `VALGRIND_REWIND_SAVE("anomaly.%p.rw")` â dump a non-stopping live `.rw` snapshot
 
 ## 2. Offline CLI Replay (`valgrind-rewind`)
 
@@ -22,18 +30,22 @@ valgrind-rewind crash.rw
 
 Key commands inside `rewind>`:
 - **Symbolic C expression inspection:** `p <var|&var|*ptr|ptr->field|s.field|arr[i]|$reg>` (with DWARF struct/array/string pretty-printing), `locals` (per-frame historical locals at any rewound frame), `vars [pat]`, `x <expr> [len]` (dual ASCII + EBCDIC CP1047)
-- **Reverse / forward watchpoints & blame:** `rw <expr>`, `fw <expr>`, `who <expr>`, `find <val>`, `blame <expr|val>`
+- **Call stack frames:** `bt`, `frame [N]`, `up [N]`, `down [N]` (inspect any caller frame's locals and source without moving time)
+- **Reverse / forward watchpoints & blame:** `rw <expr> [==|!= val]`, `fw <expr> [==|!= val]`, `who <expr>`, `find <val>`, `blame <expr|val>`
+- **Reverse event & heap navigation:** `rsys [pat|err]` (jump to prev matching or failing syscall), `rlock [addr|pat]`, `rsig [pat]`, `ralloc <expr>` / `rfree <expr>` (jump straight to `malloc()`/`free()`)
 - **Navigation & timelines:** `b`/`f`, `bl`/`fl`, `rn` (reverse-next over calls), `rfin` (reverse-finish to caller), `calls`, `gf <func>`, `events` / `syscalls` (args, path, `ret`, `errno`, ASCII/EBCDIC data) / `locks` (`pthread_*`) / `signals`, `threads`, `thread <tid>`, `mark`/`jump`/`marks`, `diff [s1] [s2]`
 
-## 3. VS Code / Cursor / Neovim DAP (`valgrind-rewind --dap`)
+## 3. VS Code / Cursor / Neovim DAP (`valgrind-rewind --dap` + `rewind/vscode/`)
 
 `valgrind-rewind --dap` implements the Debug Adapter Protocol over stdio with:
 - **`supportsStepBack: true`** (native Step Back & Reverse Continue buttons)
+- **Clickable Call Stack & Expandable Struct/Pointer/Array Trees** (clicking any caller frame switches locals & hover; expanding `â¸ ptr` or `â¸ arr` walks DWARF structs, pointers, and arrays recursively)
 - **`supportsDataBreakpoints: true`** (watch globals, frame locals, or struct fields like `node->next->val` â Reverse Continue)
-- **`supportsEvaluateForHovers: true`** (hover over `ptr->field`, `arr[i]`, or `*ptr` at any rewound frame)
+- **`supportsEvaluateForHovers: true`** (hover over `ptr->field`, `arr[i]`, or `*ptr` in any stack frame)
 - **`supportsReadMemoryRequest: true`** (Hex Memory Viewer at any rewound timestamp)
 - **`source` (`sourceReference`)** (displays embedded z/OS source files even on a workstation without the source tree)
-- **Debug Console** (runs any `rewind>` command such as `blame 0xdeadbeef`, `events`, `syscalls`, `locks`, `signals`, `calls`, `threads`)
+- **Debug Console** (runs any `rewind>` command such as `blame 0xdeadbeef`, `events`, `rsys err`, `syscalls`, `locks`, `signals`, `calls`, `threads`)
+- **Zero-dependency VS Code extension** in `rewind/vscode/` (`package.json` + `extension.js`) supporting both local replay and direct `sshHost` remote replay on z/OS!
 
 Example `.vscode/launch.json` (using any generic stdio DAP bridge or `debugAdapterExecutable`):
 ```json

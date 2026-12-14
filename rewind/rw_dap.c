@@ -292,9 +292,18 @@ static char* dap_read_msg ( void )
 /*--- Breakpoints, watchpoints, and DAP session state              ---*/
 /*--------------------------------------------------------------------*/
 
-#define DAP_MAX_BPS   128
-#define DAP_MAX_FBPS  32
-#define DAP_MAX_WBPS  32
+#define DAP_MAX_BPS     128
+#define DAP_MAX_FBPS    32
+#define DAP_MAX_WBPS    32
+#define DAP_MAX_VNODES  512
+#define DAP_SCOPE_BASE  1000
+#define DAP_VREF_BASE   10000
+
+typedef struct {
+   uint64_t addr;
+   uint64_t sz;
+   uint32_t type_idx;
+} DapVarNode;
 
 typedef struct {
    char     file_base[128];
@@ -311,16 +320,76 @@ typedef struct {
 } WatchBP;
 
 typedef struct {
-   Trace    t;
-   bool     loaded;
-   bool     stopped_sent;
-   LineBP   lbps[DAP_MAX_BPS];
-   uint32_t n_lbps;
-   FuncBP   fbps[DAP_MAX_FBPS];
-   uint32_t n_fbps;
-   WatchBP  wbps[DAP_MAX_WBPS];
-   uint32_t n_wbps;
+   Trace      t;
+   bool       loaded;
+   bool       stopped_sent;
+   LineBP     lbps[DAP_MAX_BPS];
+   uint32_t   n_lbps;
+   FuncBP     fbps[DAP_MAX_FBPS];
+   uint32_t   n_fbps;
+   WatchBP    wbps[DAP_MAX_WBPS];
+   uint32_t   n_wbps;
+   DapVarNode vnodes[DAP_MAX_VNODES];
+   uint32_t   n_vnodes;
 } DapState;
+
+static uint32_t dap_alloc_vref ( DapState* ds, uint64_t addr, uint64_t sz, uint32_t type_idx )
+{
+   const RwFileType* td = rw_get_type(&ds->t, type_idx);
+   uint64_t node_addr = addr, node_sz = sz;
+   uint32_t node_ty = type_idx;
+   uint32_t i;
+   if (!td || !addr) return 0;
+
+   if (td->kind == RW_TY_STRUCT) {
+      if (td->n_fields == 0) return 0;
+   } else if (td->kind == RW_TY_ARRAY) {
+      const RwFileType* et = rw_get_type(&ds->t, td->elem_type);
+      uint64_t esz = et ? (uint64_t)et->sz : 1;
+      if (esz == 0 || sz < esz) return 0;
+      if (esz == 1 && et && et->kind == RW_TY_BASE) return 0; /* char[] already shown as string */
+   } else if (td->kind == RW_TY_PTR) {
+      uint64_t pv = 0;
+      size_t psz = (sz == 4 || sz == 8) ? (size_t)sz : 8;
+      const RwFileType* et = rw_get_type(&ds->t, td->elem_type);
+      uint8_t probe = 0;
+      if (!et || !rw_vmem_read_val(&ds->t, addr, psz, &pv) || pv < 0x1000ULL) return 0;
+      if (!rw_vmem_read_byte(&ds->t, pv, &probe)) return 0;
+      if (et->kind == RW_TY_BASE && et->sz == 1) return 0; /* char* already shown as string */
+      node_addr = pv;
+      node_sz   = et->sz ? (uint64_t)et->sz : 8;
+      node_ty   = td->elem_type;
+   } else {
+      return 0;
+   }
+
+   for (i = 0; i < ds->n_vnodes; i++) {
+      if (ds->vnodes[i].addr == node_addr && ds->vnodes[i].type_idx == node_ty)
+         return DAP_VREF_BASE + i;
+   }
+   if (ds->n_vnodes >= DAP_MAX_VNODES) return 0;
+   i = ds->n_vnodes++;
+   ds->vnodes[i].addr     = node_addr;
+   ds->vnodes[i].sz       = node_sz;
+   ds->vnodes[i].type_idx = node_ty;
+   return DAP_VREF_BASE + i;
+}
+
+static void dap_emit_var_entry ( DapState* ds, JBuf* body, uint32_t* emitted,
+                                 const char* nm, uint64_t addr, uint64_t sz,
+                                 uint32_t type_idx )
+{
+   char vbuf[256];
+   uint32_t child_ref = dap_alloc_vref(ds, addr, sz, type_idx);
+   rw_fmt_typed_val(&ds->t, vbuf, sizeof(vbuf), addr, sz, type_idx, 0);
+   if ((*emitted)++) jb_raw(body, ",");
+   jb_raw(body, "{\"name\":");
+   jb_str(body, nm);
+   jb_raw(body, ",\"value\":");
+   jb_str(body, vbuf);
+   jb_printf(body, ",\"memoryReference\":\"0x%" PRIx64 "\",\"variablesReference\":%u}",
+             addr, child_ref);
+}
 
 static uint32_t find_src_ref ( const Trace* t, uint32_t path_str )
 {
@@ -356,6 +425,9 @@ static void dap_emit_stopped ( DapState* ds, const char* reason )
    const RwFileExec* er = rw_get_exec(&ds->t, ds->t.cur_view_exec);
    uint32_t tid = er ? er->tid : (ds->t.hdr.stop_tid ? ds->t.hdr.stop_tid : 1);
    JBuf b;
+   ds->n_vnodes = 0;
+   ds->t.cur_frame = 0;
+   ds->t.frames_exec_seq = 0;
    jb_init(&b);
    jb_raw(&b, "{\"reason\":");
    jb_str(&b, reason);
@@ -680,23 +752,21 @@ int rw_run_dap ( const char* initial_trace_path )
          jb_free(&body);
       } else if (strcmp(cmd, "stackTrace") == 0) {
          JBuf body;
-         uint32_t nf = 0;
+         uint32_t nf = 0, fi;
          jb_init(&body);
          jb_raw(&body, "{\"stackFrames\":[");
          if (ds.loaded) {
-            const RwFileExec* cur = rw_get_exec(&ds.t, ds.t.cur_view_exec);
-            uint64_t cur_sp = cur ? cur->sp : 0;
-            uint32_t cur_tid = cur ? cur->tid : 1;
-            uint64_t s = ds.t.cur_view_exec, lo = rw_min_exec_seq(&ds.t);
-            while (cur && nf < 24) {
-               const RwFileSym* sym = rw_find_sym(&ds.t, cur->ip);
+            nf = rw_build_frames(&ds.t);
+            for (fi = 0; fi < nf; fi++) {
+               const RwFrame* fr = &ds.t.frames[fi];
+               const RwFileSym* sym = rw_find_sym(&ds.t, fr->ip);
                const char* fn = (sym && sym->fn_str) ? rw_tstr(&ds.t, sym->fn_str) : "???";
                uint32_t sref = sym ? find_src_ref(&ds.t, sym->file_str) : 0;
-               if (nf) jb_raw(&body, ",");
-               jb_printf(&body, "{\"id\":%u,\"name\":", nf + 1);
+               if (fi) jb_raw(&body, ",");
+               jb_printf(&body, "{\"id\":%u,\"name\":", fi + 1);
                jb_str(&body, fn);
                jb_printf(&body, ",\"line\":%u,\"column\":1,\"instructionPointerReference\":\"0x%" PRIx64 "\"",
-                         sym ? sym->line : 0, cur->ip);
+                         sym ? sym->line : 0, fr->ip);
                if (sym && sym->file_str) {
                   const char* fp = rw_tstr(&ds.t, sym->file_str);
                   jb_raw(&body, ",\"source\":{\"name\":");
@@ -707,19 +777,6 @@ int rw_run_dap ( const char* initial_trace_path )
                   jb_raw(&body, "}");
                }
                jb_raw(&body, "}");
-               nf++;
-               /* Walk to enclosing caller frame (higher SP on XPLINK) */
-               cur = NULL;
-               while (s > lo) {
-                  const RwFileExec* prev;
-                  s--;
-                  prev = rw_get_exec(&ds.t, s);
-                  if (prev && prev->tid == cur_tid && prev->sp > cur_sp) {
-                     cur_sp = prev->sp;
-                     cur = prev;
-                     break;
-                  }
-               }
             }
          }
          jb_printf(&body, "],\"totalFrames\":%u}", nf);
@@ -759,25 +816,71 @@ int rw_run_dap ( const char* initial_trace_path )
          dap_send_response((int)rseq, cmd, true, body.buf, NULL);
          jb_free(&body);
       } else if (strcmp(cmd, "scopes") == 0) {
-         dap_send_response((int)rseq, cmd, true,
+         int64_t fid = 1;
+         uint32_t fidx = 0, base;
+         JBuf body;
+         if (args) (void)json_get_int(args, "frameId", &fid);
+         if (ds.loaded) {
+            uint32_t nf = rw_build_frames(&ds.t);
+            if (fid >= 1 && (uint32_t)fid <= nf) fidx = (uint32_t)(fid - 1);
+         }
+         base = DAP_SCOPE_BASE + fidx * 4;
+         jb_init(&body);
+         jb_printf(&body,
             "{\"scopes\":["
-            "{\"name\":\"Variables (DWARF)\",\"variablesReference\":1,\"expensive\":false},"
-            "{\"name\":\"Registers (s390x)\",\"variablesReference\":2,\"expensive\":false},"
-            "{\"name\":\"Trace State\",\"variablesReference\":3,\"expensive\":false}]}", NULL);
+            "{\"name\":\"Variables (DWARF)\",\"variablesReference\":%u,\"expensive\":false},"
+            "{\"name\":\"Registers (s390x)\",\"variablesReference\":%u,\"expensive\":false},"
+            "{\"name\":\"Trace State\",\"variablesReference\":%u,\"expensive\":false}]}",
+            base + 0, base + 1, base + 2);
+         dap_send_response((int)rseq, cmd, true, body.buf, NULL);
+         jb_free(&body);
       } else if (strcmp(cmd, "variables") == 0) {
          int64_t vref = 0;
          JBuf body;
          jb_init(&body);
          jb_raw(&body, "{\"variables\":[");
          if (args) (void)json_get_int(args, "variablesReference", &vref);
-         if (ds.loaded && vref == 1) {
-            const RwFileExec* er = rw_get_exec(&ds.t, ds.t.cur_view_exec);
-            uint64_t cur_ip = er ? er->ip : ds.t.hdr.stop_ia;
-            uint64_t cur_sp = er ? er->sp : ds.t.hdr.stop_gpr[4];
+         if (ds.loaded && vref >= DAP_VREF_BASE) {
+            uint32_t idx = (uint32_t)(vref - DAP_VREF_BASE);
+            if (idx < ds.n_vnodes) {
+               const DapVarNode vn = ds.vnodes[idx];
+               const RwFileType* td = rw_get_type(&ds.t, vn.type_idx);
+               uint32_t emitted = 0, k;
+               if (td && td->kind == RW_TY_STRUCT && ds.t.fields) {
+                  uint32_t lim = td->n_fields < 64 ? td->n_fields : 64;
+                  for (k = 0; k < lim && (td->first_field + k) < ds.t.hdr.n_fields; k++) {
+                     const RwFileField* fd = &ds.t.fields[td->first_field + k];
+                     const RwFileType* ft = rw_get_type(&ds.t, fd->type_idx);
+                     uint64_t fsz = ft ? (uint64_t)ft->sz : 8;
+                     dap_emit_var_entry(&ds, &body, &emitted,
+                                        fd->name_str ? rw_tstr(&ds.t, fd->name_str) : "?",
+                                        vn.addr + fd->offset, fsz, fd->type_idx);
+                  }
+               } else if (td && td->kind == RW_TY_ARRAY && td->elem_type) {
+                  const RwFileType* et = rw_get_type(&ds.t, td->elem_type);
+                  uint64_t esz = et ? (uint64_t)et->sz : 1;
+                  uint32_t cnt = (esz > 0) ? (uint32_t)(vn.sz / esz) : 0;
+                  uint32_t lim = cnt < 32 ? cnt : 32;
+                  for (k = 0; k < lim; k++) {
+                     char idxnm[24];
+                     snprintf(idxnm, sizeof(idxnm), "[%u]", k);
+                     dap_emit_var_entry(&ds, &body, &emitted, idxnm,
+                                        vn.addr + (uint64_t)k * esz, esz, td->elem_type);
+                  }
+               } else if (td) {
+                  dap_emit_var_entry(&ds, &body, &emitted, "*", vn.addr, vn.sz, vn.type_idx);
+               }
+            }
+         } else if (ds.loaded && (vref == 1 || (vref >= DAP_SCOPE_BASE && ((vref - DAP_SCOPE_BASE) % 4) == 0))) {
+            uint32_t fidx = (vref >= DAP_SCOPE_BASE) ? (uint32_t)((vref - DAP_SCOPE_BASE) / 4) : 0;
+            uint32_t nf = rw_build_frames(&ds.t);
+            const RwFrame* fr = (nf > 0 && fidx < nf) ? &ds.t.frames[fidx] : NULL;
+            uint64_t cur_ip = fr ? fr->ip : ds.t.hdr.stop_ia;
+            uint64_t cur_sp = fr ? fr->sp : ds.t.hdr.stop_gpr[4];
             const char* seen[128];
             uint32_t n_seen = 0, i, j, emitted = 0;
 
-            /* Pass 1: in-scope locals at current rewound (ip, sp) */
+            /* Pass 1: in-scope locals for selected frame (ip, sp) */
             for (i = 0; i < ds.t.hdr.n_vars && n_seen < 64; i++) {
                const RwFileVar* v = &ds.t.vars[i];
                const char* nm = rw_tstr(&ds.t, v->name_str);
@@ -792,7 +895,6 @@ int rw_run_dap ( const char* initial_trace_path )
                   const RwFileVar* best = v;
                   uint64_t bspan = v->ip_hi - v->ip_lo;
                   uint64_t va;
-                  char vbuf[256];
                   for (j = i + 1; j < ds.t.hdr.n_vars; j++) {
                      const RwFileVar* w = &ds.t.vars[j];
                      if ((w->flags & 1U) && cur_ip >= w->ip_lo && cur_ip <= w->ip_hi
@@ -802,48 +904,37 @@ int rw_run_dap ( const char* initial_trace_path )
                      }
                   }
                   va = (uint64_t)((int64_t)cur_sp + best->sp_off);
-                  rw_fmt_typed_val(&ds.t, vbuf, sizeof(vbuf), va, best->sz, best->type_idx, 0);
-                  if (emitted++) jb_raw(&body, ",");
-                  jb_raw(&body, "{\"name\":");
-                  jb_str(&body, nm);
-                  jb_raw(&body, ",\"value\":");
-                  jb_str(&body, vbuf);
-                  jb_printf(&body, ",\"memoryReference\":\"0x%" PRIx64 "\",\"variablesReference\":0}", va);
+                  dap_emit_var_entry(&ds, &body, &emitted, nm, va, best->sz, best->type_idx);
                }
             }
             /* Pass 2: globals */
             for (i = 0; i < ds.t.hdr.n_vars && emitted < 128; i++) {
                const RwFileVar* v = &ds.t.vars[i];
                const char* nm = rw_tstr(&ds.t, v->name_str);
-               char vbuf[256];
                if ((v->flags & 1U) || !nm[0]) continue;
-               rw_fmt_typed_val(&ds.t, vbuf, sizeof(vbuf), v->addr, v->sz, v->type_idx, 0);
-               if (emitted++) jb_raw(&body, ",");
-               jb_raw(&body, "{\"name\":");
-               jb_str(&body, nm);
-               jb_raw(&body, ",\"value\":");
-               jb_str(&body, vbuf);
-               jb_printf(&body, ",\"memoryReference\":\"0x%" PRIx64 "\",\"variablesReference\":0}", v->addr);
+               dap_emit_var_entry(&ds, &body, &emitted, nm, v->addr, v->sz, v->type_idx);
             }
-         } else if (ds.loaded && vref == 2) {
-            const RwFileExec* er = rw_get_exec(&ds.t, ds.t.cur_view_exec);
+         } else if (ds.loaded && (vref == 2 || (vref >= DAP_SCOPE_BASE && ((vref - DAP_SCOPE_BASE) % 4) == 1))) {
+            uint32_t fidx = (vref >= DAP_SCOPE_BASE) ? (uint32_t)((vref - DAP_SCOPE_BASE) / 4) : 0;
+            uint32_t nf = rw_build_frames(&ds.t);
+            const RwFrame* fr = (nf > 0 && fidx < nf) ? &ds.t.frames[fidx] : NULL;
             uint32_t r;
             jb_printf(&body, "{\"name\":\"IA\",\"value\":\"0x%016" PRIx64 "\",\"variablesReference\":0}",
-                      er ? er->ip : ds.t.hdr.stop_ia);
+                      fr ? fr->ip : ds.t.hdr.stop_ia);
             for (r = 0; r < 16; r++) {
-               uint64_t rv = (r == 4 && er) ? er->sp
-                           : (r == 7 && er) ? er->lr
+               uint64_t rv = (r == 4 && fr) ? fr->sp
+                           : (r == 7 && fr) ? fr->lr
                            : rw_get_active_gpr(&ds.t, r);
                jb_printf(&body, ",{\"name\":\"r%u\",\"value\":\"0x%016" PRIx64 "\",\"variablesReference\":0}",
                          r, rv);
             }
-         } else if (ds.loaded && vref == 3) {
+         } else if (ds.loaded && (vref == 3 || (vref >= DAP_SCOPE_BASE && ((vref - DAP_SCOPE_BASE) % 4) == 2))) {
             jb_printf(&body,
                "{\"name\":\"exec_seq\",\"value\":\"%" PRIu64 " / %" PRIu64 "\",\"variablesReference\":0},"
                "{\"name\":\"mem_store_seq\",\"value\":\"%" PRIu64 " / %" PRIu64 "\",\"variablesReference\":0},"
                "{\"name\":\"fatalsig\",\"value\":\"%u\",\"variablesReference\":0},"
                "{\"name\":\"heap_allocs\",\"value\":\"%" PRIu64 "\",\"variablesReference\":0},"
-               "{\"name\":\"syscalls\",\"value\":\"%" PRIu64 "\",\"variablesReference\":0}",
+               "{\"name\":\"events\",\"value\":\"%" PRIu64 "\",\"variablesReference\":0}",
                ds.t.cur_view_exec, ds.t.hdr.g_exec_seq,
                ds.t.mem_store_seq, ds.t.hdr.g_store_seq,
                ds.t.hdr.fatalsig, ds.t.hdr.g_heap_seq, ds.t.hdr.g_sys_seq);
@@ -900,29 +991,40 @@ int rw_run_dap ( const char* initial_trace_path )
          }
       } else if (strcmp(cmd, "evaluate") == 0) {
          char expr[256] = "", ctx[32] = "";
+         int64_t fid = 1;
          JBuf body;
          if (args) {
             (void)json_get_str(args, "expression", expr, sizeof(expr));
             (void)json_get_str(args, "context", ctx, sizeof(ctx));
+            (void)json_get_int(args, "frameId", &fid);
          }
          jb_init(&body);
          if (ds.loaded && expr[0]) {
+            uint32_t nf = rw_build_frames(&ds.t);
+            uint32_t fidx = (fid >= 1 && (uint32_t)fid <= nf) ? (uint32_t)(fid - 1) : 0;
+            const RwFrame* fr = (nf > 0 && fidx < nf) ? &ds.t.frames[fidx] : NULL;
+            uint64_t cur_ip = fr ? fr->ip : ds.t.hdr.stop_ia;
+            uint64_t cur_sp = fr ? fr->sp : ds.t.hdr.stop_gpr[4];
             RwEvalRes res;
             const char* endp = NULL;
-            bool is_cexpr = rw_eval_cexpr(&ds.t, expr, &endp, &res, NULL, 0);
+            bool is_cexpr = rw_eval_cexpr_at(&ds.t, expr, &endp, cur_ip, cur_sp, &res, NULL, 0);
             if (is_cexpr && endp) {
                while (*endp == ' ' || *endp == '\t') endp++;
                if (*endp != '\0') is_cexpr = false;
             }
             if (is_cexpr && strcmp(ctx, "repl") != 0) {
                char vbuf[320];
+               uint32_t child_ref = 0;
                if (res.is_addr_of)
                   snprintf(vbuf, sizeof(vbuf), "0x%" PRIx64, res.addr);
-               else
+               else {
                   rw_fmt_typed_val(&ds.t, vbuf, sizeof(vbuf), res.addr, res.sz, res.type_idx, 0);
+                  child_ref = dap_alloc_vref(&ds, res.addr, res.sz, res.type_idx);
+               }
                jb_raw(&body, "{\"result\":");
                jb_str(&body, vbuf);
-               jb_printf(&body, ",\"memoryReference\":\"0x%" PRIx64 "\",\"variablesReference\":0}", res.addr);
+               jb_printf(&body, ",\"memoryReference\":\"0x%" PRIx64 "\",\"variablesReference\":%u}",
+                         res.addr, child_ref);
             } else {
                char* out;
                char cmdbuf[300];

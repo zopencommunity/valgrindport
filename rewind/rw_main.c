@@ -54,6 +54,7 @@ typedef Int    rw_i32;
 typedef ULong  rw_u64;
 typedef Long   rw_i64;
 #include "rw_format.h"
+#include "rewind.h"
 
 /*--------------------------------------------------------------------*/
 /*--- Data structures: execution trace & reversible store undo log ---*/
@@ -169,6 +170,8 @@ static ULong        clo_stop_at_target  = 1; /* 0 = stop on every hit; N = stop 
 static ULong        rw_stop_at_hits     = 0;
 static const HChar* clo_record_from     = NULL;
 static const HChar* clo_save_file       = NULL;
+static Int          clo_snapshot_sig    = 0;
+static UInt         rw_snap_count       = 0;
 
 #define MAX_WATCHES 16
 typedef struct { Addr addr; SizeT sz; const HChar* sym; } WatchSpec;
@@ -615,12 +618,18 @@ static void rw_on_zos_event ( ThreadId tid, UInt kind, const HChar* name,
    rw_record_event(tid, kind, name, arg0, arg1, ret_val, err_no, detail, 0);
 }
 
+static void rw_take_live_snapshot ( ThreadId tid, const HChar* path_override,
+                                    const HChar* reason );
+
 static void rw_on_signal ( ThreadId tid, Int sigNo, Bool alt_stack )
 {
    const HChar* sn = VG_(signame)(sigNo);
    rw_record_event(tid, RW_EV_SIGNAL, sn ? sn : "SIG",
                    (ULong)(UInt)sigNo, alt_stack ? 1ULL : 0ULL, 0, 0,
                    "delivered", 0);
+   if (clo_snapshot_sig > 0 && sigNo == clo_snapshot_sig) {
+      rw_take_live_snapshot(tid, NULL, sn ? sn : "snapshot-signal");
+   }
 }
 
 static void rw_post_mem_write ( CorePart part, ThreadId tid, Addr a, SizeT len )
@@ -1547,7 +1556,8 @@ static void rw_cmd_who ( Addr addr, SizeT sz, UInt limit )
                 g_store_seq - lo);
 }
 
-static void rw_cmd_rwatch ( Addr addr, SizeT sz )
+static void rw_cmd_rwatch_cond ( Addr addr, SizeT sz, Bool has_cond,
+                                 Bool cond_eq, ULong cond_val )
 {
    ULong s, lo = min_store_seq();
    last_watch_a  = addr;
@@ -1555,6 +1565,11 @@ static void rw_cmd_rwatch ( Addr addr, SizeT sz )
    for (s = mem_store_seq; s > lo; s--) {
       const StoreRec* sr = get_store(s);
       if (sr && ranges_overlap(sr->addr, sr->sz, addr, sz)) {
+         if (has_cond) {
+            Bool matched = cond_eq ? (sr->new_val == cond_val)
+                                   : (sr->new_val != cond_val);
+            if (!matched) continue;
+         }
          rw_sync_memory_to(sr->store_seq - 1);
          if (sr->exec_seq >= min_exec_seq() && sr->exec_seq <= g_exec_seq)
             cur_view_exec = sr->exec_seq;
@@ -1566,10 +1581,11 @@ static void rw_cmd_rwatch ( Addr addr, SizeT sz )
          return;
       }
    }
-   VG_(umsg)("No earlier write to 0x%lx (%lluB) in undo log.\n", addr, (ULong)sz);
+   VG_(umsg)("No earlier matching write to 0x%lx (%lluB) in undo log.\n", addr, (ULong)sz);
 }
 
-static void rw_cmd_fwatch ( Addr addr, SizeT sz )
+static void rw_cmd_fwatch_cond ( Addr addr, SizeT sz, Bool has_cond,
+                                 Bool cond_eq, ULong cond_val )
 {
    ULong s;
    last_watch_a  = addr;
@@ -1577,6 +1593,11 @@ static void rw_cmd_fwatch ( Addr addr, SizeT sz )
    for (s = mem_store_seq + 1; s <= g_store_seq; s++) {
       const StoreRec* sr = get_store(s);
       if (sr && ranges_overlap(sr->addr, sr->sz, addr, sz)) {
+         if (has_cond) {
+            Bool matched = cond_eq ? (sr->new_val == cond_val)
+                                   : (sr->new_val != cond_val);
+            if (!matched) continue;
+         }
          rw_sync_memory_to(sr->store_seq);
          if (sr->exec_seq >= min_exec_seq() && sr->exec_seq <= g_exec_seq)
             cur_view_exec = sr->exec_seq;
@@ -1588,7 +1609,7 @@ static void rw_cmd_fwatch ( Addr addr, SizeT sz )
          return;
       }
    }
-   VG_(umsg)("No later write to 0x%lx (%lluB) in undo log.\n", addr, (ULong)sz);
+   VG_(umsg)("No later matching write to 0x%lx (%lluB) in undo log.\n", addr, (ULong)sz);
 }
 
 static void rw_cmd_find ( ULong needle )
@@ -2511,6 +2532,106 @@ static void rw_cmd_events ( ULong count, UInt filter_kind )
       rw_print_sys_rec(shown[k]);
 }
 
+static void rw_cmd_rev_event ( UInt filter_kind, const HChar* pat )
+{
+   ULong lo, s;
+   Bool want_err = (pat && (VG_(strcmp)(pat, "err") == 0 || VG_(strcmp)(pat, "error") == 0));
+   ULong want_addr = 0;
+   Bool has_addr = False;
+
+   if (!sys_ring || g_sys_seq == 0) {
+      VG_(umsg)("No timeline events recorded.\n");
+      return;
+   }
+   if (filter_kind == RW_EV_LOCK && pat && pat[0] == '0' && (pat[1] == 'x' || pat[1] == 'X')) {
+      const HChar* q = pat + 2;
+      while (*q) {
+         if (*q >= '0' && *q <= '9')      { want_addr = (want_addr << 4) | (ULong)(*q - '0'); has_addr = True; }
+         else if (*q >= 'a' && *q <= 'f') { want_addr = (want_addr << 4) | (ULong)(*q - 'a' + 10); has_addr = True; }
+         else if (*q >= 'A' && *q <= 'F') { want_addr = (want_addr << 4) | (ULong)(*q - 'A' + 10); has_addr = True; }
+         else break;
+         q++;
+      }
+   }
+
+   lo = (g_sys_seq > sys_cap) ? (g_sys_seq - sys_cap) : 0;
+   for (s = g_sys_seq; s > lo; s--) {
+      const SysRec* sy = &sys_ring[(s - 1) % sys_cap];
+      if (sy->exec_seq >= cur_view_exec) continue;
+      if (filter_kind && sy->kind != filter_kind) continue;
+      if (want_err) {
+         if (sy->err_no == 0 && sy->ret_val >= 0) continue;
+      } else if (has_addr) {
+         if (sy->arg0 != want_addr) continue;
+      } else if (pat && pat[0]) {
+         if (!VG_(strstr)(sy->name, pat) && !VG_(strstr)(sy->detail, pat)) continue;
+      }
+      rw_goto_exec(sy->exec_seq);
+      VG_(umsg)("Rewound to event:\n");
+      rw_print_sys_rec(sy);
+      {
+         const ExecRec* er = get_exec(cur_view_exec);
+         if (er) {
+            rw_print_loc(cur_view_exec, er);
+            rw_print_source_lines(er->ip, 1);
+         }
+      }
+      return;
+   }
+   VG_(umsg)("No earlier matching event before seq=%llu.\n", cur_view_exec);
+}
+
+static void rw_cmd_rheap ( Addr a, Bool want_free )
+{
+   const HeapRec* hr = rw_find_heap_rec(a);
+   if (!hr && a) {
+      ULong pv = 0;
+      if (read_mem_val(a, 8, &pv) && pv >= 0x1000UL)
+         hr = rw_find_heap_rec((Addr)pv);
+   }
+   if (!hr) {
+      VG_(umsg)("%s: address 0x%lx is not inside (nor pointing to) any recorded heap block.\n",
+                want_free ? "rfree" : "ralloc", a);
+      return;
+   }
+   if (want_free && !hr->freed) {
+      VG_(umsg)("rfree: heap block 0x%lx (%lluB) was never freed (still LIVE).\n",
+                hr->ptr, (ULong)hr->sz);
+      return;
+   }
+   {
+      ULong target = want_free ? hr->free_seq : hr->alloc_seq;
+      const ExecRec* er;
+      rw_goto_exec(target);
+      VG_(umsg)("Jumped to heap %s (seq=%llu):\n",
+                want_free ? "FREE" : "ALLOC", cur_view_exec);
+      (void)rw_print_heap_info(hr->ptr, True);
+      er = get_exec(cur_view_exec);
+      if (er) rw_print_loc(cur_view_exec, er);
+   }
+}
+
+static void rw_expand_path ( const HChar* tmpl, HChar* out, SizeT cap )
+{
+   SizeT oi = 0;
+   const HChar* p = tmpl;
+   if (!out || cap == 0) return;
+   if (!p) { out[0] = '\0'; return; }
+   while (*p && oi + 1 < cap) {
+      if (p[0] == '%' && p[1] == 'p') {
+         oi += (SizeT)VG_(snprintf)(out + oi, cap - oi, "%d", VG_(getpid)());
+         p += 2;
+      } else if (p[0] == '%' && p[1] == '%') {
+         out[oi++] = '%';
+         p += 2;
+      } else {
+         out[oi++] = *p++;
+      }
+   }
+   if (oi >= cap) oi = cap - 1;
+   out[oi] = '\0';
+}
+
 /*--------------------------------------------------------------------*/
 /*--- Persistent .rw trace writer (--save=<file> / save <file>)    ---*/
 /*--------------------------------------------------------------------*/
@@ -3057,37 +3178,41 @@ static void rw_save_trace ( const HChar* path )
    hdr.n_mem        = n_mems;
    hdr.n_src        = n_src;
 
-   sr = VG_(open)(path, VKI_O_WRONLY | VKI_O_CREAT | VKI_O_TRUNC, 0644);
-   if (sr_isError(sr)) {
-      VG_(umsg)("Rewind: failed to open '%s' for writing.\n", path);
-      ok = False;
-   } else {
-      fd = (Int)sr_Res(sr);
-      ok = rw_write_all(fd, &hdr, sizeof(hdr));
-      if (ok && st.used)   ok = rw_write_all(fd, st.buf,   st.used);
-      if (ok && n_ips)     ok = rw_write_all(fd, syms,     (SizeT)n_ips * sizeof(RwFileSym));
-      if (ok && n_fvars)   ok = rw_write_all(fd, fvars,    (SizeT)n_fvars * sizeof(RwFileVar));
-      if (ok && n_ftypes)  ok = rw_write_all(fd, ftypes,   (SizeT)n_ftypes * sizeof(RwFileType));
-      if (ok && n_ffields) ok = rw_write_all(fd, ffields,  (SizeT)n_ffields * sizeof(RwFileField));
-      if (ok && n_e)       ok = rw_write_all(fd, fexec,    (SizeT)n_e * sizeof(RwFileExec));
-      if (ok && n_s)       ok = rw_write_all(fd, fstore,   (SizeT)n_s * sizeof(RwFileStore));
-      if (ok && n_r)       ok = rw_write_all(fd, freg,     (SizeT)n_r * sizeof(RwFileReg));
-      if (ok && n_h)       ok = rw_write_all(fd, fheap,    (SizeT)n_h * sizeof(RwFileHeap));
-      if (ok && n_y)       ok = rw_write_all(fd, fsys,     (SizeT)n_y * sizeof(RwFileSys));
-      if (ok && n_mems)    ok = rw_write_all(fd, fmem,     (SizeT)n_mems * sizeof(RwFileMemChunk));
-      for (i = 0; ok && i < n_src; i++) {
-         RwFileSrc sh;
-         sh.path_str = sblobs[i].path_str;
-         sh.len      = sblobs[i].len;
-         ok = rw_write_all(fd, &sh, sizeof(sh))
-              && rw_write_all(fd, sblobs[i].data, sblobs[i].len);
-      }
-      VG_(close)(fd);
-      if (ok) {
-         VG_(umsg)("Rewind: saved trace '%s' (%llu insns, %llu stores, %u syms, %u vars, %u types, %u mem64, %u src)\n",
-                   path, n_e, n_s, n_ips, n_fvars, n_ftypes, n_mems, n_src);
+   {
+      HChar xpath[512];
+      rw_expand_path(path, xpath, sizeof(xpath));
+      sr = VG_(open)(xpath, VKI_O_WRONLY | VKI_O_CREAT | VKI_O_TRUNC, 0644);
+      if (sr_isError(sr)) {
+         VG_(umsg)("Rewind: failed to open '%s' for writing.\n", xpath);
+         ok = False;
       } else {
-         VG_(umsg)("Rewind: I/O error writing trace '%s'.\n", path);
+         fd = (Int)sr_Res(sr);
+         ok = rw_write_all(fd, &hdr, sizeof(hdr));
+         if (ok && st.used)   ok = rw_write_all(fd, st.buf,   st.used);
+         if (ok && n_ips)     ok = rw_write_all(fd, syms,     (SizeT)n_ips * sizeof(RwFileSym));
+         if (ok && n_fvars)   ok = rw_write_all(fd, fvars,    (SizeT)n_fvars * sizeof(RwFileVar));
+         if (ok && n_ftypes)  ok = rw_write_all(fd, ftypes,   (SizeT)n_ftypes * sizeof(RwFileType));
+         if (ok && n_ffields) ok = rw_write_all(fd, ffields,  (SizeT)n_ffields * sizeof(RwFileField));
+         if (ok && n_e)       ok = rw_write_all(fd, fexec,    (SizeT)n_e * sizeof(RwFileExec));
+         if (ok && n_s)       ok = rw_write_all(fd, fstore,   (SizeT)n_s * sizeof(RwFileStore));
+         if (ok && n_r)       ok = rw_write_all(fd, freg,     (SizeT)n_r * sizeof(RwFileReg));
+         if (ok && n_h)       ok = rw_write_all(fd, fheap,    (SizeT)n_h * sizeof(RwFileHeap));
+         if (ok && n_y)       ok = rw_write_all(fd, fsys,     (SizeT)n_y * sizeof(RwFileSys));
+         if (ok && n_mems)    ok = rw_write_all(fd, fmem,     (SizeT)n_mems * sizeof(RwFileMemChunk));
+         for (i = 0; ok && i < n_src; i++) {
+            RwFileSrc sh;
+            sh.path_str = sblobs[i].path_str;
+            sh.len      = sblobs[i].len;
+            ok = rw_write_all(fd, &sh, sizeof(sh))
+                 && rw_write_all(fd, sblobs[i].data, sblobs[i].len);
+         }
+         VG_(close)(fd);
+         if (ok) {
+            VG_(umsg)("Rewind: saved trace '%s' (%llu insns, %llu stores, %u syms, %u vars, %u types, %u mem64, %u src)\n",
+                      xpath, n_e, n_s, n_ips, n_fvars, n_ftypes, n_mems, n_src);
+         } else {
+            VG_(umsg)("Rewind: I/O error writing trace '%s'.\n", xpath);
+         }
       }
    }
 
@@ -3486,18 +3611,22 @@ static Bool rw_exec_cmd ( const HChar* line )
                 "  bl [N] / fl [N]     rewind / advance N source lines\n"
                 "  rn [N]              reverse-next: rewind N source lines over calls\n"
                 "  rfin                reverse-finish: rewind to caller before current function\n"
-                "  rw [expr [sz]]      reverse watchpoint (rewind before prev write)\n"
-                "  fw [expr [sz]]      forward watchpoint (replay through next write)\n"
+                "  rw [expr [==|!= V]] reverse watchpoint (optional value condition)\n"
+                "  fw [expr [==|!= V]] forward watchpoint (optional value condition)\n"
                 "  who [expr [sz]]     list all recorded writes to expr or [addr, addr+sz)\n"
                 "  find <val>          find & rewind before store that wrote <val>\n"
                 "  blame <expr|val>    multi-hop data-flow & heap blame chain\n"
                 "  heap [addr|$reg]    show heap block alloc/free history (or recent)\n"
+                "  ralloc|rfree <expr> jump directly to heap block's malloc() or free()\n"
                 "  calls [N]           recent function calls with XPLINK args r1..r3\n"
                 "  gf|goto-fn <pat>    rewind to previous call matching <pat>\n"
                 "  events [N]          unified syscall, lock, and signal timeline\n"
                 "  syscalls [N]        recent native syscalls (args, ret, errno, path)\n"
                 "  locks [N]           recent pthread mutex/cond/rwlock/thread events\n"
                 "  signals [N]         recent delivered and fatal signals\n"
+                "  rsys [pat|err]      rewind to prev matching or failing syscall\n"
+                "  rlock [addr|pat]    rewind to prev pthread lock/sync event\n"
+                "  rsig [pat]          rewind to prev delivered signal\n"
                 "  threads             summarize all recorded threads\n"
                 "  thread <tid>        jump to thread <tid>'s nearest execution event\n"
                 "  mark|jump <name>    save / jump to a named bookmark (marks lists all)\n"
@@ -3599,6 +3728,24 @@ static Bool rw_exec_cmd ( const HChar* line )
    } else if (VG_(strcmp)(cmd, "signals") == 0) {
       ULong n = *p ? parse_val(p, NULL) : 24;
       rw_cmd_events(n, RW_EV_SIGNAL);
+   } else if (VG_(strcmp)(cmd, "rsys") == 0 || VG_(strcmp)(cmd, "rlock") == 0
+              || VG_(strcmp)(cmd, "rsig") == 0) {
+      UInt fk = (VG_(strcmp)(cmd, "rsys") == 0) ? RW_EV_SYSCALL
+              : (VG_(strcmp)(cmd, "rlock") == 0) ? RW_EV_LOCK : RW_EV_SIGNAL;
+      HChar pat[128];
+      UInt pi = 0;
+      while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n'
+             && pi < sizeof(pat) - 1)
+         pat[pi++] = *p++;
+      pat[pi] = '\0';
+      rw_cmd_rev_event(fk, pat);
+   } else if (VG_(strcmp)(cmd, "ralloc") == 0 || VG_(strcmp)(cmd, "rfree") == 0) {
+      Bool want_free = (VG_(strcmp)(cmd, "rfree") == 0);
+      Bool ok = True;
+      SizeT ssz = 0;
+      Addr a = *p ? (Addr)parse_expr_checked(p, NULL, &ok, &ssz) : last_watch_a;
+      if (!ok || !a) VG_(umsg)("%s: invalid variable/address '%s'\n", cmd, p);
+      else           rw_cmd_rheap(a, want_free);
    } else if (VG_(strcmp)(cmd, "save") == 0) {
       HChar fpath[256];
       UInt fi = 0;
@@ -3636,29 +3783,36 @@ static Bool rw_exec_cmd ( const HChar* line )
                    : (ssz ? ssz : (*p ? 16 : last_watch_sz));
          rw_cmd_x(a, n);
       }
-   } else if (VG_(strcmp)(cmd, "rw") == 0) {
+   } else if (VG_(strcmp)(cmd, "rw") == 0 || VG_(strcmp)(cmd, "fw") == 0) {
+      Bool is_fwd = (VG_(strcmp)(cmd, "fw") == 0);
       const HChar* q = NULL;
-      Bool ok = True;
-      SizeT ssz = 0;
+      Bool ok = True, has_cond = False, cond_eq = True;
+      ULong cond_val = 0;
+      SizeT ssz = 0, sz;
       Addr a = *p ? (Addr)parse_expr_checked(p, &q, &ok, &ssz) : last_watch_a;
       if (!ok) {
-         VG_(umsg)("rw: invalid variable/address/register '%s'\n", p);
+         VG_(umsg)("%s: invalid variable/address/register '%s'\n", cmd, p);
       } else {
-         SizeT sz = (q && *skip_ws(q)) ? (SizeT)parse_val(q, NULL)
-                    : (ssz ? ssz : last_watch_sz);
-         rw_cmd_rwatch(a, sz ? sz : 8);
-      }
-   } else if (VG_(strcmp)(cmd, "fw") == 0) {
-      const HChar* q = NULL;
-      Bool ok = True;
-      SizeT ssz = 0;
-      Addr a = *p ? (Addr)parse_expr_checked(p, &q, &ok, &ssz) : last_watch_a;
-      if (!ok) {
-         VG_(umsg)("fw: invalid variable/address/register '%s'\n", p);
-      } else {
-         SizeT sz = (q && *skip_ws(q)) ? (SizeT)parse_val(q, NULL)
-                    : (ssz ? ssz : last_watch_sz);
-         rw_cmd_fwatch(a, sz ? sz : 8);
+         const HChar* r = q ? skip_ws(q) : "";
+         sz = ssz ? ssz : last_watch_sz;
+         if (*r && !(r[0] == '=' && r[1] == '=') && !(r[0] == '!' && r[1] == '=')) {
+            Bool sz_ok = False;
+            const HChar* r2 = NULL;
+            ULong parsed_sz = parse_val_checked(r, &r2, &sz_ok);
+            if (sz_ok && parsed_sz > 0) { sz = (SizeT)parsed_sz; r = r2 ? skip_ws(r2) : ""; }
+         }
+         if ((r[0] == '=' && r[1] == '=') || (r[0] == '!' && r[1] == '=')) {
+            Bool cok = False;
+            cond_eq  = (r[0] == '=');
+            cond_val = parse_val_checked(r + 2, NULL, &cok);
+            if (!cok) {
+               VG_(umsg)("%s: invalid condition value '%s'\n", cmd, r);
+               return True;
+            }
+            has_cond = True;
+         }
+         if (is_fwd) rw_cmd_fwatch_cond(a, sz ? sz : 8, has_cond, cond_eq, cond_val);
+         else        rw_cmd_rwatch_cond(a, sz ? sz : 8, has_cond, cond_eq, cond_val);
       }
    } else if (VG_(strcmp)(cmd, "who") == 0) {
       const HChar* q = NULL;
@@ -3808,6 +3962,122 @@ static void rw_ensure_debuginfo_loaded ( void )
       ULong lo = (g_exec_seq > exec_cap) ? (g_exec_seq - exec_cap) : 0;
       (void)VG_(get_filename_linenum)(ep, exec_ring[lo % exec_cap].ip,
                                       &sfn, &sdir, &ln);
+   }
+}
+
+static void rw_take_live_snapshot ( ThreadId tid, const HChar* path_override,
+                                    const HChar* reason )
+{
+   Bool prev_rec    = rw_recording;
+   ULong prev_view  = cur_view_exec;
+   ULong prev_mseq  = mem_store_seq;
+   const HChar* prev_reason = rw_last_reason;
+   HChar pbuf[512];
+
+   rw_recording = False;
+   rw_invalidate_page_cache();
+   rw_ensure_debuginfo_loaded();
+   rw_refresh_dwarf_cache();
+   cur_view_exec = g_exec_seq;
+   mem_store_seq = g_store_seq;
+   if (tid >= 1 && tid < VG_N_THREADS) {
+      stop_regs     = VG_(threads)[tid].arch.vex;
+      stop_regs_tid = tid;
+      has_stop_regs = True;
+   }
+   rw_last_reason = reason ? reason : "snapshot";
+   rw_snap_count++;
+   if (path_override && path_override[0]) {
+      VG_(snprintf)(pbuf, sizeof(pbuf), "%s", path_override);
+   } else if (clo_save_file && clo_save_file[0]) {
+      VG_(snprintf)(pbuf, sizeof(pbuf), "%s.snap%u.rw", clo_save_file, rw_snap_count);
+   } else {
+      VG_(snprintf)(pbuf, sizeof(pbuf), "rewind.%%p.snap%u.rw", rw_snap_count);
+   }
+   rw_save_trace(pbuf);
+
+   rw_last_reason = prev_reason;
+   cur_view_exec  = prev_view;
+   mem_store_seq  = prev_mseq;
+   rw_recording   = prev_rec;
+}
+
+static Bool rw_handle_client_request ( ThreadId tid, UWord* arg, UWord* ret )
+{
+   switch ((UInt)arg[0]) {
+      case VG_USERREQ__REWIND_START:
+         rw_recording = True;
+         *ret = 1;
+         return True;
+      case VG_USERREQ__REWIND_STOP:
+         rw_recording = False;
+         *ret = 1;
+         return True;
+      case VG_USERREQ__REWIND_SAVE: {
+         const HChar* u_path = (const HChar*)arg[1];
+         HChar kpath[256];
+         UInt k = 0;
+         kpath[0] = '\0';
+         if (u_path) {
+            while (k + 1 < sizeof(kpath) && VG_(zos_readable)((Addr)(u_path + k), 1)) {
+               HChar c = u_path[k];
+               if (c == '\0') break;
+               kpath[k++] = c;
+            }
+            kpath[k] = '\0';
+         }
+         rw_take_live_snapshot(tid, kpath[0] ? kpath : NULL, "VALGRIND_REWIND_SAVE");
+         *ret = 1;
+         return True;
+      }
+      case VG_USERREQ__REWIND_MARK: {
+         const HChar* u_name = (const HChar*)arg[1];
+         HChar kname[32];
+         UInt k = 0;
+         kname[0] = '\0';
+         if (u_name) {
+            while (k + 1 < sizeof(kname) && VG_(zos_readable)((Addr)(u_name + k), 1)) {
+               HChar c = u_name[k];
+               if (c == '\0') break;
+               kname[k++] = c;
+            }
+            kname[k] = '\0';
+         }
+         if (kname[0]) {
+            ULong prev_view = cur_view_exec, prev_ms = mem_store_seq;
+            cur_view_exec = g_exec_seq;
+            mem_store_seq = g_store_seq;
+            rw_cmd_mark(kname);
+            cur_view_exec = prev_view;
+            mem_store_seq = prev_ms;
+         }
+         *ret = 1;
+         return True;
+      }
+      default:
+         return False;
+   }
+}
+
+static void rw_atfork_child ( ThreadId tid )
+{
+   UInt i;
+   (void)tid;
+   rw_invalidate_page_cache();
+   g_exec_seq      = 0;
+   g_store_seq     = 0;
+   g_noop_elided   = 0;
+   g_reg_seq       = 0;
+   g_sys_seq       = 0;
+   rw_session_ran  = False;
+   rw_stop_at_done = False;
+   rw_stop_at_hits = 0;
+   rw_snap_count   = 0;
+   cur_view_exec   = 0;
+   mem_store_seq   = 0;
+   for (i = 0; i < VG_N_THREADS; i++) {
+      if (t_exec_seq) t_exec_seq[i] = 0;
+      if (sys_stage) { sys_stage[i].addr = 0; sys_stage[i].len = 0; sys_stage[i].name = NULL; }
    }
 }
 
@@ -4217,7 +4487,7 @@ static IRSB* rw_instrument ( VgCallbackClosure* closure,
 
 static Bool rw_process_cmd_line_option ( const HChar* arg )
 {
-   const HChar* val = NULL;
+   const HChar* optval = NULL;
    Bool fast_mode = False;
    if      VG_BINT_CLO(arg, "--exec-log",        clo_exec_log,  1024, 16777216) {}
    else if VG_BINT_CLO(arg, "--store-log",       clo_store_log, 1024, 33554432) {}
@@ -4237,15 +4507,25 @@ static Bool rw_process_cmd_line_option ( const HChar* arg )
          clo_app_only   = False;
       }
    }
-   else if VG_STR_CLO (arg, "--trace-mode",      val) {
-      if (VG_(strcmp)(val, "insn") == 0)      clo_trace_mode = RW_TRACE_INSN;
-      else if (VG_(strcmp)(val, "bb") == 0)   clo_trace_mode = RW_TRACE_BB;
-      else if (VG_(strcmp)(val, "line") == 0) clo_trace_mode = RW_TRACE_LINE;
+   else if VG_STR_CLO (arg, "--trace-mode",      optval) {
+      if (VG_(strcmp)(optval, "insn") == 0)      clo_trace_mode = RW_TRACE_INSN;
+      else if (VG_(strcmp)(optval, "bb") == 0)   clo_trace_mode = RW_TRACE_BB;
+      else if (VG_(strcmp)(optval, "line") == 0) clo_trace_mode = RW_TRACE_LINE;
       else return False;
    }
    else if VG_BOOL_CLO(arg, "--interactive",     clo_interactive)               {}
    else if VG_STR_CLO (arg, "--commands",        clo_commands)                  {}
    else if VG_STR_CLO (arg, "--save",            clo_save_file)                 {}
+   else if VG_STR_CLO (arg, "--snapshot-sig",    optval) {
+      if (optval) {
+         if (VG_(strcmp)(optval, "USR1") == 0 || VG_(strcmp)(optval, "SIGUSR1") == 0)
+            clo_snapshot_sig = VKI_SIGUSR1;
+         else if (VG_(strcmp)(optval, "USR2") == 0 || VG_(strcmp)(optval, "SIGUSR2") == 0)
+            clo_snapshot_sig = VKI_SIGUSR2;
+         else
+            clo_snapshot_sig = (Int)parse_val(optval, NULL);
+      }
+   }
    else if VG_STR_CLO (arg, "--stop-at",         clo_stop_at) {
       if (clo_stop_at) {
          const HChar* colon = VG_(strchr)(clo_stop_at, ':');
@@ -4262,17 +4542,17 @@ static Bool rw_process_cmd_line_option ( const HChar* arg )
       }
    }
    else if VG_STR_CLO (arg, "--record-from",     clo_record_from)               {}
-   else if VG_STR_CLO (arg, "--watch",           val) {
-      if (clo_n_watches < MAX_WATCHES && val) {
+   else if VG_STR_CLO (arg, "--watch",           optval) {
+      if (clo_n_watches < MAX_WATCHES && optval) {
          const HChar* q = NULL;
          Bool ok = False;
-         if (rw_is_ident_start(*val)) {
+         if (rw_is_ident_start(*optval)) {
             clo_watches[clo_n_watches].addr = 0;
             clo_watches[clo_n_watches].sz   = 0;
-            clo_watches[clo_n_watches].sym  = val;
+            clo_watches[clo_n_watches].sym  = optval;
             clo_n_watches++;
          } else {
-            Addr  a  = (Addr)parse_val_checked(val, &q, &ok);
+            Addr  a  = (Addr)parse_val_checked(optval, &q, &ok);
             SizeT sz;
             if (!ok) return False;
             sz = (q && *q == ':') ? (SizeT)parse_val(q + 1, NULL) : 8;
@@ -4301,7 +4581,8 @@ static void rw_print_usage ( void )
 "    --fast=no|yes             shortcut for --trace-mode=bb --app-only=yes [no]\n"
 "    --app-only=no|yes         skip logging LE/system insns (all stores kept) [no]\n"
 "    --record-from=<func>      defer recording until first entry to <func>\n"
-"    --save=<file.rw>          write self-contained trace for offline valgrind-rewind\n"
+"    --save=<file.rw>          write self-contained trace (%%p expands to PID)\n"
+"    --snapshot-sig=USR1|USR2  dump non-stopping .rw flight snapshot on signal\n"
 "    --dump-last=<N>           source lines to show on crash/stop [16]\n"
 "    --dump-on-exit=no|yes     print rewind summary on normal exit [no]\n"
 "    --dump-on-nonzero=no|yes  print rewind summary on non-zero exit [no]\n"
@@ -4346,6 +4627,7 @@ static void rw_post_clo_init ( void )
    VG_(track_zos_native_post)    (rw_zos_native_post);
    VG_(track_pre_deliver_signal) (rw_on_signal);
    VG_(zos_set_event_cb)         (rw_on_zos_event);
+   VG_(atfork)                   (NULL, NULL, rw_atfork_child);
 }
 
 static void rw_fini ( Int exitcode )
@@ -4382,7 +4664,7 @@ static void rw_fini ( Int exitcode )
 static void rw_pre_clo_init ( void )
 {
    VG_(details_name)            ("Rewind");
-   VG_(details_version)         ("0.8");
+   VG_(details_version)         ("0.9");
    VG_(details_description)     ("a VEX time-travel & reverse-watchpoint debugger for z/OS");
    VG_(details_copyright_author)("Copyright (C) 2026 zopencommunity/valgrindport, GNU GPL'd.");
    VG_(details_bug_reports_to)  (VG_BUGS_TO);
@@ -4392,6 +4674,7 @@ static void rw_pre_clo_init ( void )
                                  rw_instrument,
                                  rw_fini);
    VG_(needs_var_info)          ();
+   VG_(needs_client_requests)   (rw_handle_client_request);
    VG_(needs_command_line_options)(rw_process_cmd_line_option,
                                    rw_print_usage,
                                    rw_print_debug_usage);

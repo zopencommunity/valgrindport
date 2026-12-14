@@ -13,7 +13,16 @@
 
 #define RW_STORE_SYSCALL 0x01U
 #define RW_MAX_MARKS     32
+#define RW_MAX_FRAMES    32
 #define RW_DIFF_MAX      512
+
+typedef struct {
+   uint64_t exec_seq;
+   uint64_t ip;
+   uint64_t sp;
+   uint64_t lr;
+   uint32_t tid;
+} RwFrame;
 
 typedef struct {
    char     name[32];
@@ -58,6 +67,10 @@ typedef struct {
    uint64_t        last_watch_sz;
    Bookmark        marks[RW_MAX_MARKS];
    uint32_t        n_marks;
+   RwFrame         frames[RW_MAX_FRAMES];
+   uint32_t        n_frames;
+   uint32_t        cur_frame;
+   uint64_t        frames_exec_seq;
 } Trace;
 
 /* Output stream for CLI commands (stdout normally; redirected to tmpfile
@@ -82,11 +95,17 @@ void              rw_goto_exec       ( Trace* t, uint64_t seq );
 bool              rw_ranges_overlap  ( uint64_t a1, uint64_t n1, uint64_t a2, uint64_t n2 );
 uint64_t          rw_get_active_gpr  ( const Trace* t, uint32_t r );
 const RwFileVar*  rw_find_var        ( const Trace* t, const char* name );
+const RwFileType* rw_get_type        ( const Trace* t, uint32_t tidx );
+uint32_t          rw_build_frames    ( Trace* t );
+const RwFrame*    rw_active_frame    ( Trace* t );
 bool              rw_resolve_var_at  ( const Trace* t, const char* name,
                                        uint64_t ip, uint64_t sp,
                                        uint64_t* addr_out, uint64_t* sz_out,
                                        uint32_t* type_out, bool* is_local_out );
 bool              rw_eval_cexpr      ( Trace* t, const char* expr, const char** endp,
+                                       RwEvalRes* out, char* err, size_t err_cap );
+bool              rw_eval_cexpr_at   ( Trace* t, const char* expr, const char** endp,
+                                       uint64_t ip, uint64_t sp,
                                        RwEvalRes* out, char* err, size_t err_cap );
 void              rw_fmt_typed_val   ( Trace* t, char* buf, size_t cap,
                                        uint64_t addr, uint64_t sz,

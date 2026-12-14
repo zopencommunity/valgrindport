@@ -22,6 +22,7 @@
 #define RW_EV_SYSCALL 1U
 #define RW_EV_LOCK    2U
 #define RW_EV_SIGNAL  3U
+#define RW_EV_ZOS     4U
 
 /* Uses only fixed-width integer types; callers define RW_U64 and
    rw_u8/u16/u32/i32/u64/i64 before including this header (or standard
@@ -171,9 +172,9 @@ typedef struct {
    rw_u32 name_str;       /* syscall / lock / signal name */
    rw_u32 detail_str;     /* path / extra info (or 0) */
    rw_u32 tid;
-   rw_u32 kind;           /* RW_EV_SYSCALL / RW_EV_LOCK / RW_EV_SIGNAL */
+   rw_u32 kind;           /* RW_EV_SYSCALL / LOCK / SIGNAL / ZOS */
    rw_i32 err_no;         /* errno (0 if success) */
-   rw_u32 _pad;
+   rw_u32 err_rsn;        /* z/OS BPX4 errno2 / JR reason code (0 if none) */
 } RwFileSys;
 
 typedef struct {

@@ -55,6 +55,7 @@ typedef ULong  rw_u64;
 typedef Long   rw_i64;
 #include "rw_format.h"
 #include "rewind.h"
+#include "rw_zos.h"
 
 /*--------------------------------------------------------------------*/
 /*--- Data structures: execution trace & reversible store undo log ---*/
@@ -134,8 +135,9 @@ typedef struct {
    Long   ret_val;
    ULong  first8;
    UInt   tid;
-   UInt   kind;         /* RW_EV_SYSCALL / RW_EV_LOCK / RW_EV_SIGNAL */
+   UInt   kind;         /* RW_EV_SYSCALL / LOCK / SIGNAL / ZOS */
    Int    err_no;
+   UInt   err_rsn;      /* z/OS BPX4 errno2 / JR reason code */
    HChar  name[32];
    HChar  detail[96];
 } SysRec;
@@ -584,7 +586,7 @@ static void rw_pre_mem_write ( CorePart part, ThreadId tid, const HChar* s,
 
 static void rw_record_event ( ThreadId tid, UInt kind, const HChar* name,
                               ULong arg0, ULong arg1, Long ret_val, Int err_no,
-                              const HChar* detail, ULong first8 )
+                              UInt err_rsn, const HChar* detail, ULong first8 )
 {
    SysRec* sy;
    if (!rw_recording || !sys_ring) return;
@@ -601,6 +603,7 @@ static void rw_record_event ( ThreadId tid, UInt kind, const HChar* name,
    sy->tid       = (UInt)tid;
    sy->kind      = kind;
    sy->err_no    = err_no;
+   sy->err_rsn   = err_rsn;
    if (name && name[0])
       VG_(snprintf)(sy->name, sizeof(sy->name), "%s", name);
    else
@@ -613,9 +616,9 @@ static void rw_record_event ( ThreadId tid, UInt kind, const HChar* name,
 
 static void rw_on_zos_event ( ThreadId tid, UInt kind, const HChar* name,
                               ULong arg0, ULong arg1, Long ret_val, Int err_no,
-                              const HChar* detail )
+                              UInt err_rsn, const HChar* detail )
 {
-   rw_record_event(tid, kind, name, arg0, arg1, ret_val, err_no, detail, 0);
+   rw_record_event(tid, kind, name, arg0, arg1, ret_val, err_no, err_rsn, detail, 0);
 }
 
 static void rw_take_live_snapshot ( ThreadId tid, const HChar* path_override,
@@ -625,7 +628,7 @@ static void rw_on_signal ( ThreadId tid, Int sigNo, Bool alt_stack )
 {
    const HChar* sn = VG_(signame)(sigNo);
    rw_record_event(tid, RW_EV_SIGNAL, sn ? sn : "SIG",
-                   (ULong)(UInt)sigNo, alt_stack ? 1ULL : 0ULL, 0, 0,
+                   (ULong)(UInt)sigNo, alt_stack ? 1ULL : 0ULL, 0, 0, 0,
                    "delivered", 0);
    if (clo_snapshot_sig > 0 && sigNo == clo_snapshot_sig) {
       rw_take_live_snapshot(tid, NULL, sn ? sn : "snapshot-signal");
@@ -665,7 +668,7 @@ static void rw_post_mem_write ( CorePart part, ThreadId tid, Addr a, SizeT len )
       }
       if (!merged) {
          rw_record_event(tid, RW_EV_SYSCALL, sname,
-                         (ULong)a, (ULong)len, (Long)len, 0, NULL, f8);
+                         (ULong)a, (ULong)len, (Long)len, 0, 0, NULL, f8);
       }
    }
    while (off < len) {
@@ -2448,8 +2451,9 @@ static void rw_cmd_thread_jump ( UInt tid )
 static void rw_print_sys_rec ( const SysRec* sy )
 {
    const HChar* tag = (sy->kind == RW_EV_LOCK)   ? "LCK"
-                    : (sy->kind == RW_EV_SIGNAL) ? "SIG" : "SYS";
-   HChar extra[160];
+                    : (sy->kind == RW_EV_SIGNAL) ? "SIG"
+                    : (sy->kind == RW_EV_ZOS)    ? "ZOS" : "SYS";
+   HChar extra[256];
    UInt pos = 0;
    extra[0] = '\0';
 
@@ -2460,15 +2464,25 @@ static void rw_print_sys_rec ( const SysRec* sy )
                 sy->detail[0] ? " " : "", sy->detail);
       return;
    }
+   if (sy->kind == RW_EV_ZOS) {
+      VG_(umsg)("  #%llu [seq=%llu store=%llu T%u %s] %s%s%s (arg0=0x%llx arg1=0x%llx)\n",
+                sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag,
+                sy->name, sy->detail[0] ? " " : "", sy->detail,
+                sy->arg0, sy->arg1);
+      return;
+   }
    if (sy->kind == RW_EV_LOCK) {
-      if (sy->err_no)
-         VG_(umsg)("  #%llu [seq=%llu store=%llu T%u %s] %s(0x%llx) ret=%lld errno=%d\n",
+      if (sy->err_no) {
+         const HChar* en = rw_zos_errno_name(sy->err_no);
+         VG_(umsg)("  #%llu [seq=%llu store=%llu T%u %s] %s(0x%llx) ret=%lld errno=%d%s%s%s\n",
                    sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag,
-                   sy->name, sy->arg0, sy->ret_val, sy->err_no);
-      else
+                   sy->name, sy->arg0, sy->ret_val, sy->err_no,
+                   en ? "(" : "", en ? en : "", en ? ")" : "");
+      } else {
          VG_(umsg)("  #%llu [seq=%llu store=%llu T%u %s] %s(0x%llx) ret=%lld\n",
                    sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag,
                    sy->name, sy->arg0, sy->ret_val);
+      }
       return;
    }
 
@@ -2482,8 +2496,24 @@ static void rw_print_sys_rec ( const SysRec* sy )
       pos += (UInt)VG_(snprintf)(extra + pos, sizeof(extra) - pos, " arg0=%llu", sy->arg0);
 
    pos += (UInt)VG_(snprintf)(extra + pos, sizeof(extra) - pos, " ret=%lld", sy->ret_val);
-   if (sy->err_no != 0)
-      pos += (UInt)VG_(snprintf)(extra + pos, sizeof(extra) - pos, " errno=%d", sy->err_no);
+   if (sy->err_no != 0) {
+      const HChar* en = rw_zos_errno_name(sy->err_no);
+      if (en)
+         pos += (UInt)VG_(snprintf)(extra + pos, sizeof(extra) - pos,
+                                    " errno=%d(%s)", sy->err_no, en);
+      else
+         pos += (UInt)VG_(snprintf)(extra + pos, sizeof(extra) - pos,
+                                    " errno=%d", sy->err_no);
+   }
+   if (sy->err_rsn != 0) {
+      const HChar* jrn = rw_zos_jr_name(sy->err_rsn);
+      if (jrn)
+         pos += (UInt)VG_(snprintf)(extra + pos, sizeof(extra) - pos,
+                                    " errno2=0x%08x(%s)", sy->err_rsn, jrn);
+      else
+         pos += (UInt)VG_(snprintf)(extra + pos, sizeof(extra) - pos,
+                                    " errno2=0x%08x", sy->err_rsn);
+   }
 
    if (sy->first8 != 0) {
       UChar raw[8];
@@ -2513,7 +2543,8 @@ static void rw_cmd_events ( ULong count, UInt filter_kind )
    const HChar* label = (filter_kind == RW_EV_SYSCALL) ? "syscalls"
                       : (filter_kind == RW_EV_LOCK)    ? "lock events"
                       : (filter_kind == RW_EV_SIGNAL)  ? "signals"
-                      : "events (syscalls/locks/signals)";
+                      : (filter_kind == RW_EV_ZOS)     ? "z/OS events"
+                      : "events (syscalls/locks/signals/zos)";
 
    if (!sys_ring || g_sys_seq == 0) {
       VG_(umsg)("No %s recorded.\n", label);
@@ -2968,7 +2999,7 @@ static void rw_save_trace ( const HChar* path )
          fsys[i].tid        = sy->tid;
          fsys[i].kind       = sy->kind;
          fsys[i].err_no     = sy->err_no;
-         fsys[i]._pad       = 0;
+         fsys[i].err_rsn    = sy->err_rsn;
       }
    }
 
@@ -3234,6 +3265,250 @@ static void rw_save_trace ( const HChar* path )
 
    /* Restore caller's rewound memory view */
    rw_sync_memory_to(saved_mem_seq);
+}
+
+static void rw_cmd_abend ( void )
+{
+   const HChar* ab = NULL;
+   const HChar* ce = NULL;
+   const HChar* ds = NULL;
+   const ExecRec* er = get_exec(cur_view_exec);
+   Addr ia = er ? er->ip : (has_stop_regs ? (Addr)stop_regs.guest_IA : 0);
+   Addr sp = er ? er->sp : (has_stop_regs ? (Addr)stop_regs.guest_r4 : 0);
+   Addr lr = er ? er->lr : (has_stop_regs ? (Addr)stop_regs.guest_r7 : 0);
+   DiEpoch ep = VG_(current_DiEpoch)();
+   UInt i;
+
+   rw_zos_abend_info((UInt)(rw_last_fatalsig > 0 ? rw_last_fatalsig : 0),
+                     &ab, &ce, &ds);
+   VG_(umsg)("z/OS Abend / LE Condition Analysis:\n");
+   VG_(umsg)("  System Abend : %s   LE Condition: %s\n", ab, ce);
+   VG_(umsg)("  Description  : %s\n", ds);
+   VG_(umsg)("  Signal/Exit  : sig=%d  exit_rc=%lld  tid=T%u  seq=%llu/%llu\n",
+             rw_last_fatalsig, rw_last_exit_rc,
+             er ? er->tid : (UInt)stop_regs_tid, cur_view_exec, g_exec_seq);
+   VG_(umsg)("  Location     : IA=0x%016lx  SP(r4)=0x%016lx  LR(r7)=0x%016lx\n",
+             ia, sp, lr);
+   if (ia)
+      VG_(umsg)("  Instruction  : %s\n", VG_(describe_IP)(ep, ia, NULL));
+   for (i = 0; i < 16; i++) {
+      ULong rv = get_active_gpr(i);
+      if (rv == 0 && (i == 1 || i == 2 || i == 3))
+         continue;
+      if (rv >= 0x1000ULL && (rv & 0xFFFFFFFF00000000ULL) == 0
+          && !VG_(zos_readable)((Addr)rv, 1)) {
+         VG_(umsg)("  Suspect GPR  : r%u=0x%016llx (non-addressable / low-32 or poisoned)\n",
+                   i, rv);
+      }
+   }
+   if (rw_last_fatalsig > 0)
+      rw_auto_blame();
+}
+
+static void rw_cee_emit ( Int fd, const HChar* s )
+{
+   if (fd >= 0) {
+      SizeT n = VG_(strlen)(s);
+      if (n > 0) (void)rw_write_all(fd, s, n);
+   } else {
+      VG_(umsg)("%s", s);
+   }
+}
+
+static void rw_cmd_ceedump ( const HChar* path )
+{
+   Int fd = -1;
+   HChar xpath[512];
+   HChar line[512];
+   const HChar* ab = NULL;
+   const HChar* ce = NULL;
+   const HChar* ds = NULL;
+   const ExecRec* er = get_exec(cur_view_exec);
+   Addr ia = er ? er->ip : (has_stop_regs ? (Addr)stop_regs.guest_IA : 0);
+   Addr sp = er ? er->sp : (has_stop_regs ? (Addr)stop_regs.guest_r4 : 0);
+   Addr lr = er ? er->lr : (has_stop_regs ? (Addr)stop_regs.guest_r7 : 0);
+   ThreadId tid = er ? (ThreadId)er->tid : stop_regs_tid;
+   DiEpoch ep = VG_(current_DiEpoch)();
+   const HChar* fn = NULL;
+   const HChar* sfn = NULL;
+   const HChar* sdir = NULL;
+   UInt sln = 0;
+   UInt i;
+
+   if (path && path[0]) {
+      SysRes sr;
+      rw_expand_path(path, xpath, sizeof(xpath));
+      sr = VG_(open)(xpath, VKI_O_WRONLY | VKI_O_CREAT | VKI_O_TRUNC, 0644);
+      if (sr_isError(sr)) {
+         VG_(umsg)("ceedump: failed to open '%s' for writing.\n", xpath);
+         return;
+      }
+      fd = (Int)sr_Res(sr);
+   }
+
+   rw_zos_abend_info((UInt)(rw_last_fatalsig > 0 ? rw_last_fatalsig : 0),
+                     &ab, &ce, &ds);
+   if (ia) {
+      (void)VG_(get_fnname)(ep, ia, &fn);
+      (void)VG_(get_filename_linenum)(ep, ia, &sfn, &sdir, &sln);
+   }
+
+   VG_(snprintf)(line, sizeof(line),
+      "CEE3DMP V2 R5.0: Rewind Time-Travel CEEDUMP (seq=%llu/%llu, store=%llu/%llu)\n"
+      "Information for enclave %s\n\n"
+      "Condition Information for Active Routines\n"
+      "  Condition Information for %s (DSA address 0x%016lx)\n"
+      "    Current Condition:\n"
+      "      %s %s (System Abend %s, signal=%d, exit_rc=%lld)\n"
+      "    Location:\n"
+      "      Program Unit: %s  Entry: %s  Statement: %u  IA: 0x%016lx\n\n",
+      cur_view_exec, g_exec_seq, mem_store_seq, g_store_seq,
+      VG_(args_the_exename) ? VG_(args_the_exename) : "<unknown>",
+      fn ? fn : "<unknown>", sp,
+      ce, ds, ab, rw_last_fatalsig, rw_last_exit_rc,
+      sfn ? sfn : "<unknown>", fn ? fn : "<unknown>", sln, ia);
+   rw_cee_emit(fd, line);
+
+   /* Traceback */
+   rw_cee_emit(fd, "Traceback:\n");
+   {
+      UnwindStartRegs uregs;
+      Addr ips[32];
+      UInt n;
+      Addr fp_max = 0;
+      VG_(memset)(&uregs, 0, sizeof(uregs));
+      uregs.r_pc = ia;
+      uregs.r_sp = sp;
+      uregs.misc.S390X.r_lr = lr;
+      if (tid >= 1 && tid < VG_N_THREADS)
+         fp_max = VG_(get_ThreadState)(tid)->client_stack_highest_byte;
+      if (!fp_max) fp_max = sp + (4UL << 20);
+      n = VG_(get_StackTrace_wrk)(tid, ips, 32, NULL, NULL, &uregs, fp_max);
+      for (i = 0; i < n; i++) {
+         VG_(snprintf)(line, sizeof(line), "  #%u  0x%016lx  %s\n",
+                       i, ips[i], VG_(describe_IP)(ep, ips[i], NULL));
+         rw_cee_emit(fd, line);
+      }
+   }
+
+   /* 64-bit Saved Registers in LE CEEDUMP GPR format */
+   rw_cee_emit(fd, "\nMachine State:\n  Saved Registers:\n");
+   for (i = 0; i < 16; i += 2) {
+      ULong v0 = get_active_gpr(i);
+      ULong v1 = get_active_gpr(i + 1);
+      VG_(snprintf)(line, sizeof(line),
+         "    GPR%-2u.... %08llx_%08llx   GPR%-2u.... %08llx_%08llx\n",
+         i, (v0 >> 32) & 0xFFFFFFFFULL, v0 & 0xFFFFFFFFULL,
+         i + 1, (v1 >> 32) & 0xFFFFFFFFULL, v1 & 0xFFFFFFFFULL);
+      rw_cee_emit(fd, line);
+   }
+
+   /* Dual-encoding (Hex + ASCII + EBCDIC) storage around distinct readable GPRs */
+   rw_cee_emit(fd, "\nStorage around active registers (rewound memory state):\n");
+   {
+      Addr dumped[16];
+      UInt nd = 0;
+      const UInt order[6] = { 4, 1, 2, 3, 7, 15 };
+      UInt oi;
+      for (oi = 0; oi < 6; oi++) {
+         UInt r = order[oi];
+         Addr base = (Addr)(get_active_gpr(r) & ~(ULong)0xFULL);
+         Bool dup = False;
+         UInt d, row;
+         if (base < 0x1000UL || !VG_(zos_readable)(base, 64)) continue;
+         for (d = 0; d < nd; d++) if (dumped[d] == base) { dup = True; break; }
+         if (dup) continue;
+         dumped[nd++] = base;
+         VG_(snprintf)(line, sizeof(line), "  Storage around GPR%u (0x%016lx):\n", r, base);
+         rw_cee_emit(fd, line);
+         for (row = 0; row < 4; row++) {
+            Addr ra = base + row * 16;
+            const UChar* bp = (const UChar*)ra;
+            UInt w0 = ((UInt)bp[0]<<24)|((UInt)bp[1]<<16)|((UInt)bp[2]<<8)|bp[3];
+            UInt w1 = ((UInt)bp[4]<<24)|((UInt)bp[5]<<16)|((UInt)bp[6]<<8)|bp[7];
+            UInt w2 = ((UInt)bp[8]<<24)|((UInt)bp[9]<<16)|((UInt)bp[10]<<8)|bp[11];
+            UInt w3 = ((UInt)bp[12]<<24)|((UInt)bp[13]<<16)|((UInt)bp[14]<<8)|bp[15];
+            HChar asc[17], ebc[17];
+            UInt j;
+            for (j = 0; j < 16; j++) {
+               asc[j] = (bp[j] >= 0x20 && bp[j] <= 0x7e) ? (HChar)bp[j] : '.';
+               ebc[j] = rw_cp1047_to_ascii(bp[j]);
+            }
+            asc[16] = '\0';
+            ebc[16] = '\0';
+            VG_(snprintf)(line, sizeof(line),
+               "    %016lx  %08x %08x %08x %08x  *%s*  E*%s*\n",
+               ra, w0, w1, w2, w3, asc, ebc);
+            rw_cee_emit(fd, line);
+         }
+      }
+   }
+
+   /* Recent timeline events */
+   if (sys_ring && g_sys_seq > 0) {
+      ULong lo = (g_sys_seq > sys_cap) ? (g_sys_seq - sys_cap) : 0;
+      const SysRec* rec[16];
+      UInt n = 0;
+      ULong s;
+      Int k;
+      for (s = g_sys_seq; s > lo && n < 16; s--) {
+         const SysRec* sy = &sys_ring[(s - 1) % sys_cap];
+         if (sy->exec_seq <= cur_view_exec) rec[n++] = sy;
+      }
+      if (n > 0) {
+         rw_cee_emit(fd, "\nRecent z/OS & Syscall Timeline:\n");
+         for (k = (Int)n - 1; k >= 0; k--) {
+            const SysRec* sy = rec[k];
+            const HChar* tag = (sy->kind == RW_EV_LOCK)   ? "LCK"
+                             : (sy->kind == RW_EV_SIGNAL) ? "SIG"
+                             : (sy->kind == RW_EV_ZOS)    ? "ZOS" : "SYS";
+            const HChar* en  = sy->err_no ? rw_zos_errno_name(sy->err_no) : NULL;
+            const HChar* jrn = sy->err_rsn ? rw_zos_jr_name(sy->err_rsn) : NULL;
+            HChar ebuf[160];
+            UInt ep2 = 0;
+            ebuf[0] = '\0';
+            if (sy->err_no) {
+               if (en)
+                  ep2 += (UInt)VG_(snprintf)(ebuf + ep2, sizeof(ebuf) - ep2,
+                                             " errno=%d(%s)", sy->err_no, en);
+               else
+                  ep2 += (UInt)VG_(snprintf)(ebuf + ep2, sizeof(ebuf) - ep2,
+                                             " errno=%d", sy->err_no);
+            }
+            if (sy->err_rsn) {
+               if (jrn)
+                  ep2 += (UInt)VG_(snprintf)(ebuf + ep2, sizeof(ebuf) - ep2,
+                                             " errno2=0x%08x(%s)", sy->err_rsn, jrn);
+               else
+                  ep2 += (UInt)VG_(snprintf)(ebuf + ep2, sizeof(ebuf) - ep2,
+                                             " errno2=0x%08x", sy->err_rsn);
+            }
+            VG_(snprintf)(line, sizeof(line),
+               "  #%llu [seq=%llu T%u %s] %s%s%s ret=%lld%s\n",
+               sy->sys_seq, sy->exec_seq, sy->tid, tag, sy->name,
+               sy->detail[0] ? " " : "", sy->detail,
+               sy->ret_val, ebuf);
+            rw_cee_emit(fd, line);
+         }
+      }
+   }
+
+   rw_cee_emit(fd, "\nEnd of Rewind CEEDUMP.\n");
+   if (fd >= 0) {
+      VG_(close)(fd);
+      VG_(umsg)("Rewind: wrote LE CEEDUMP to '%s' (at seq=%llu, %s / %s)\n",
+                xpath, cur_view_exec, ab, ce);
+   }
+}
+
+static void rw_cmd_cdump ( const HChar* title )
+{
+   const HChar* t = (title && title[0]) ? title : "VALGRIND REWIND CDUMP";
+   Int rc;
+   VG_(umsg)("Invoking z/OS LE cdump(\"%s\") at rewound state (seq=%llu, store=%llu)...\n",
+             t, cur_view_exec, mem_store_seq);
+   rc = VG_(zos_trigger_cdump)(t);
+   VG_(umsg)("z/OS LE cdump() returned %d.\n", rc);
 }
 
 /*--------------------------------------------------------------------*/
@@ -3620,13 +3895,18 @@ static Bool rw_exec_cmd ( const HChar* line )
                 "  ralloc|rfree <expr> jump directly to heap block's malloc() or free()\n"
                 "  calls [N]           recent function calls with XPLINK args r1..r3\n"
                 "  gf|goto-fn <pat>    rewind to previous call matching <pat>\n"
-                "  events [N]          unified syscall, lock, and signal timeline\n"
-                "  syscalls [N]        recent native syscalls (args, ret, errno, path)\n"
+                "  events [N]          unified syscall, lock, signal, and z/OS timeline\n"
+                "  syscalls [N]        recent native syscalls (args, ret, errno/errno2, path)\n"
                 "  locks [N]           recent pthread mutex/cond/rwlock/thread events\n"
                 "  signals [N]         recent delivered and fatal signals\n"
+                "  zos [N]             recent z/OS events (AMODE31/64, PC/SVC, file tags)\n"
                 "  rsys [pat|err]      rewind to prev matching or failing syscall\n"
                 "  rlock [addr|pat]    rewind to prev pthread lock/sync event\n"
                 "  rsig [pat]          rewind to prev delivered signal\n"
+                "  rzos [pat]          rewind to prev z/OS AMODE/PC/SVC/tag event\n"
+                "  abend               z/OS S0Cx/CEE32xx abend analysis & auto-blame\n"
+                "  ceedump [file]      generate LE CEEDUMP report at rewound state\n"
+                "  cdump [title]       invoke native z/OS LE cdump() at rewound state\n"
                 "  threads             summarize all recorded threads\n"
                 "  thread <tid>        jump to thread <tid>'s nearest execution event\n"
                 "  mark|jump <name>    save / jump to a named bookmark (marks lists all)\n"
@@ -3728,10 +4008,14 @@ static Bool rw_exec_cmd ( const HChar* line )
    } else if (VG_(strcmp)(cmd, "signals") == 0) {
       ULong n = *p ? parse_val(p, NULL) : 24;
       rw_cmd_events(n, RW_EV_SIGNAL);
+   } else if (VG_(strcmp)(cmd, "zos") == 0) {
+      ULong n = *p ? parse_val(p, NULL) : 24;
+      rw_cmd_events(n, RW_EV_ZOS);
    } else if (VG_(strcmp)(cmd, "rsys") == 0 || VG_(strcmp)(cmd, "rlock") == 0
-              || VG_(strcmp)(cmd, "rsig") == 0) {
+              || VG_(strcmp)(cmd, "rsig") == 0 || VG_(strcmp)(cmd, "rzos") == 0) {
       UInt fk = (VG_(strcmp)(cmd, "rsys") == 0) ? RW_EV_SYSCALL
-              : (VG_(strcmp)(cmd, "rlock") == 0) ? RW_EV_LOCK : RW_EV_SIGNAL;
+              : (VG_(strcmp)(cmd, "rlock") == 0) ? RW_EV_LOCK
+              : (VG_(strcmp)(cmd, "rzos") == 0)  ? RW_EV_ZOS : RW_EV_SIGNAL;
       HChar pat[128];
       UInt pi = 0;
       while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n'
@@ -3739,6 +4023,24 @@ static Bool rw_exec_cmd ( const HChar* line )
          pat[pi++] = *p++;
       pat[pi] = '\0';
       rw_cmd_rev_event(fk, pat);
+   } else if (VG_(strcmp)(cmd, "abend") == 0) {
+      rw_cmd_abend();
+   } else if (VG_(strcmp)(cmd, "ceedump") == 0) {
+      HChar fpath[256];
+      UInt fi = 0;
+      while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n'
+             && fi < sizeof(fpath) - 1)
+         fpath[fi++] = *p++;
+      fpath[fi] = '\0';
+      rw_cmd_ceedump(fpath);
+   } else if (VG_(strcmp)(cmd, "cdump") == 0) {
+      HChar title[128];
+      UInt ti = 0;
+      while (*p && *p != '\r' && *p != '\n' && ti < sizeof(title) - 1)
+         title[ti++] = *p++;
+      while (ti > 0 && (title[ti - 1] == ' ' || title[ti - 1] == '\t')) ti--;
+      title[ti] = '\0';
+      rw_cmd_cdump(title);
    } else if (VG_(strcmp)(cmd, "ralloc") == 0 || VG_(strcmp)(cmd, "rfree") == 0) {
       Bool want_free = (VG_(strcmp)(cmd, "rfree") == 0);
       Bool ok = True;
@@ -4088,7 +4390,7 @@ static void rw_enter_session ( Int fatalsig, Long exit_rc, ThreadId stop_tid,
    if (fatalsig > 0 && rw_recording) {
       const HChar* sn = VG_(signame)(fatalsig);
       rw_record_event(stop_tid, RW_EV_SIGNAL, sn ? sn : "SIG",
-                      (ULong)(UInt)fatalsig, 0, 0, 0, "fatal", 0);
+                      (ULong)(UInt)fatalsig, 0, 0, 0, 0, "fatal", 0);
    }
    rw_recording    = False;
    rw_invalidate_page_cache();
@@ -4664,7 +4966,7 @@ static void rw_fini ( Int exitcode )
 static void rw_pre_clo_init ( void )
 {
    VG_(details_name)            ("Rewind");
-   VG_(details_version)         ("0.9");
+   VG_(details_version)         ("0.10");
    VG_(details_description)     ("a VEX time-travel & reverse-watchpoint debugger for z/OS");
    VG_(details_copyright_author)("Copyright (C) 2026 zopencommunity/valgrindport, GNU GPL'd.");
    VG_(details_bug_reports_to)  (VG_BUGS_TO);

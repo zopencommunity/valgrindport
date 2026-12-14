@@ -33,7 +33,8 @@ Key commands inside `rewind>`:
 - **Call stack frames:** `bt`, `frame [N]`, `up [N]`, `down [N]` (inspect any caller frame's locals and source without moving time)
 - **Reverse / forward watchpoints & blame:** `rw <expr> [==|!= val]`, `fw <expr> [==|!= val]`, `who <expr>`, `find <val>`, `blame <expr|val>`
 - **Reverse event & heap navigation:** `rsys [pat|err]` (jump to prev matching or failing syscall), `rlock [addr|pat]`, `rsig [pat]`, `ralloc <expr>` / `rfree <expr>` (jump straight to `malloc()`/`free()`)
-- **Navigation & timelines:** `b`/`f`, `bl`/`fl`, `rn` (reverse-next over calls), `rfin` (reverse-finish to caller), `calls`, `gf <func>`, `events` / `syscalls` (args, path, `ret`, `errno`, ASCII/EBCDIC data) / `locks` (`pthread_*`) / `signals`, `threads`, `thread <tid>`, `mark`/`jump`/`marks`, `diff [s1] [s2]`
+- **Navigation & timelines:** `b`/`f`, `bl`/`fl`, `rn` (reverse-next over calls), `rfin` (reverse-finish to caller), `calls`, `gf <func>`, `events` / `syscalls` (args, path, `ret`, `errno` + decoded z/OS `errno2` `JR*` reason codes, `F_SETTAG`/`F_CONTROL_CVT`, ASCII/EBCDIC data) / `locks` (`pthread_*`) / `signals` / `zos` (`SAM31`/`SAM64`/`BSM`/`BASSM` AMODE switches, `PC`, `SVC`), `rzos [pat]`, `threads`, `thread <tid>`, `mark`/`jump`/`marks`, `diff [s1] [s2]`
+- **z/OS Mainframe Diagnostics & Dumps:** `abend` (z/OS `S0Cx`/`CEE32xx` classification + auto-blame), `ceedump [file]` (generate an LE CEEDUMP at any rewound timestamp), `cdump [title]` (invoke native z/OS LE `cdump()` live at the rewound memory state), and `valgrind-rewind --dump <CEEDUMP | IPCS.dump>` to inspect static z/OS LE CEEDUMPs (ASCII or EBCDIC) and 4160-byte FBS IPCS `TDUMP`/`SYSMDUMP` files with the same CLI/DAP interface!
 
 ## 3. VS Code / Cursor / Neovim DAP (`valgrind-rewind --dap` + `rewind/vscode/`)
 

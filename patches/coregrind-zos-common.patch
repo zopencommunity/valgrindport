@@ -6330,10 +6330,10 @@ index 0000000..54fdf70
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..8d8bc90
+index 0000000..3c30da1
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,2823 @@
+@@ -0,0 +1,2949 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -6564,13 +6564,64 @@ index 0000000..8d8bc90
 +
 +static Int zos_stub_offset ( Addr a );
 +
-+static void zos_emit_bpx4_event ( ThreadId tid, Addr ip, Addr pl_a )
++#pragma map (vg_zos_cdump_a, "\174\174A00360")
++extern int vg_zos_cdump_a ( char* title );
++
++Int VG_(zos_trigger_cdump) ( const HChar* title )
++{
++   char buf[80];
++   const HChar* s = (title && title[0]) ? title : "VALGRIND_REWIND";
++   SizeT i = 0;
++   while (s[i] && i + 1 < sizeof(buf)) { buf[i] = (char)s[i]; i++; }
++   buf[i] = '\0';
++   return (Int)vg_zos_cdump_a(buf);
++}
++
++static Addr zos_bpx4_rsn_ptr ( Addr ip, Addr pl_a )
++{
++   Int off;
++   UInt idx;
++   if (!pl_a) return 0;
++   off = zos_stub_offset(ip);
++   switch (off) {
++      case 72:   idx = 3; break; /* close */
++      case 96:   idx = 5; break; /* fcntl */
++      case 104:  idx = 5; break; /* fstat */
++      case 128:  idx = 5; break; /* lseek */
++      case 132:  idx = 6; break; /* lstat */
++      case 156:  idx = 6; break; /* open */
++      case 164:  idx = 4; break; /* pipe */
++      case 176:  idx = 6; break; /* read */
++      case 192:  idx = 6; break; /* stat */
++      case 212:  idx = 4; break; /* unlink */
++      case 220:  idx = 6; break; /* write */
++      case 240:  idx = 2; break; /* fork */
++      case 508:  idx = 5; break; /* accept */
++      case 512:  idx = 5; break; /* bind */
++      case 516:  idx = 5; break; /* connect */
++      case 536:  idx = 7; break; /* readv */
++      case 540:  idx = 7; break; /* recv */
++      case 544:  idx = 9; break; /* recvfrom */
++      case 556:  idx = 7; break; /* send */
++      case 564:  idx = 9; break; /* sendto */
++      case 576:  idx = 7; break; /* socket */
++      case 580:  idx = 7; break; /* writev */
++      case 796:  idx = 8; break; /* mmap */
++      case 800:  idx = 5; break; /* mprotect */
++      case 808:  idx = 4; break; /* munmap */
++      default:   return 0;
++   }
++   return zos_pl(pl_a, idx);
++}
++
++static void zos_emit_bpx4_event ( ThreadId tid, Addr ip, Addr pl_a, UInt saved_rsn )
 +{
 +   Int off;
 +   const HChar* name = NULL;
 +   ULong a0 = 0, a1 = 0;
 +   Long rv = 0;
 +   Int err = 0;
++   UInt rsn = saved_rsn;
 +   HChar det[96];
 +   HChar fb[24];
 +   det[0] = '\0';
@@ -6578,86 +6629,122 @@ index 0000000..8d8bc90
 +   off = zos_stub_offset(ip);
 +   switch (off) {
 +      case 72:   name = "close";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); rv = zos_rd_i32(zos_pl(pl_a, 1)); err = zos_rd_i32(zos_pl(pl_a, 2)); }
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); rv = zos_rd_i32(zos_pl(pl_a, 1)); err = zos_rd_i32(zos_pl(pl_a, 2)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 3)); }
 +         break;
 +      case 96:   name = "fcntl";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); }
++         if (pl_a) {
++            a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0));
++            a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1));
++            rv = zos_rd_i32(zos_pl(pl_a, 3));
++            err = zos_rd_i32(zos_pl(pl_a, 4));
++            if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 5));
++            if (a1 == 12) { /* F_SETTAG */
++               Addr argp = zos_pl(pl_a, 2);
++               Addr ft_a = zos_rd_u64(argp);
++               if (ft_a >= 0x1000UL && VG_(zos_readable)(ft_a, 4)) {
++                  UShort ccsid = *(const UShort*)ft_a;
++                  UShort flags = *(const UShort*)(ft_a + 2);
++                  VG_(snprintf)(det, sizeof(det), "F_SETTAG(ccsid=%u,txt=%u)",
++                                (UInt)ccsid, (UInt)((flags >> 15) & 1U));
++               } else if (argp && VG_(zos_readable)(argp, 4)) {
++                  UShort ccsid = *(const UShort*)argp;
++                  UShort flags = *(const UShort*)(argp + 2);
++                  VG_(snprintf)(det, sizeof(det), "F_SETTAG(ccsid=%u,txt=%u)",
++                                (UInt)ccsid, (UInt)((flags >> 15) & 1U));
++               } else {
++                  VG_(snprintf)(det, sizeof(det), "F_SETTAG");
++               }
++            } else if (a1 == 13) { /* F_CONTROL_CVT */
++               Addr argp = zos_pl(pl_a, 2);
++               Addr cv_a = zos_rd_u64(argp);
++               if (cv_a >= 0x1000UL && VG_(zos_readable)(cv_a, 8)) {
++                  Int    cmd = *(const Int*)cv_a;
++                  UShort pcc = *(const UShort*)(cv_a + 4);
++                  UShort fcc = *(const UShort*)(cv_a + 6);
++                  VG_(snprintf)(det, sizeof(det), "F_CONTROL_CVT(cmd=%d,p=%u,f=%u)",
++                                cmd, (UInt)pcc, (UInt)fcc);
++               } else {
++                  VG_(snprintf)(det, sizeof(det), "F_CONTROL_CVT");
++               }
++            }
++         }
 +         break;
 +      case 104:  name = "fstat";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); }
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 5)); }
 +         break;
 +      case 128:  name = "lseek";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = zos_rd_u64(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); }
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = zos_rd_u64(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 5)); }
 +         break;
 +      case 132:  name = "lstat";
-+         if (pl_a) { zos_copy_path_ascii(zos_pl(pl_a, 1), zos_rd_i32(zos_pl(pl_a, 0)), det, sizeof(det)); rv = zos_rd_i32(zos_pl(pl_a, 4)); err = zos_rd_i32(zos_pl(pl_a, 5)); }
++         if (pl_a) { zos_copy_path_ascii(zos_pl(pl_a, 1), zos_rd_i32(zos_pl(pl_a, 0)), det, sizeof(det)); rv = zos_rd_i32(zos_pl(pl_a, 4)); err = zos_rd_i32(zos_pl(pl_a, 5)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 6)); }
 +         break;
 +      case 156:  name = "open";
 +         if (pl_a) {
 +            zos_copy_path_ascii(zos_pl(pl_a, 1), zos_rd_i32(zos_pl(pl_a, 0)), det, sizeof(det));
-+            a0 = (ULong)(UInt)zos_rd_i32(zos_pl(pl_a, 2));
-+            a1 = (ULong)(UInt)zos_rd_i32(zos_pl(pl_a, 3));
-+            rv = zos_rd_i32(zos_pl(pl_a, 4));
++            a0  = (ULong)(UInt)zos_rd_i32(zos_pl(pl_a, 2));
++            a1  = (ULong)(UInt)zos_rd_i32(zos_pl(pl_a, 3));
++            rv  = zos_rd_i32(zos_pl(pl_a, 4));
 +            err = zos_rd_i32(zos_pl(pl_a, 5));
++            if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 6));
 +         }
 +         break;
 +      case 164:  name = "pipe";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 2)); err = zos_rd_i32(zos_pl(pl_a, 3)); }
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 2)); err = zos_rd_i32(zos_pl(pl_a, 3)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 4)); }
 +         break;
 +      case 176:  name = "read";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 3)); rv = zos_rd_i32(zos_pl(pl_a, 4)); err = zos_rd_i32(zos_pl(pl_a, 5)); }
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 3)); rv = zos_rd_i32(zos_pl(pl_a, 4)); err = zos_rd_i32(zos_pl(pl_a, 5)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 6)); }
 +         break;
 +      case 192:  name = "stat";
-+         if (pl_a) { zos_copy_path_ascii(zos_pl(pl_a, 1), zos_rd_i32(zos_pl(pl_a, 0)), det, sizeof(det)); rv = zos_rd_i32(zos_pl(pl_a, 4)); err = zos_rd_i32(zos_pl(pl_a, 5)); }
++         if (pl_a) { zos_copy_path_ascii(zos_pl(pl_a, 1), zos_rd_i32(zos_pl(pl_a, 0)), det, sizeof(det)); rv = zos_rd_i32(zos_pl(pl_a, 4)); err = zos_rd_i32(zos_pl(pl_a, 5)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 6)); }
 +         break;
 +      case 212:  name = "unlink";
-+         if (pl_a) { zos_copy_path_ascii(zos_pl(pl_a, 1), zos_rd_i32(zos_pl(pl_a, 0)), det, sizeof(det)); rv = zos_rd_i32(zos_pl(pl_a, 2)); err = zos_rd_i32(zos_pl(pl_a, 3)); }
++         if (pl_a) { zos_copy_path_ascii(zos_pl(pl_a, 1), zos_rd_i32(zos_pl(pl_a, 0)), det, sizeof(det)); rv = zos_rd_i32(zos_pl(pl_a, 2)); err = zos_rd_i32(zos_pl(pl_a, 3)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 4)); }
 +         break;
 +      case 220:  name = "write";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 3)); rv = zos_rd_i32(zos_pl(pl_a, 4)); err = zos_rd_i32(zos_pl(pl_a, 5)); }
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 3)); rv = zos_rd_i32(zos_pl(pl_a, 4)); err = zos_rd_i32(zos_pl(pl_a, 5)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 6)); }
 +         break;
 +      case 240:  name = "fork";
-+         if (pl_a) { rv = zos_rd_i32(zos_pl(pl_a, 0)); err = zos_rd_i32(zos_pl(pl_a, 1)); }
++         if (pl_a) { rv = zos_rd_i32(zos_pl(pl_a, 0)); err = zos_rd_i32(zos_pl(pl_a, 1)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 2)); }
 +         break;
 +      case 508:  name = "accept";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); }
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 5)); }
 +         break;
 +      case 512:  name = "bind";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); }
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 5)); }
 +         break;
 +      case 516:  name = "connect";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); }
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 5)); }
 +         break;
 +      case 536:  name = "readv";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 5)); err = zos_rd_i32(zos_pl(pl_a, 6)); }
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 5)); err = zos_rd_i32(zos_pl(pl_a, 6)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 7)); }
 +         break;
 +      case 540:  name = "recv";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 5)); err = zos_rd_i32(zos_pl(pl_a, 6)); }
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 5)); err = zos_rd_i32(zos_pl(pl_a, 6)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 7)); }
 +         break;
 +      case 544:  name = "recvfrom";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 7)); err = zos_rd_i32(zos_pl(pl_a, 8)); }
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 7)); err = zos_rd_i32(zos_pl(pl_a, 8)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 9)); }
 +         break;
 +      case 552:  name = "select";   break;
 +      case 556:  name = "send";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 5)); err = zos_rd_i32(zos_pl(pl_a, 6)); }
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 5)); err = zos_rd_i32(zos_pl(pl_a, 6)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 7)); }
 +         break;
 +      case 564:  name = "sendto";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 7)); err = zos_rd_i32(zos_pl(pl_a, 8)); }
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 7)); err = zos_rd_i32(zos_pl(pl_a, 8)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 9)); }
 +         break;
 +      case 576:  name = "socket";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 5)); err = zos_rd_i32(zos_pl(pl_a, 6)); }
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 5)); err = zos_rd_i32(zos_pl(pl_a, 6)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 7)); }
 +         break;
 +      case 580:  name = "writev";
-+         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 5)); err = zos_rd_i32(zos_pl(pl_a, 6)); }
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 5)); err = zos_rd_i32(zos_pl(pl_a, 6)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 7)); }
 +         break;
 +      case 796:  name = "mmap";
-+         if (pl_a) { a0 = zos_rd_u64(zos_pl(pl_a, 0)); a1 = zos_rd_u64(zos_pl(pl_a, 1)); rv = (Long)zos_rd_u64(zos_pl(pl_a, 6)); err = zos_rd_i32(zos_pl(pl_a, 7)); }
++         if (pl_a) { a0 = zos_rd_u64(zos_pl(pl_a, 0)); a1 = zos_rd_u64(zos_pl(pl_a, 1)); rv = (Long)zos_rd_u64(zos_pl(pl_a, 6)); err = zos_rd_i32(zos_pl(pl_a, 7)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 8)); }
 +         break;
 +      case 800:  name = "mprotect";
-+         if (pl_a) { a0 = zos_rd_u64(zos_pl(pl_a, 0)); a1 = zos_rd_u64(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); }
++         if (pl_a) { a0 = zos_rd_u64(zos_pl(pl_a, 0)); a1 = zos_rd_u64(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 5)); }
 +         break;
 +      case 808:  name = "munmap";
-+         if (pl_a) { a0 = zos_rd_u64(zos_pl(pl_a, 0)); a1 = zos_rd_u64(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 2)); err = zos_rd_i32(zos_pl(pl_a, 3)); }
++         if (pl_a) { a0 = zos_rd_u64(zos_pl(pl_a, 0)); a1 = zos_rd_u64(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 2)); err = zos_rd_i32(zos_pl(pl_a, 3)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 4)); }
 +         break;
 +      case 932:  name = "poll";     break;
 +      case 976:  name = "recvmsg";  break;
@@ -6672,8 +6759,8 @@ index 0000000..8d8bc90
 +         }
 +         break;
 +   }
-+   if (rv >= 0) err = 0;
-+   zos_event_cb( tid, ZOS_EV_SYSCALL, name, a0, a1, rv, err, det[0] ? det : NULL );
++   if (rv >= 0) { err = 0; rsn = 0; }
++   zos_event_cb( tid, ZOS_EV_SYSCALL, name, a0, a1, rv, err, rsn, det[0] ? det : NULL );
 +}
 +#define THREAD_STACK_SIZE ((SizeT)4 << 20)
 +
@@ -7190,7 +7277,7 @@ index 0000000..8d8bc90
 +      if (which == S_CND_INIT && a1 && rc == 0)
 +         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid, a1, sizeof(pthread_cond_t) );
 +      if (zos_event_cb)
-+         zos_event_cb( tid, ZOS_EV_LOCK, sync_names[which], a1, a2, rc, (Int)rc, NULL );
++         zos_event_cb( tid, ZOS_EV_LOCK, sync_names[which], a1, a2, rc, (Int)rc, 0U, NULL );
 +      g->guest_r3 = (ULong)rc;
 +      regs_written( tid, OFF(guest_r3), 8 );
 +      g->guest_IA = g->guest_r7 + 2;
@@ -7291,7 +7378,7 @@ index 0000000..8d8bc90
 +      }
 +      VG_(debugLog)(1, "syswrap-zos", "pthread_create: thread %u (%lld)\n", ctid, rc);
 +      if (zos_event_cb)
-+         zos_event_cb( tid, ZOS_EV_LOCK, "pthread_create", (ULong)ctid, a3, rc, (Int)rc, NULL );
++         zos_event_cb( tid, ZOS_EV_LOCK, "pthread_create", (ULong)ctid, a3, rc, (Int)rc, 0U, NULL );
 +      g->guest_r3 = (ULong)rc;
 +      regs_written( tid, OFF(guest_r3), 8 );
 +      g->guest_IA = g->guest_r7 + 2;
@@ -8525,7 +8612,10 @@ index 0000000..8d8bc90
 +         Bool is_fork = (ip == stub_fork);
 +         Int  pid_before = VG_(getpid)();
 +         Addr saved_r1 = (Addr)regs[1];
++         Addr rsn_a = saved_r1 ? zos_bpx4_rsn_ptr(ip, saved_r1) : 0;
++         UInt saved_rsn = 0;
 +         const Int* fork_pidp = NULL;
++         if (rsn_a && !VG_(zos_readable)(rsn_a, sizeof(UInt))) rsn_a = 0;
 +         if (is_fork && VG_(zos_readable)(regs[1], sizeof(ULong))) {
 +            Addr p0 = *(const ULong*)regs[1];
 +            if (VG_(zos_readable)(p0, sizeof(Int)))
@@ -8537,6 +8627,9 @@ index 0000000..8d8bc90
 +         else
 +            VG_(release_BigLock)( tid, VgTs_WaitSys, "VG_(zos_service)" );
 +         VG_(zos_native_call)( (ULong)ip, regs );
++         /* Snapshot BPX4 reason_code (errno2) immediately before Valgrind's
++            BigLock pipe read can overwrite LE's per-thread __errno2 slot. */
++         if (rsn_a) saved_rsn = *(const UInt*)rsn_a;
 +         {
 +            Int fpid = fork_pidp ? *fork_pidp : -2;
 +            Bool is_child = (is_fork && fpid == 0)
@@ -8559,11 +8652,13 @@ index 0000000..8d8bc90
 +               VG_(acquire_BigLock)( tid, "VG_(zos_service)" );
 +            }
 +         }
++         if (rsn_a && VG_(zos_writable)(rsn_a, sizeof(UInt)))
++            *(UInt*)rsn_a = saved_rsn;
 +         tst->os_state.lwpid = VG_(gettid)();
 +         vg_assert(tst->status == VgTs_Runnable);
 +         VG_TRACK( zos_native_post, tid );
 +         if (zos_event_cb)
-+            zos_emit_bpx4_event( tid, ip, saved_r1 );
++            zos_emit_bpx4_event( tid, ip, saved_r1, saved_rsn );
 +      }
 +      if (rw_gotp) {
 +         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid,
@@ -9031,7 +9126,13 @@ index 0000000..8d8bc90
 +   const UChar* p = (const UChar*)g->guest_IA;
 +   Slot* s = slot_for(tid);
 +   if (p[0] == 0x01 && (p[1] == 0x0C || p[1] == 0x0D || p[1] == 0x0E)) {
++      Bool prev_a31 = s->amode31;
 +      s->amode31 = p[1] != 0x0E;
++      if (zos_event_cb && s->amode31 != prev_a31) {
++         zos_event_cb( tid, ZOS_EV_ZOS, s->amode31 ? "SAM31" : "SAM64",
++                       prev_a31 ? 31ULL : 64ULL, s->amode31 ? 31ULL : 64ULL,
++                       0, 0, 0U, s->amode31 ? "AMODE 64->31" : "AMODE 31->64" );
++      }
 +      g->guest_IA += 2;
 +      return True;
 +   }
@@ -9040,6 +9141,7 @@ index 0000000..8d8bc90
 +      ULong* gr = &g->guest_r0;
 +      ULong target = gr[r2];
 +      ULong mode = s->amode31 ? 0x80000000UL : 1;
++      Bool prev_a31 = s->amode31;
 +      if (p[0] == 0x0C) {   /* BASSM: link */
 +         if (s->amode31)
 +            gr[r1] = (gr[r1] & 0xFFFFFFFF00000000UL)
@@ -9052,6 +9154,11 @@ index 0000000..8d8bc90
 +      if (r2) {
 +         s->amode31 = !(target & 1);
 +         g->guest_IA = s->amode31 ? (target & 0x7FFFFFFFUL) : (target & ~1UL);
++         if (zos_event_cb && s->amode31 != prev_a31) {
++            zos_event_cb( tid, ZOS_EV_ZOS, p[0] == 0x0C ? "BASSM" : "BSM",
++                          g->guest_IA, s->amode31 ? 31ULL : 64ULL,
++                          0, 0, 0U, s->amode31 ? "AMODE 64->31" : "AMODE 31->64" );
++         }
 +      } else
 +         g->guest_IA += 2;
 +      return True;
@@ -9103,6 +9210,17 @@ index 0000000..8d8bc90
 +      return False;
 +   }
 +   n = insn_len(p);
++   if (zos_event_cb && p[0] == 0xB2 && p[1] == 0x18) {
++      /* PC D2(B2): z/OS Program Call */
++      UInt b2 = p[2] >> 4, d2 = ((UInt)(p[2] & 0xF) << 8) | p[3];
++      ULong pc_num = (b2 ? (&g->guest_r0)[b2] : 0) + d2;
++      ULong r1_in = g->guest_r1;
++      native_insn( tid, p, n );
++      zos_event_cb( tid, ZOS_EV_ZOS, "PC", pc_num, r1_in,
++                    (Long)g->guest_r15, 0, 0U, "Program Call" );
++      g->guest_IA += n;
++      return True;
++   }
 +   native_insn( tid, p, n );
 +   g->guest_IA += n;
 +   return True;
@@ -9111,9 +9229,17 @@ index 0000000..8d8bc90
 +/* SVC: VEX ends the block after it */
 +void VG_(zos_svc) ( ThreadId tid )
 +{
-+   const UChar* svc = (const UChar*)G(tid)->guest_IA - 2;
++   VexGuestS390XState* g = G(tid);
++   const UChar* svc = (const UChar*)g->guest_IA - 2;
++   ULong r1_in = g->guest_r1;
 +   vg_assert(svc[0] == 0x0A);
 +   native_insn( tid, svc, 2 );
++   if (zos_event_cb) {
++      HChar sdet[24];
++      VG_(snprintf)(sdet, sizeof(sdet), "SVC #%u", (UInt)svc[1]);
++      zos_event_cb( tid, ZOS_EV_ZOS, "SVC", (ULong)svc[1], r1_in,
++                    (Long)g->guest_r15, 0, 0U, sdet );
++   }
 +}
 +
 +/* ---------------------------------------------------------------------
@@ -9944,10 +10070,10 @@ index f8a5c3a..40e7372 100644
  
  /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_syswrap.h b/coregrind/pub_core_syswrap.h
-index 0b6fa5d..6c264bf 100644
+index 0b6fa5d..85d8539 100644
 --- a/coregrind/pub_core_syswrap.h
 +++ b/coregrind/pub_core_syswrap.h
-@@ -111,6 +111,52 @@ extern void fd_before_pp_Error (const Error*);
+@@ -111,6 +111,55 @@ extern void fd_before_pp_Error (const Error*);
  extern void fd_pp_Error (const Error*);
  extern UInt fd_update_extra (const Error*);
  
@@ -9987,14 +10113,17 @@ index 0b6fa5d..6c264bf 100644
 +extern void VG_(zos_slot_sig_restore) ( ThreadId tid, Bool amode31, Int n_ls );
 +extern Bool VG_(zos_in_amode31)       ( ThreadId tid );
 +
-+/* Optional tool callback for full syscall, lock, and signal timelines */
++/* Optional tool callback for full syscall, lock, signal, and z/OS timelines */
 +#define ZOS_EV_SYSCALL 1U
 +#define ZOS_EV_LOCK    2U
 +#define ZOS_EV_SIGNAL  3U
++#define ZOS_EV_ZOS     4U
 +typedef void (*ZosEventCb)( ThreadId tid, UInt kind, const HChar* name,
 +                            ULong arg0, ULong arg1, Long ret_val, Int err_no,
-+                            const HChar* detail );
++                            UInt err_rsn, const HChar* detail );
 +extern void VG_(zos_set_event_cb)     ( ZosEventCb cb );
++/* Trigger an LE CEEDUMP natively (for Rewind live 'cdump' command) */
++extern Int  VG_(zos_trigger_cdump)    ( const HChar* title );
 +#endif
 +
  #endif   // __PUB_CORE_SYSWRAP_H

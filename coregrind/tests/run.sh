@@ -270,6 +270,23 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
           'grep -q "g_counter.* = 0x32 (50)" rw_v9_api_off.out && grep -q "g_counter.* = 0x3c (60)" rw_v9_sig_off.out'
       fi
     fi
+    # Rewind v0.10: z/OS errno2/JR decode, [ZOS] AMODE31/64 + F_SETTAG, abend, CEEDUMP export & --dump reload
+    if [ -f "$here/rewind_v10_test.c" ]; then
+      clang -m64 -g -fzos-le-char-mode=ascii -o rewind_v10_test "$here/rewind_v10_test.c" || exit 2
+      rm -f rw_v10.rw rw_v10_live.ceedump rw_v10_crash.ceedump
+      "$BDIR/rewind-s390x-zos" --save=rw_v10.rw \
+        --commands="syscalls 64; zos 20; rzos SAM31; ceedump rw_v10_live.ceedump; q" \
+        ./rewind_v10_test > rw_v10_live.out 2>&1
+      check "rewind: v0.10 live z/OS errno2/JR + F_SETTAG + SAM31/64 + ceedump" \
+        'grep -q "v10 OK:" rw_v10_live.out && grep -q "ENOENT.*JRDirNotFound" rw_v10_live.out && grep -q "EISDIR.*JRDirWriteRequest" rw_v10_live.out && grep -q "EBADF.*JRFileNotOpen" rw_v10_live.out && grep -q "F_SETTAG(ccsid=819" rw_v10_live.out && grep -q "ZOS\] SAM31" rw_v10_live.out && grep -q "wrote LE CEEDUMP" rw_v10_live.out'
+      "$RW_VIEW" rw_v10.rw -c "syscalls 64; zos 20; rzos SAM31; q" > rw_v10_off.out 2>&1
+      check "rewind: v0.10 offline .rw errno2/JR + [ZOS] timeline" \
+        'grep -q "ENOENT.*JRDirNotFound" rw_v10_off.out && grep -q "EISDIR.*JRDirWriteRequest" rw_v10_off.out && grep -q "EBADF.*JRFileNotOpen" rw_v10_off.out && grep -q "F_SETTAG(ccsid=819" rw_v10_off.out && grep -q "ZOS\] SAM31" rw_v10_off.out'
+      "$RW_VIEW" -q rw_crash.rw -c "abend; ceedump rw_v10_crash.ceedump; q" > rw_v10_abend.out 2>&1
+      "$RW_VIEW" -q --dump rw_v10_crash.ceedump -c "abend; bt; regs; x \$r4 32; q" > rw_v10_dump.out 2>&1
+      check "rewind: v0.10 abend S0C4/CEE3204S + CEEDUMP export & --dump reload" \
+        'grep -q "System Abend : S0C4" rw_v10_abend.out && grep -q "LE Condition: CEE3204S" rw_v10_abend.out && grep -q "System Abend : S0C4" rw_v10_dump.out && grep -q "crash_use (rewind_test.c:41)" rw_v10_dump.out && grep -q "00000000deadbeef" rw_v10_dump.out'
+    fi
   fi
 fi
 # dlsym miss on global symbol object (triggers LE CEE3594I -> CEEHDSFX root-frame stack walk)

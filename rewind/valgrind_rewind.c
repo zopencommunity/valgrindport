@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "rw_viewer.h"
+#include "rw_zos.h"
 
 FILE* rw_out = NULL;
 #define printf(...) fprintf(rw_out ? rw_out : stdout, __VA_ARGS__)
@@ -126,6 +127,8 @@ static void trace_free ( Trace* t )
    memset(t, 0, sizeof(*t));
 }
 
+static bool trace_load_static_dump ( Trace* t, const char* path );
+
 static bool trace_load ( Trace* t, const char* path )
 {
    FILE* f = fopen(path, "rb");
@@ -136,19 +139,16 @@ static bool trace_load ( Trace* t, const char* path )
       return false;
    }
    if (!read_exact(f, &t->hdr, sizeof(t->hdr))) {
-      fprintf(stderr, "valgrind-rewind: '%s' is truncated\n", path);
       fclose(f);
-      return false;
+      return trace_load_static_dump(t, path);
    }
    if (t->hdr.endian_magic == RW_ENDIAN_MAGIC) {
       t->swap_endian = false;
    } else if (bswap32(t->hdr.endian_magic) == RW_ENDIAN_MAGIC) {
       t->swap_endian = true;
    } else {
-      fprintf(stderr, "valgrind-rewind: '%s' is not a valid .rw trace (bad endian magic 0x%x)\n",
-              path, t->hdr.endian_magic);
       fclose(f);
-      return false;
+      return trace_load_static_dump(t, path);
    }
    if (t->swap_endian) {
       RwFileHeader* h = &t->hdr;
@@ -330,6 +330,7 @@ static bool trace_load ( Trace* t, const char* path )
             t->syss[i].tid        = bswap32(t->syss[i].tid);
             t->syss[i].kind       = bswap32(t->syss[i].kind);
             t->syss[i].err_no     = (int32_t)bswap32((uint32_t)t->syss[i].err_no);
+            t->syss[i].err_rsn    = bswap32(t->syss[i].err_rsn);
          }
       }
    }
@@ -369,6 +370,507 @@ fail:
    fclose(f);
    trace_free(t);
    return false;
+}
+
+/*--------------------------------------------------------------------*/
+/*--- Static z/OS dump loader: LE CEEDUMP text & IPCS 4160B FBS    ---*/
+/*--------------------------------------------------------------------*/
+
+typedef struct {
+   char*    buf;
+   uint32_t used;
+   uint32_t cap;
+} DumpStrBuf;
+
+static uint32_t dsb_add ( DumpStrBuf* sb, const char* s )
+{
+   uint32_t off, n;
+   if (!s || !s[0]) return 0;
+   if (!sb->buf) {
+      sb->cap = 4096;
+      sb->buf = (char*)calloc(1, sb->cap);
+      sb->used = 1; /* offset 0 = empty string */
+   }
+   n = (uint32_t)strlen(s) + 1;
+   while (sb->used + n > sb->cap) {
+      sb->cap *= 2;
+      sb->buf = (char*)realloc(sb->buf, sb->cap);
+   }
+   off = sb->used;
+   memcpy(sb->buf + off, s, n);
+   sb->used += n;
+   return off;
+}
+
+typedef struct {
+   RwFileMemChunk* chunks;
+   uint32_t        n;
+   uint32_t        cap;
+} DumpMemBuf;
+
+static void dmb_put ( DumpMemBuf* mb, uint64_t addr, const uint8_t* data, size_t len )
+{
+   size_t off = 0;
+   while (off < len) {
+      uint64_t a = addr + off;
+      uint64_t ba = a & RW_MEM_CHUNK_MASK;
+      uint32_t coff = (uint32_t)(a - ba);
+      size_t take = RW_MEM_CHUNK_SZ - coff;
+      RwFileMemChunk* mc = NULL;
+      uint32_t i;
+      if (take > len - off) take = len - off;
+      for (i = 0; i < mb->n; i++) {
+         if (mb->chunks[i].base_addr == ba) { mc = &mb->chunks[i]; break; }
+      }
+      if (!mc) {
+         if (mb->n == mb->cap) {
+            mb->cap = mb->cap ? mb->cap * 2 : 128;
+            mb->chunks = (RwFileMemChunk*)realloc(mb->chunks, mb->cap * sizeof(RwFileMemChunk));
+         }
+         mc = &mb->chunks[mb->n++];
+         memset(mc, 0, sizeof(*mc));
+         mc->base_addr = ba;
+      }
+      memcpy(mc->data + coff, data + off, take);
+      off += take;
+   }
+}
+
+static int cmp_mem_chunk ( const void* a, const void* b )
+{
+   uint64_t ba = ((const RwFileMemChunk*)a)->base_addr;
+   uint64_t bb = ((const RwFileMemChunk*)b)->base_addr;
+   return (ba < bb) ? -1 : (ba > bb) ? 1 : 0;
+}
+
+static int cmp_sym_ip ( const void* a, const void* b )
+{
+   uint64_t ia = ((const RwFileSym*)a)->ip;
+   uint64_t ib = ((const RwFileSym*)b)->ip;
+   return (ia < ib) ? -1 : (ia > ib) ? 1 : 0;
+}
+
+static uint32_t rd_be32 ( const uint8_t* p )
+{
+   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16)
+        | ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+}
+
+static uint64_t rd_be64 ( const uint8_t* p )
+{
+   return ((uint64_t)rd_be32(p) << 32) | (uint64_t)rd_be32(p + 4);
+}
+
+static bool is_hex_ch ( char c )
+{
+   return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static uint8_t hex_val ( char c )
+{
+   if (c >= '0' && c <= '9') return (uint8_t)(c - '0');
+   if (c >= 'a' && c <= 'f') return (uint8_t)(c - 'a' + 10);
+   return (uint8_t)(c - 'A' + 10);
+}
+
+static bool parse_hex_u64 ( const char* s, uint32_t nchars, uint64_t* out )
+{
+   uint64_t v = 0;
+   uint32_t i;
+   for (i = 0; i < nchars; i++) {
+      if (!is_hex_ch(s[i])) return false;
+      v = (v << 4) | hex_val(s[i]);
+   }
+   *out = v;
+   return true;
+}
+
+static bool trace_load_ipcs_dump ( Trace* t, const uint8_t* raw, size_t fsize,
+                                   const char* path )
+{
+   DumpStrBuf sb = { NULL, 0, 0 };
+   DumpMemBuf mb = { NULL, 0, 0 };
+   size_t nrec = fsize / 4160, r;
+   char title[256] = "IPCS TDUMP/SYSMDUMP";
+   bool have_regs = false;
+   uint64_t first_addr = 0;
+   (void)path;
+
+   for (r = 0; r < nrec; r++) {
+      const uint8_t* rec = raw + r * 4160;
+      char c0 = (char)rw_zos_e2a_tbl[rec[0]];
+      char c1 = (char)rw_zos_e2a_tbl[rec[1]];
+      if (r == 0 && ((c0 == 'H' && c1 == 'D') || (c0 == 'C' && c1 == 'V')
+                     || (c0 == 'D' && c1 == 'R'))) {
+         char tb[120];
+         size_t ti = 0, j;
+         for (j = 0; j < 100; j++) {
+            char a = (char)rw_zos_e2a_tbl[rec[64 + j]];
+            if (a >= 0x20 && a <= 0x7e) tb[ti++] = a;
+            else if (ti > 0 && tb[ti - 1] != ' ') tb[ti++] = ' ';
+         }
+         while (ti > 0 && tb[ti - 1] == ' ') ti--;
+         tb[ti] = '\0';
+         if (ti >= 3) snprintf(title, sizeof(title), "IPCS dump: %s", tb);
+      }
+      if (c0 == 'R' && c1 == 'E') {
+         uint32_t k;
+         for (k = 0; k < 16; k++) t->hdr.stop_gpr[k] = rd_be64(rec + 64 + k * 8);
+         t->hdr.stop_ia = rd_be64(rec + 64 + 128);
+         t->hdr.fatalsig = rd_be32(rec + 64 + 136);
+         have_regs = true;
+         continue;
+      }
+      if ((c0 == 'S' && (c1 == ' ' || c1 == 'P')) || (c0 == 'D' && c1 == 'R')) {
+         uint64_t u64_16 = rd_be64(rec + 16);
+         uint64_t u64_8  = rd_be64(rec + 8);
+         uint32_t u32_8  = rd_be32(rec + 8);
+         uint64_t vaddr = 0;
+         if (u64_16 >= 0x1000ULL && (u64_16 & 0xFFFULL) == 0) vaddr = u64_16;
+         else if (u64_8 >= 0x1000ULL && (u64_8 & 0xFFFULL) == 0) vaddr = u64_8;
+         else if (u32_8 >= 0x1000U && (u32_8 & 0xFFFU) == 0) vaddr = (uint64_t)u32_8;
+         if (vaddr != 0) {
+            if (!first_addr) first_addr = vaddr;
+            dmb_put(&mb, vaddr, rec + 64, 4096);
+         }
+      }
+   }
+   if (mb.n == 0 && !have_regs) {
+      free(sb.buf);
+      free(mb.chunks);
+      return false;
+   }
+   if (mb.n > 1) qsort(mb.chunks, mb.n, sizeof(RwFileMemChunk), cmp_mem_chunk);
+   if (!t->hdr.stop_ia) t->hdr.stop_ia = first_addr;
+   if (!t->hdr.stop_gpr[4]) t->hdr.stop_gpr[4] = first_addr;
+
+   t->guest_be         = true;
+   t->hdr.magic        = RW_FILE_MAGIC_0;
+   t->hdr.version      = RW_FILE_VERSION;
+   t->hdr.flags        = 1U;
+   t->hdr.stop_tid     = 1;
+   t->hdr.cmd_str      = dsb_add(&sb, title);
+   t->hdr.reason_str   = dsb_add(&sb, "IPCS 4160B static dump");
+   t->hdr.g_exec_seq   = 1;
+   t->hdr.n_exec       = 1;
+   t->hdr.n_mem        = mb.n;
+   t->hdr.strtab_bytes = sb.used;
+   t->strtab           = sb.buf;
+   t->mems             = mb.chunks;
+   t->execs            = (RwFileExec*)calloc(1, sizeof(RwFileExec));
+   t->execs[0].seq     = 1;
+   t->execs[0].ip      = t->hdr.stop_ia;
+   t->execs[0].sp      = t->hdr.stop_gpr[4];
+   t->execs[0].lr      = t->hdr.stop_gpr[7];
+   t->execs[0].tid     = 1;
+   t->cur_view_exec    = 1;
+   t->mem_store_seq    = 0;
+   t->last_watch_sz    = 8;
+   return true;
+}
+
+static bool trace_load_ceedump ( Trace* t, uint8_t* raw, size_t fsize, const char* path )
+{
+   DumpStrBuf sb = { NULL, 0, 0 };
+   DumpMemBuf mb = { NULL, 0, 0 };
+   RwFileSym* syms = NULL;
+   uint32_t n_syms = 0, cap_syms = 0;
+   uint64_t tb_ips[RW_MAX_FRAMES];
+   uint32_t n_tb = 0;
+   char enclave[256] = "";
+   bool saw_cee = false, saw_gpr = false;
+   size_t sample = fsize < 4096 ? fsize : 4096;
+   size_t ebc_hits = 0, asc_hits = 0, i;
+   char* text;
+   char* p;
+
+   for (i = 0; i < sample; i++) {
+      uint8_t c = raw[i];
+      if (c == 0x40 || c == 0x15 || (c >= 0xC1 && c <= 0xC9) || (c >= 0xD1 && c <= 0xD9)
+          || (c >= 0xE2 && c <= 0xE9))
+         ebc_hits++;
+      if (c == 0x20 || c == '\n' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+         asc_hits++;
+   }
+   text = (char*)malloc(fsize + 2);
+   if (!text) return false;
+   if (ebc_hits > asc_hits) {
+      for (i = 0; i < fsize; i++) {
+         uint8_t c = raw[i];
+         if (c == 0x15 || c == 0x25) text[i] = '\n';
+         else if (c == 0x0d)         text[i] = '\r';
+         else {
+            unsigned char a = rw_zos_e2a_tbl[c];
+            text[i] = a ? (char)a : ' ';
+         }
+      }
+   } else {
+      memcpy(text, raw, fsize);
+   }
+   text[fsize] = '\n';
+   text[fsize + 1] = '\0';
+
+   p = text;
+   while (*p) {
+      char* nl = strchr(p, '\n');
+      char* lp;
+      if (nl) *nl = '\0';
+      if (strstr(p, "CEE3DMP") || strstr(p, "CEEDUMP") || strstr(p, "Condition Information"))
+         saw_cee = true;
+      if (!enclave[0]) {
+         char* e = strstr(p, "Information for enclave ");
+         if (e) {
+            e += 24;
+            while (*e == ' ') e++;
+            snprintf(enclave, sizeof(enclave), "%s", e);
+            {
+               size_t el = strlen(enclave);
+               while (el > 0 && (enclave[el - 1] == '\r' || enclave[el - 1] == ' '))
+                  enclave[--el] = '\0';
+            }
+         }
+      }
+      if (!t->hdr.fatalsig) {
+         if (strstr(p, "CEE3204S") || strstr(p, "S0C4"))      t->hdr.fatalsig = 11;
+         else if (strstr(p, "CEE3201S") || strstr(p, "S0C1")) t->hdr.fatalsig = 4;
+         else if (strstr(p, "CEE3207S") || strstr(p, "S0C7") || strstr(p, "S0C9")) t->hdr.fatalsig = 8;
+         else if (strstr(p, "CEE3206S") || strstr(p, "S0C6")) t->hdr.fatalsig = 7;
+         else if (strstr(p, "U4039"))                          t->hdr.fatalsig = 6;
+      }
+      {
+         char* ia_s = strstr(p, "IA: 0x");
+         if (!ia_s) ia_s = strstr(p, "IA=0x");
+         if (ia_s) t->hdr.stop_ia = strtoull(ia_s + (ia_s[2] == ':' ? 6 : 5), NULL, 16);
+      }
+
+      /* Parse GPR0..GPR15 lines (both LE "GPR0.... HHHHHHHH_LLLLLLLL" and "GPR0=0x...") */
+      lp = p;
+      while ((lp = strstr(lp, "GPR")) != NULL) {
+         char* q = lp + 3;
+         if (*q >= '0' && *q <= '9') {
+            uint32_t r = (uint32_t)(*q - '0');
+            q++;
+            if (*q >= '0' && *q <= '9') { r = r * 10 + (uint32_t)(*q - '0'); q++; }
+            if (r < 16) {
+               while (*q == '.' || *q == ' ' || *q == ':' || *q == '=') q++;
+               if (q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) q += 2;
+               {
+                  uint64_t hi = 0, lo = 0;
+                  if (parse_hex_u64(q, 8, &hi) && q[8] == '_' && parse_hex_u64(q + 9, 8, &lo)) {
+                     t->hdr.stop_gpr[r] = (hi << 32) | lo;
+                     saw_gpr = true;
+                  } else if (parse_hex_u64(q, 16, &hi)) {
+                     t->hdr.stop_gpr[r] = hi;
+                     saw_gpr = true;
+                  } else if (parse_hex_u64(q, 8, &hi)) {
+                     t->hdr.stop_gpr[r] = hi;
+                     saw_gpr = true;
+                  }
+               }
+            }
+         }
+         lp += 3;
+      }
+
+      /* Parse traceback frames: "  #N  0x<ip>  <desc>" */
+      lp = p;
+      while (*lp == ' ' || *lp == '\t') lp++;
+      if (lp[0] == '#' && lp[1] >= '0' && lp[1] <= '9') {
+         char* q = lp + 1;
+         while (*q >= '0' && *q <= '9') q++;
+         while (*q == ' ' || *q == '\t') q++;
+         if (q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) {
+            char* endp = NULL;
+            uint64_t ip = strtoull(q + 2, &endp, 16);
+            if (ip && endp && endp > q + 2) {
+               char fn[128] = "", file[128] = "";
+               uint32_t ln = 0;
+               while (*endp == ' ' || *endp == '\t') endp++;
+               if (endp[0] == '0' && endp[1] == 'x') {
+                  char* col = strstr(endp, ": ");
+                  if (col) endp = col + 2;
+               }
+               {
+                  char* par = strchr(endp, '(');
+                  size_t fl = par ? (size_t)(par - endp) : strlen(endp);
+                  while (fl > 0 && (endp[fl - 1] == ' ' || endp[fl - 1] == '\r')) fl--;
+                  if (fl >= sizeof(fn)) fl = sizeof(fn) - 1;
+                  memcpy(fn, endp, fl);
+                  fn[fl] = '\0';
+                  if (par) {
+                     char* cl = strchr(par + 1, ')');
+                     char* co = strrchr(par + 1, ':');
+                     if (co && (!cl || co < cl) && co[1] >= '0' && co[1] <= '9') {
+                        size_t pl = (size_t)(co - (par + 1));
+                        if (pl >= sizeof(file)) pl = sizeof(file) - 1;
+                        memcpy(file, par + 1, pl);
+                        file[pl] = '\0';
+                        ln = (uint32_t)strtoul(co + 1, NULL, 10);
+                     }
+                  }
+               }
+               if (n_tb < RW_MAX_FRAMES) tb_ips[n_tb++] = ip;
+               if (!t->hdr.stop_ia) t->hdr.stop_ia = ip;
+               if (n_syms == cap_syms) {
+                  cap_syms = cap_syms ? cap_syms * 2 : 32;
+                  syms = (RwFileSym*)realloc(syms, cap_syms * sizeof(RwFileSym));
+               }
+               memset(&syms[n_syms], 0, sizeof(RwFileSym));
+               syms[n_syms].ip       = ip;
+               syms[n_syms].fn_str   = dsb_add(&sb, fn);
+               syms[n_syms].file_str = dsb_add(&sb, file);
+               syms[n_syms].line     = ln;
+               n_syms++;
+            }
+         }
+      }
+
+      /* Parse hex storage lines: optional "[+-]HHHH " prefix (real IBM CEEDUMP),
+         followed by "<8..16 hex addr>  WWWWWWWW WWWWWWWW ..." */
+      {
+         char* sp = lp;
+         if ((sp[0] == '+' || sp[0] == '-') && is_hex_ch(sp[1])) {
+            char* oq = sp + 1;
+            while (is_hex_ch(*oq)) oq++;
+            if (*oq == ' ') {
+               while (*oq == ' ') oq++;
+               sp = oq;
+            }
+         }
+         if (is_hex_ch(sp[0])) {
+            uint32_t alen = 0;
+            while (is_hex_ch(sp[alen]) && alen < 17) alen++;
+            if (alen >= 8 && alen <= 16 && sp[alen] == ' ' && sp[alen + 1] == ' ') {
+               uint64_t addr = 0;
+               if (parse_hex_u64(sp, alen, &addr)) {
+                  char* q = sp + alen;
+                  uint8_t bytes[16];
+                  uint32_t nb = 0, w;
+                  for (w = 0; w < 4; w++) {
+                     uint64_t word = 0;
+                     while (*q == ' ') q++;
+                     if (!parse_hex_u64(q, 8, &word) || (q[8] != ' ' && q[8] != '\0' && q[8] != '\r'))
+                        break;
+                     bytes[nb++] = (uint8_t)((word >> 24) & 0xFFU);
+                     bytes[nb++] = (uint8_t)((word >> 16) & 0xFFU);
+                     bytes[nb++] = (uint8_t)((word >> 8)  & 0xFFU);
+                     bytes[nb++] = (uint8_t)(word & 0xFFU);
+                     q += 8;
+                  }
+                  if (nb >= 4) dmb_put(&mb, addr, bytes, nb);
+               }
+            }
+         }
+      }
+
+      if (!nl) break;
+      p = nl + 1;
+   }
+   free(text);
+
+   if (!saw_cee && !saw_gpr && mb.n == 0 && n_tb == 0) {
+      free(sb.buf);
+      free(mb.chunks);
+      free(syms);
+      fprintf(stderr, "valgrind-rewind: '%s' is not a .rw trace, LE CEEDUMP, or IPCS dump\n", path);
+      return false;
+   }
+
+   if (mb.n > 1) qsort(mb.chunks, mb.n, sizeof(RwFileMemChunk), cmp_mem_chunk);
+   if (n_syms > 1) qsort(syms, n_syms, sizeof(RwFileSym), cmp_sym_ip);
+
+   t->guest_be         = true;
+   t->hdr.magic        = RW_FILE_MAGIC_0;
+   t->hdr.version      = RW_FILE_VERSION;
+   t->hdr.flags        = 1U;
+   t->hdr.stop_tid     = 1;
+   t->hdr.cmd_str      = dsb_add(&sb, enclave[0] ? enclave : path);
+   t->hdr.reason_str   = dsb_add(&sb, "LE CEEDUMP static dump");
+   t->hdr.n_syms       = n_syms;
+   t->hdr.n_mem        = mb.n;
+   t->hdr.strtab_bytes = sb.used;
+   t->strtab           = sb.buf;
+   t->syms             = syms;
+   t->mems             = mb.chunks;
+
+   if (n_tb > 0) {
+      uint32_t k;
+      uint64_t base_sp = t->hdr.stop_gpr[4] ? t->hdr.stop_gpr[4] : 0x50000000ULL;
+      t->hdr.n_exec     = n_tb;
+      t->hdr.g_exec_seq = n_tb;
+      t->execs = (RwFileExec*)calloc(n_tb, sizeof(RwFileExec));
+      for (k = 0; k < n_tb; k++) {
+         uint32_t fi = n_tb - 1 - k;
+         t->execs[k].seq = (uint64_t)(k + 1);
+         t->execs[k].ip  = tb_ips[fi];
+         t->execs[k].sp  = base_sp + (uint64_t)fi * 0x100ULL;
+         t->execs[k].lr  = (fi + 1 < n_tb) ? tb_ips[fi + 1] : t->hdr.stop_gpr[7];
+         t->execs[k].tid = 1;
+      }
+   } else {
+      t->hdr.n_exec     = 1;
+      t->hdr.g_exec_seq = 1;
+      t->execs = (RwFileExec*)calloc(1, sizeof(RwFileExec));
+      t->execs[0].seq = 1;
+      t->execs[0].ip  = t->hdr.stop_ia;
+      t->execs[0].sp  = t->hdr.stop_gpr[4];
+      t->execs[0].lr  = t->hdr.stop_gpr[7];
+      t->execs[0].tid = 1;
+   }
+   t->cur_view_exec = t->hdr.g_exec_seq;
+   t->mem_store_seq = 0;
+   t->last_watch_sz = 8;
+   return true;
+}
+
+static bool trace_load_static_dump ( Trace* t, const char* path )
+{
+   FILE* f = fopen(path, "rb");
+   long fsz;
+   uint8_t* raw;
+   bool ok;
+   memset(t, 0, sizeof(*t));
+   if (!f) {
+      fprintf(stderr, "valgrind-rewind: cannot open '%s'\n", path);
+      return false;
+   }
+   if (fseek(f, 0, SEEK_END) != 0 || (fsz = ftell(f)) <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+      fprintf(stderr, "valgrind-rewind: '%s' is empty or unreadable\n", path);
+      fclose(f);
+      return false;
+   }
+   if ((size_t)fsz > (256UL << 20)) {
+      fprintf(stderr, "valgrind-rewind: '%s' exceeds 256MB static dump limit\n", path);
+      fclose(f);
+      return false;
+   }
+   raw = (uint8_t*)malloc((size_t)fsz);
+   if (!raw || !read_exact(f, raw, (size_t)fsz)) {
+      free(raw);
+      fclose(f);
+      return false;
+   }
+   fclose(f);
+
+   /* Check for IBM IPCS 4160-byte FBS TDUMP / SYSMDUMP */
+   if ((size_t)fsz >= 4160 && ((size_t)fsz % 4160) == 0) {
+      char c0 = (char)rw_zos_e2a_tbl[raw[0]];
+      char c1 = (char)rw_zos_e2a_tbl[raw[1]];
+      if ((c0 == 'D' && c1 == 'R') || (c0 == 'C' && c1 == 'V')
+          || (c0 == 'S' && (c1 == ' ' || c1 == 'P'))
+          || (c0 == 'A' && c1 == 'S') || (c0 == 'H' && c1 == 'D')
+          || (c0 == 'R' && c1 == 'E')) {
+         ok = trace_load_ipcs_dump(t, raw, (size_t)fsz, path);
+         free(raw);
+         if (ok) return true;
+         trace_free(t);
+         return false;
+      }
+   }
+
+   ok = trace_load_ceedump(t, raw, (size_t)fsz, path);
+   free(raw);
+   return ok;
 }
 
 /*--------------------------------------------------------------------*/
@@ -1300,10 +1802,11 @@ static void cmd_goto_fn ( Trace* t, const char* pat )
 static void print_sys_rec ( const Trace* t, const RwFileSys* sy )
 {
    const char* tag = (sy->kind == RW_EV_LOCK)   ? "LCK"
-                   : (sy->kind == RW_EV_SIGNAL) ? "SIG" : "SYS";
+                   : (sy->kind == RW_EV_SIGNAL) ? "SIG"
+                   : (sy->kind == RW_EV_ZOS)    ? "ZOS" : "SYS";
    const char* nm  = sy->name_str ? tstr(t, sy->name_str) : "sys";
    const char* det = sy->detail_str ? tstr(t, sy->detail_str) : "";
-   char extra[160];
+   char extra[256];
    size_t pos = 0;
    extra[0] = '\0';
 
@@ -1313,15 +1816,24 @@ static void print_sys_rec ( const Trace* t, const RwFileSys* sy )
              nm, sy->arg0, det[0] ? " " : "", det);
       return;
    }
+   if (sy->kind == RW_EV_ZOS) {
+      printf("  #%" PRIu64 " [seq=%" PRIu64 " store=%" PRIu64 " T%u %s] %s%s%s (arg0=0x%" PRIx64 " arg1=0x%" PRIx64 ")\n",
+             sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag,
+             nm, det[0] ? " " : "", det, sy->arg0, sy->arg1);
+      return;
+   }
    if (sy->kind == RW_EV_LOCK) {
-      if (sy->err_no)
-         printf("  #%" PRIu64 " [seq=%" PRIu64 " store=%" PRIu64 " T%u %s] %s(0x%" PRIx64 ") ret=%" PRId64 " errno=%d\n",
+      if (sy->err_no) {
+         const char* en = rw_zos_errno_name((int)sy->err_no);
+         printf("  #%" PRIu64 " [seq=%" PRIu64 " store=%" PRIu64 " T%u %s] %s(0x%" PRIx64 ") ret=%" PRId64 " errno=%d%s%s%s\n",
                 sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag,
-                nm, sy->arg0, sy->ret_val, (int)sy->err_no);
-      else
+                nm, sy->arg0, sy->ret_val, (int)sy->err_no,
+                en ? "(" : "", en ? en : "", en ? ")" : "");
+      } else {
          printf("  #%" PRIu64 " [seq=%" PRIu64 " store=%" PRIu64 " T%u %s] %s(0x%" PRIx64 ") ret=%" PRId64 "\n",
                 sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag,
                 nm, sy->arg0, sy->ret_val);
+      }
       return;
    }
 
@@ -1334,8 +1846,24 @@ static void print_sys_rec ( const Trace* t, const RwFileSys* sy )
       pos += (size_t)snprintf(extra + pos, sizeof(extra) - pos, " arg0=%" PRIu64, sy->arg0);
 
    pos += (size_t)snprintf(extra + pos, sizeof(extra) - pos, " ret=%" PRId64, sy->ret_val);
-   if (sy->err_no != 0)
-      pos += (size_t)snprintf(extra + pos, sizeof(extra) - pos, " errno=%d", (int)sy->err_no);
+   if (sy->err_no != 0) {
+      const char* en = rw_zos_errno_name((int)sy->err_no);
+      if (en)
+         pos += (size_t)snprintf(extra + pos, sizeof(extra) - pos,
+                                 " errno=%d(%s)", (int)sy->err_no, en);
+      else
+         pos += (size_t)snprintf(extra + pos, sizeof(extra) - pos,
+                                 " errno=%d", (int)sy->err_no);
+   }
+   if (sy->err_rsn != 0) {
+      const char* jrn = rw_zos_jr_name(sy->err_rsn);
+      if (jrn)
+         pos += (size_t)snprintf(extra + pos, sizeof(extra) - pos,
+                                 " errno2=0x%08x(%s)", sy->err_rsn, jrn);
+      else
+         pos += (size_t)snprintf(extra + pos, sizeof(extra) - pos,
+                                 " errno2=0x%08x", sy->err_rsn);
+   }
 
    if (sy->first8 != 0) {
       uint8_t raw[8];
@@ -1365,7 +1893,8 @@ static void cmd_events ( const Trace* t, uint64_t count, uint32_t filter_kind )
    const char* label = (filter_kind == RW_EV_SYSCALL) ? "syscalls"
                      : (filter_kind == RW_EV_LOCK)    ? "lock events"
                      : (filter_kind == RW_EV_SIGNAL)  ? "signals"
-                     : "events (syscalls/locks/signals)";
+                     : (filter_kind == RW_EV_ZOS)     ? "z/OS events"
+                     : "events (syscalls/locks/signals/zos)";
 
    if (!t->hdr.n_sys) { printf("No %s recorded.\n", label); return; }
    for (i = (int64_t)t->hdr.n_sys - 1; i >= 0 && n < max_c; i--) {
@@ -1443,6 +1972,161 @@ static void cmd_rheap ( Trace* t, uint64_t a, bool want_free )
       (void)print_heap_info(t, hr->ptr, true);
       er = get_exec(t, t->cur_view_exec);
       if (er) print_loc(t, er);
+   }
+}
+
+static void cmd_abend ( Trace* t )
+{
+   const char* ab = NULL;
+   const char* ce = NULL;
+   const char* ds = NULL;
+   const RwFileExec* er = get_exec(t, t->cur_view_exec);
+   uint64_t ia = er ? er->ip : t->hdr.stop_ia;
+   uint64_t sp = er ? er->sp : t->hdr.stop_gpr[4];
+   uint64_t lr = er ? er->lr : t->hdr.stop_gpr[7];
+   char desc[256];
+   uint32_t i;
+
+   rw_zos_abend_info(t->hdr.fatalsig, &ab, &ce, &ds);
+   printf("z/OS Abend / LE Condition Analysis:\n");
+   printf("  System Abend : %s   LE Condition: %s\n", ab, ce);
+   printf("  Description  : %s\n", ds);
+   printf("  Signal/Exit  : sig=%u  exit_rc=%" PRId64 "  tid=T%u  seq=%" PRIu64 "/%" PRIu64 "\n",
+          t->hdr.fatalsig, t->hdr.exit_rc,
+          er ? er->tid : t->hdr.stop_tid, t->cur_view_exec, t->hdr.g_exec_seq);
+   printf("  Location     : IA=0x%016" PRIx64 "  SP(r4)=0x%016" PRIx64 "  LR(r7)=0x%016" PRIx64 "\n",
+          ia, sp, lr);
+   if (ia) {
+      describe_ip(t, ia, desc, sizeof(desc));
+      printf("  Instruction  : %s\n", desc);
+   }
+   for (i = 0; i < 16; i++) {
+      uint64_t rv = get_active_gpr(t, i);
+      uint8_t b = 0;
+      if (rv >= 0x1000ULL && (rv & 0xFFFFFFFF00000000ULL) == 0 && !vmem_read_byte(t, rv, &b)) {
+         printf("  Suspect GPR  : r%u=0x%016" PRIx64 " (non-addressable / low-32 or poisoned)\n",
+                i, rv);
+      }
+   }
+   if (t->hdr.fatalsig > 0 && t->hdr.n_store > 0)
+      auto_blame(t);
+}
+
+static void cmd_ceedump ( Trace* t, const char* path )
+{
+   FILE* saved_out = rw_out;
+   FILE* f = NULL;
+   const char* ab = NULL;
+   const char* ce = NULL;
+   const char* ds = NULL;
+   const RwFileExec* er = get_exec(t, t->cur_view_exec);
+   uint64_t ia = er ? er->ip : t->hdr.stop_ia;
+   uint64_t sp = er ? er->sp : t->hdr.stop_gpr[4];
+   const RwFileSym* sym = find_sym(t, ia);
+   const char* fn  = (sym && sym->fn_str)   ? tstr(t, sym->fn_str)   : "<unknown>";
+   const char* sfn = (sym && sym->file_str) ? tstr(t, sym->file_str) : "<unknown>";
+   uint32_t sln = sym ? sym->line : 0;
+   uint32_t nf, i;
+
+   if (path && path[0]) {
+      f = fopen(path, "w");
+      if (!f) {
+         printf("ceedump: failed to open '%s' for writing.\n", path);
+         return;
+      }
+      rw_out = f;
+   }
+
+   rw_zos_abend_info(t->hdr.fatalsig, &ab, &ce, &ds);
+   printf("CEE3DMP V2 R5.0: Rewind Time-Travel CEEDUMP (seq=%" PRIu64 "/%" PRIu64 ", store=%" PRIu64 "/%" PRIu64 ")\n"
+          "Information for enclave %s\n\n"
+          "Condition Information for Active Routines\n"
+          "  Condition Information for %s (DSA address 0x%016" PRIx64 ")\n"
+          "    Current Condition:\n"
+          "      %s %s (System Abend %s, signal=%u, exit_rc=%" PRId64 ")\n"
+          "    Location:\n"
+          "      Program Unit: %s  Entry: %s  Statement: %u  IA: 0x%016" PRIx64 "\n\n",
+          t->cur_view_exec, t->hdr.g_exec_seq, t->mem_store_seq, t->hdr.g_store_seq,
+          t->hdr.cmd_str ? tstr(t, t->hdr.cmd_str) : "<unknown>",
+          fn, sp, ce, ds, ab, t->hdr.fatalsig, t->hdr.exit_rc,
+          sfn, fn, sln, ia);
+
+   printf("Traceback:\n");
+   nf = build_frames(t);
+   for (i = 0; i < nf; i++) {
+      char desc[256];
+      describe_ip(t, t->frames[i].ip, desc, sizeof(desc));
+      printf("  #%u  0x%016" PRIx64 "  %s\n", i, t->frames[i].ip, desc);
+   }
+
+   printf("\nMachine State:\n  Saved Registers:\n");
+   for (i = 0; i < 16; i += 2) {
+      uint64_t v0 = get_active_gpr(t, i);
+      uint64_t v1 = get_active_gpr(t, i + 1);
+      printf("    GPR%-2u.... %08" PRIx64 "_%08" PRIx64 "   GPR%-2u.... %08" PRIx64 "_%08" PRIx64 "\n",
+             i, (v0 >> 32) & 0xFFFFFFFFULL, v0 & 0xFFFFFFFFULL,
+             i + 1, (v1 >> 32) & 0xFFFFFFFFULL, v1 & 0xFFFFFFFFULL);
+   }
+
+   printf("\nStorage around active registers (rewound memory state):\n");
+   {
+      uint64_t dumped[16];
+      uint32_t nd = 0, oi;
+      const uint32_t order[6] = { 4, 1, 2, 3, 7, 15 };
+      for (oi = 0; oi < 6; oi++) {
+         uint32_t r = order[oi];
+         uint64_t base = get_active_gpr(t, r) & ~(uint64_t)0xFULL;
+         bool dup = false;
+         uint8_t b0 = 0;
+         uint32_t d, row;
+         if (base < 0x1000ULL || !vmem_read_byte(t, base, &b0)) continue;
+         for (d = 0; d < nd; d++) if (dumped[d] == base) { dup = true; break; }
+         if (dup) continue;
+         dumped[nd++] = base;
+         printf("  Storage around GPR%u (0x%016" PRIx64 "):\n", r, base);
+         for (row = 0; row < 4; row++) {
+            uint64_t ra = base + row * 16;
+            uint8_t bp[16];
+            char asc[17], ebc[17];
+            uint32_t j, w[4];
+            bool any = false;
+            for (j = 0; j < 16; j++) {
+               if (vmem_read_byte(t, ra + j, &bp[j])) any = true;
+               else bp[j] = 0;
+               asc[j] = (bp[j] >= 0x20 && bp[j] <= 0x7e) ? (char)bp[j] : '.';
+               ebc[j] = cp1047_to_ascii(bp[j]);
+            }
+            if (!any) break;
+            asc[16] = '\0';
+            ebc[16] = '\0';
+            for (j = 0; j < 4; j++)
+               w[j] = ((uint32_t)bp[j*4]<<24)|((uint32_t)bp[j*4+1]<<16)
+                    | ((uint32_t)bp[j*4+2]<<8)|bp[j*4+3];
+            printf("    %016" PRIx64 "  %08x %08x %08x %08x  *%s*  E*%s*\n",
+                   ra, w[0], w[1], w[2], w[3], asc, ebc);
+         }
+      }
+   }
+
+   if (t->hdr.n_sys > 0) {
+      const RwFileSys* rec[16];
+      uint32_t n = 0;
+      int64_t k;
+      for (k = (int64_t)t->hdr.n_sys - 1; k >= 0 && n < 16; k--) {
+         if (t->syss[k].exec_seq <= t->cur_view_exec) rec[n++] = &t->syss[k];
+      }
+      if (n > 0) {
+         printf("\nRecent z/OS & Syscall Timeline:\n");
+         for (k = (int64_t)n - 1; k >= 0; k--) print_sys_rec(t, rec[k]);
+      }
+   }
+
+   printf("\nEnd of Rewind CEEDUMP.\n");
+   if (f) {
+      fclose(f);
+      rw_out = saved_out;
+      printf("valgrind-rewind: wrote LE CEEDUMP to '%s' (at seq=%" PRIu64 ", %s / %s)\n",
+             path, t->cur_view_exec, ab, ce);
    }
 }
 
@@ -1982,6 +2666,10 @@ static bool exec_cmd ( Trace* t, const char* line )
              "  syscalls [N]        native syscalls (args, ret, errno, path)\n"
              "  locks [N] / signals pthread sync events / delivered & fatal signals\n"
              "  rsys|rlock|rsig [p] rewind to prev syscall (or 'err') / lock / signal\n"
+             "  events/syscalls/locks/signals/zos [N]  unified & filtered event timeline\n"
+             "  rsys/rlock/rsig/rzos [pat|err]         reverse to prev matching event\n"
+             "  abend                                  z/OS S0Cx/CEE32xx analysis & blame\n"
+             "  ceedump [file]                         export LE CEEDUMP at rewound state\n"
              "  threads / thread T  thread summary / jump to thread T\n"
              "  mark|jump <name>    save / jump to bookmark (marks lists all)\n"
              "  diff [s1] [s2]      net memory changes between seq s1 and s2\n"
@@ -2235,14 +2923,26 @@ static bool exec_cmd ( Trace* t, const char* line )
       cmd_events(t, *p ? parse_val(t, p, NULL, NULL) : 24, RW_EV_LOCK);
    } else if (strcmp(cmd, "signals") == 0) {
       cmd_events(t, *p ? parse_val(t, p, NULL, NULL) : 24, RW_EV_SIGNAL);
-   } else if (strcmp(cmd, "rsys") == 0 || strcmp(cmd, "rlock") == 0 || strcmp(cmd, "rsig") == 0) {
+   } else if (strcmp(cmd, "zos") == 0) {
+      cmd_events(t, *p ? parse_val(t, p, NULL, NULL) : 24, RW_EV_ZOS);
+   } else if (strcmp(cmd, "rsys") == 0 || strcmp(cmd, "rlock") == 0
+              || strcmp(cmd, "rsig") == 0 || strcmp(cmd, "rzos") == 0) {
       uint32_t fk = (strcmp(cmd, "rsys") == 0) ? RW_EV_SYSCALL
-                  : (strcmp(cmd, "rlock") == 0) ? RW_EV_LOCK : RW_EV_SIGNAL;
+                  : (strcmp(cmd, "rlock") == 0) ? RW_EV_LOCK
+                  : (strcmp(cmd, "rzos") == 0)  ? RW_EV_ZOS : RW_EV_SIGNAL;
       char pat[128]; size_t pi = 0;
       while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && pi < sizeof(pat) - 1)
          pat[pi++] = *p++;
       pat[pi] = '\0';
       cmd_rev_event(t, fk, pat);
+   } else if (strcmp(cmd, "abend") == 0) {
+      cmd_abend(t);
+   } else if (strcmp(cmd, "ceedump") == 0) {
+      char fpath[256]; size_t fi = 0;
+      while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && fi < sizeof(fpath) - 1)
+         fpath[fi++] = *p++;
+      fpath[fi] = '\0';
+      cmd_ceedump(t, fpath);
    } else if (strcmp(cmd, "ralloc") == 0 || strcmp(cmd, "rfree") == 0) {
       bool want_free = (strcmp(cmd, "rfree") == 0);
       bool ok = true;
@@ -2489,8 +3189,11 @@ int main ( int argc, char** argv )
       } else if (strncmp(argv[i], "--gdb=", 6) == 0) {
          gdb_mode = true;
          gdb_port = atoi(argv[i] + 6);
+      } else if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
+         trace_path = argv[++i];
       } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-         printf("Usage: valgrind-rewind [OPTIONS] <trace.rw>\n"
+         printf("Usage: valgrind-rewind [OPTIONS] <trace.rw | CEEDUMP | IPCS.dump>\n"
+                "  --dump <file>            open a static z/OS CEEDUMP or IPCS 4160B dump\n"
                 "  -c, --commands <c1; c2>  run scripted rewind commands\n"
                 "  -q, --quiet              suppress initial crash/exit summary\n"
                 "  --dap                    run VS Code Debug Adapter Protocol over stdio\n"

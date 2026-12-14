@@ -59,3 +59,9 @@
    Memcheck:Value8
    fun:mktemp
 }
+{
+   LE: CEEMMGF/CEEMMGET message formatter (e.g. CEE3594I from dlsym) tests uninit padding
+   Memcheck:Cond
+   fun:CEEMMGF
+   fun:CEEMMGET
+}

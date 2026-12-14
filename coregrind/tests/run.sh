@@ -179,6 +179,9 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
   "$BDIR/rewind-s390x-zos" --app-only=yes --record-from=step_update --commands="find 0xdeadbeef; rw; regs; status; q" ./rewind_test > rw_v3a.out 2>&1
   "$BDIR/rewind-s390x-zos" --app-only=yes --stop-at=step_update --commands="regs; c" ./rewind_test crash > rw_v3b.out 2>&1 || true
   check "rewind: app-only + record-from + hist regs + continue" 'grep -q "Rewind: recording started at .step_update." rw_v3a.out && grep -q "Historical GPR snapshot at function entry" rw_v3a.out && grep -q "r1 =0x123456789abcdef0" rw_v3a.out && grep -q "noop_elided=" rw_v3a.out && grep -q "Resuming execution from .step_update." rw_v3b.out && grep -q "Auto-blame: register .* holds unreadable address 0xdeadbeef" rw_v3b.out'
+  # Rewind v0.4: --fast=yes + calls + goto-fn + multi-hop blame + heap alloc/free lifecycle
+  "$BDIR/rewind-s390x-zos" --fast=yes --commands="calls 12; gf step_update; blame 0xdeadbeef; blame 0xfeedfacecafebeef; heap; q" ./rewind_test > rw_v4.out 2>&1
+  check "rewind: fast + calls + goto-fn + blame + heap" 'grep -q "Recent function calls" rw_v4.out && grep -q "Jumped to call .step_update." rw_v4.out && grep -q "args: r1=0x123456789abcdef0" rw_v4.out && grep -q "\[hop 1\].*write of 0xdeadbeef" rw_v4.out && grep -q "\[hop 2\] prior write" rw_v4.out && grep -q "Heap block:.*64B block" rw_v4.out && grep -q "FREED.*step_heap" rw_v4.out'
 fi
 # dlsym miss on global symbol object (triggers LE CEE3594I -> CEEHDSFX root-frame stack walk)
 if [ -x "$BDIR/none-s390x-zos" ]; then

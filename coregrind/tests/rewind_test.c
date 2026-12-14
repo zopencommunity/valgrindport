@@ -41,6 +41,16 @@ static int crash_use(volatile int* p)
    return *p;
 }
 
+__attribute__((noinline))
+static void step_heap(void)
+{
+   volatile uint64_t* blk = (volatile uint64_t*)malloc(64);
+   if (blk) {
+      blk[0] = 0xfeedfacecafebeefULL;
+      free((void*)blk);
+   }
+}
+
 int main(int argc, char** argv)
 {
    if (argc > 1 && strcmp(argv[1], "addr") == 0) {
@@ -51,6 +61,7 @@ int main(int argc, char** argv)
    fflush(stdout);
    step_init();
    step_update(0x123456789abcdef0ULL);
+   step_heap();
    step_corrupt();
    if (argc > 1 && strcmp(argv[1], "crash") == 0) {
       volatile int* bad = (volatile int*)(uintptr_t)rw_target;

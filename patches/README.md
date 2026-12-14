@@ -913,8 +913,12 @@ DLCB DLL leak roots, stack-trace object names, `fork()`, ESA/390
     write, and recent stores tagged with `[syscall:<name>]` with
     redundant `old == new` no-op stores elided), `--dump-on-nonzero=yes`,
     `--app-only=yes` (skipping LE/system instruction logging while keeping
-    exact store rollback), `--record-from=<func>`, function-entry
-    historical GPR snapshots (`--reg-log`), resumable `--stop-at=<func>`
+    exact store rollback), `--trace-mode=insn|bb|line` & `--fast=yes`
+    (with a 4KB readable-page cache and exact per-store IP tagging),
+    `--record-from=<func>`, function-entry historical GPR snapshots
+    (`--reg-log`, `calls`, `gf`/`goto-fn`), heap alloc/free lifecycle
+    tracking (`--heap-log`, `heap`, automatic Use-After-Free auto-blame),
+    multi-hop data-flow `blame`, resumable `--stop-at=<func>`
     (`c`/`continue`), and interactive (`--interactive=yes`) or scripted
     (`--commands=...`) time-travel commands (`b`/`f`, `bl`/`fl`,
     `list`/`src`, `regs`, `$r0..$r15`/`$sp`/`$lr`/`$ia` arguments, `goto`,
@@ -931,8 +935,8 @@ DLCB DLL leak roots, stack-trace object names, `fork()`, ESA/390
     `dlsym` misses raising `CEE3594I`, as used by `curl 8.24.0` /
     `OpenSSL 4.1.1`).
   - Covered by `coregrind/tests/rewind_test.c` and `dlsym: miss (CEE3594I
-    root unwind)` in `coregrind/tests/run.sh` (54/54 in `run.sh`,
-    `totalTests:76` / `actualFailures:0` in `zopen_vg_check`).
+    root unwind)` in `coregrind/tests/run.sh` (55/55 in `run.sh`,
+    `totalTests:77` / `actualFailures:0` in `zopen_vg_check`).
 
 `coregrind/zos-todo.c` names what is left (10 stubs, each a panic
 naming itself: Linux `do_syscall_for_client_WRK`, ELF/PDB debuginfo,

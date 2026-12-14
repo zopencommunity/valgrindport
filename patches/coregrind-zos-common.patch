@@ -517,20 +517,38 @@ index ab584eb..5f14a04 100644
  /*--------------------------------------------------------------------*/
  /*--- end                                                          ---*/
 diff --git a/coregrind/m_debuginfo/d3basics.c b/coregrind/m_debuginfo/d3basics.c
-index 485213d..aa40819 100644
+index 485213d..9049fb2 100644
 --- a/coregrind/m_debuginfo/d3basics.c
 +++ b/coregrind/m_debuginfo/d3basics.c
-@@ -543,7 +543,7 @@ static Bool get_Dwarf_Reg( /*OUT*/Addr* a, Word regno, const RegSummary* regs )
- #  elif defined(VGP_arm_linux)
-    if (regno == 13) { *a = regs->sp; return True; }
-    if (regno == 11) { *a = regs->fp; return True; } 
--#  elif defined(VGP_s390x_linux)
-+#  elif (defined(VGP_s390x_linux) || defined(VGP_s390x_zos))
+@@ -546,6 +546,9 @@ static Bool get_Dwarf_Reg( /*OUT*/Addr* a, Word regno, const RegSummary* regs )
+ #  elif defined(VGP_s390x_linux)
     if (regno == 15) { *a = regs->sp; return True; }
     if (regno == 11) { *a = regs->fp; return True; }
++#  elif defined(VGP_s390x_zos)
++   if (regno == 4)  { *a = regs->sp; return True; }
++   if (regno == 8)  { *a = regs->fp; return True; }
  #  elif defined(VGP_mips32_linux) || defined(VGP_nanomips_linux)
+    if (regno == 29) { *a = regs->sp; return True; }
+    if (regno == 30) { *a = regs->fp; return True; }
+@@ -567,6 +570,16 @@ static Bool get_Dwarf_Reg( /*OUT*/Addr* a, Word regno, const RegSummary* regs )
+ /* Convert a stated address to an actual address */
+ static Bool bias_address( Addr* a, const DebugInfo* di )
+ {
++#  if defined(VGO_zos)
++   /* On z/OS GOFF, C_WSA64 (data) and C_CODE64 (text) both start at
++      class-relative SVMA 0; DW_OP_addr in variable locations targets WSA. */
++   if (di->data_present
++       && di->data_size > 0
++       && *a >= di->data_debug_svma && *a < di->data_debug_svma + di->data_size) {
++      *a += di->data_debug_bias;
++      return True;
++   }
++#  endif
+    if (di->text_present
+        && di->text_size > 0
+        && *a >= di->text_debug_svma && *a < di->text_debug_svma + di->text_size) {
 diff --git a/coregrind/m_debuginfo/debuginfo.c b/coregrind/m_debuginfo/debuginfo.c
-index 6f3c281..bb6428c 100644
+index 6f3c281..85ed305 100644
 --- a/coregrind/m_debuginfo/debuginfo.c
 +++ b/coregrind/m_debuginfo/debuginfo.c
 @@ -31,7 +31,9 @@
@@ -580,13 +598,15 @@ index 6f3c281..bb6428c 100644
     is_rx_map = seg->hasR && seg->hasX && !seg->hasW;
     is_rw_map = seg->hasR && seg->hasW;
  #  else
-@@ -1514,10 +1516,101 @@ void VG_(load_di)( DebugInfo *di, Addr a)
+@@ -1514,10 +1516,108 @@ void VG_(load_di)( DebugInfo *di, Addr a)
  /* Attempt to load DebugInfo with a text segment containing A,
     if such a debuginfo hasn't already been loaded.  */
  
 +#if defined(VGO_zos)
 +extern Bool ML_(read_zos_debug_info)( DebugInfo* di, const HChar* name,
-+                                      Addr load_a, SizeT load_len );
++                                      Addr load_a, SizeT load_len,
++                                      Addr wsa_a, SizeT wsa_len );
++extern Bool VG_(zos_objinfo_wsa)( Addr a, Addr* wsa_out, SizeT* wsa_len_out );
 +
 +typedef struct {
 +   Addr         load_a;
@@ -655,8 +675,12 @@ index 6f3c281..bb6428c 100644
 +      zos_di_tried_used++;
 +   }
 +
-+   di = alloc_DebugInfo( name );
-+   if (ML_(read_zos_debug_info)( di, name, load_a, load_len )) {
++   {
++      Addr wsa_a = 0;
++      SizeT wsa_len = 0;
++      (void)VG_(zos_objinfo_wsa)( a, &wsa_a, &wsa_len );
++      di = alloc_DebugInfo( name );
++      if (ML_(read_zos_debug_info)( di, name, load_a, load_len, wsa_a, wsa_len )) {
 +      caches__invalidate();
 +      ML_(canonicaliseTables)( di );
 +      /* Valid from epoch 1 so ExeContexts recorded before lazy load resolve. */
@@ -667,6 +691,7 @@ index 6f3c281..bb6428c 100644
 +      debugInfo_list  = di;
 +   } else {
 +      free_DebugInfo( di );
++   }
 +   }
 +   loading = False;
 +}
@@ -682,7 +707,7 @@ index 6f3c281..bb6428c 100644
     di = VG_(find_DebugInfo)(VG_(current_DiEpoch)(), a);
     if (di != NULL)
        VG_(di_load_di)(di);
-@@ -1892,7 +1985,7 @@ void VG_(di_notify_pdb_debuginfo)( Int fd_obj, Addr avma_obj,
+@@ -1892,7 +1992,7 @@ void VG_(di_notify_pdb_debuginfo)( Int fd_obj, Addr avma_obj,
     if (pdbname) ML_(dinfo_free)(pdbname);
  }
  
@@ -691,7 +716,7 @@ index 6f3c281..bb6428c 100644
  
  #if defined(VGO_darwin) && DARWIN_VERS >= DARWIN_11_00
  // Special version of VG_(di_notify_mmap) specifically to read debug info from the DYLD Shared Cache (DSC)
-@@ -2235,6 +2328,9 @@ static void search_all_loctabs ( DiEpoch ep, Addr ptr,
+@@ -2235,6 +2335,9 @@ static void search_all_loctabs ( DiEpoch ep, Addr ptr,
  {
     Word       lno;
     DebugInfo* di;
@@ -701,7 +726,7 @@ index 6f3c281..bb6428c 100644
     for (di = debugInfo_list; di != NULL; di = di->next) {
        if (!is_DI_valid_for_epoch(di, ep))
           continue;
-@@ -2310,6 +2406,114 @@ static void sym_name_cache__invalidate ( void ) {
+@@ -2310,6 +2413,114 @@ static void sym_name_cache__invalidate ( void ) {
     Also, the returned string is owned by "somebody else". Callers must
     not free it or modify it. */
  static
@@ -816,7 +841,7 @@ index 6f3c281..bb6428c 100644
  Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
                      Bool do_below_main_renaming,
                      DiEpoch ep, Addr a, const HChar** buf,
-@@ -2336,9 +2540,17 @@ Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
+@@ -2336,9 +2547,17 @@ Bool get_sym_name ( Bool do_cxx_demangling, Bool do_z_demangling,
        se->sym_epoch = ep;
        se->sym_avma = a;
        se->isText = findText;
@@ -836,7 +861,7 @@ index 6f3c281..bb6428c 100644
           vg_assert(di->symtab[sno].pri_name);
           se->sym_name = di->symtab[sno].pri_name;
           se->offset = a - di->symtab[sno].avmas.main;
-@@ -2562,7 +2774,7 @@ Vg_FnNameKind VG_(get_fnname_kind) ( const HChar* name )
+@@ -2562,7 +2781,7 @@ Vg_FnNameKind VG_(get_fnname_kind) ( const HChar* name )
        return Vg_FnNameMain;
  
     } else if (
@@ -845,7 +870,7 @@ index 6f3c281..bb6428c 100644
         VG_STREQ("__libc_start_main",  name) ||  // glibc glibness
         VG_STREQ("__libc_start_call_main",  name) ||  // glibc glibness
         VG_STREQN(18, "__libc_start_main.", name) || // gcc optimization
-@@ -2659,6 +2871,13 @@ Bool VG_(get_objname) ( DiEpoch ep, Addr a, const HChar** objname )
+@@ -2659,6 +2878,13 @@ Bool VG_(get_objname) ( DiEpoch ep, Addr a, const HChar** objname )
        *objname = filename;
        return True;
     }
@@ -859,7 +884,7 @@ index 6f3c281..bb6428c 100644
     return False;
  }
  
-@@ -2669,6 +2888,9 @@ DebugInfo* VG_(find_DebugInfo) ( DiEpoch ep, Addr a )
+@@ -2669,6 +2895,9 @@ DebugInfo* VG_(find_DebugInfo) ( DiEpoch ep, Addr a )
     static UWord n_search = 0;
     DebugInfo* di;
     n_search++;
@@ -869,6 +894,86 @@ index 6f3c281..bb6428c 100644
     for (di = debugInfo_list; di != NULL; di = di->next) {
        if (!is_DI_valid_for_epoch(di, ep))
           continue;
+@@ -5249,6 +5478,79 @@ SizeT VG_(data_size)(void)
+ }
+ #endif
+ 
++void VG_(di_enum_vars) ( DiEpoch ep, Addr ip, Addr sp, Bool locals_only,
++                         Bool (*cb)(const HChar* name, Addr addr, SizeT sz,
++                                    Bool is_local, void* opaque),
++                         void* opaque )
++{
++   DebugInfo* di;
++   (void)ep;
++   if (!cb) return;
++#if defined(VGO_zos)
++   if (ip >= 0x1000) zos_maybe_load_di( ip );
++#endif
++   if (locals_only) {
++      RegSummary regs;
++      Word i;
++      if (ip == 0) return;
++      for (di = debugInfo_list; di != NULL; di = di->next) {
++         if (di->text_present && di->text_size > 0
++             && ip >= di->text_avma && ip < di->text_avma + di->text_size)
++            break;
++      }
++      if (!di || !di->varinfo) return;
++      regs.ip = ip;
++      regs.sp = sp;
++      regs.fp = sp;
++      for (i = VG_(sizeXA)(di->varinfo) - 1; i >= 1; i--) {
++         OSet* scope = *(OSet**)VG_(indexXA)(di->varinfo, i);
++         DiAddrRange* arange;
++         Word j;
++         if (!scope) continue;
++         arange = VG_(OSetGen_LookupWithCmp)( scope, &ip,
++                                              ML_(cmp_for_DiAddrRange_range) );
++         if (!arange || !arange->vars) continue;
++         for (j = 0; j < VG_(sizeXA)(arange->vars); j++) {
++            DiVariable* var = (DiVariable*)VG_(indexXA)(arange->vars, j);
++            MaybeULong mul;
++            GXResult res;
++            if (!var->name || !var->name[0] || !var->gexpr) continue;
++            mul = ML_(sizeOfType)(di->admin_tyents, var->typeR);
++            if (!mul.b || mul.ul == 0) continue;
++            res = ML_(evaluate_GX)(var->gexpr, var->fbGX, &regs, di);
++            if (res.kind != GXR_Addr) continue;
++            if (!cb(var->name, (Addr)res.word, (SizeT)mul.ul, True, opaque))
++               return;
++         }
++      }
++      return;
++   }
++
++   for (di = debugInfo_list; di != NULL; di = di->next) {
++      OSet* global_scope;
++      Addr zero = 0;
++      DiAddrRange* arange;
++      Word j;
++      if (!di->varinfo || VG_(sizeXA)(di->varinfo) == 0) continue;
++      global_scope = *(OSet**)VG_(indexXA)(di->varinfo, 0);
++      if (!global_scope || VG_(OSetGen_Size)(global_scope) == 0) continue;
++      arange = VG_(OSetGen_Lookup)(global_scope, &zero);
++      if (!arange || !arange->vars) continue;
++      for (j = 0; j < VG_(sizeXA)(arange->vars); j++) {
++         DiVariable* var = (DiVariable*)VG_(indexXA)(arange->vars, j);
++         MaybeULong mul;
++         GXResult res;
++         if (!var->name || !var->name[0] || !var->gexpr) continue;
++         mul = ML_(sizeOfType)(di->admin_tyents, var->typeR);
++         if (!mul.b || mul.ul == 0) continue;
++         res = ML_(evaluate_GX)(var->gexpr, NULL, NULL, di);
++         if (res.kind != GXR_Addr) continue;
++         if (!cb(var->name, (Addr)res.word, (SizeT)mul.ul, False, opaque))
++            return;
++      }
++   }
++}
++
+ /*--------------------------------------------------------------------*/
+ /*--- end                                                          ---*/
+ /*--------------------------------------------------------------------*/
 diff --git a/coregrind/m_debuginfo/priv_readpdb.h b/coregrind/m_debuginfo/priv_readpdb.h
 index 49f2429..c5476e2 100644
 --- a/coregrind/m_debuginfo/priv_readpdb.h
@@ -1103,10 +1208,10 @@ index 9e29fef..49d6cd5 100644
  /*--- end                                                          ---*/
 diff --git a/coregrind/m_debuginfo/readzos.c b/coregrind/m_debuginfo/readzos.c
 new file mode 100644
-index 0000000..d2604c1
+index 0000000..0697d56
 --- /dev/null
 +++ b/coregrind/m_debuginfo/readzos.c
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,467 @@
 +/*--------------------------------------------------------------------*/
 +/*--- Reading DWARF debug info from z/OS Program Objects (GOFF).   ---*/
 +/*---                                                    readzos.c ---*/
@@ -1432,7 +1537,8 @@ index 0000000..d2604c1
 +/* Read embedded DWARF debug info from a z/OS Program Object into di.
 +   Returns True if line-number or inline info was acquired. */
 +Bool ML_(read_zos_debug_info) ( DebugInfo* di, const HChar* name,
-+                                Addr load_a, SizeT load_len )
++                                Addr load_a, SizeT load_len,
++                                Addr wsa_a, SizeT wsa_len )
 +{
 +   HChar path[512];
 +   HChar epath[512];
@@ -1504,6 +1610,15 @@ index 0000000..d2604c1
 +   di->text_bias       = (PtrdiffT)text_base;
 +   di->text_debug_svma = 0;
 +   di->text_debug_bias = (PtrdiffT)text_base;
++   if (wsa_a && wsa_len) {
++      di->data_present    = True;
++      di->data_avma       = wsa_a;
++      di->data_svma       = 0;
++      di->data_size       = wsa_len;
++      di->data_bias       = (PtrdiffT)wsa_a;
++      di->data_debug_svma = 0;
++      di->data_debug_bias = (PtrdiffT)wsa_a;
++   }
 +   {
 +      DebugInfoMapping map;
 +      VG_(memset)( &map, 0, sizeof(map) );
@@ -5938,10 +6053,10 @@ index 0000000..54fdf70
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..bf9e1ea
+index 0000000..6a06333
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,2618 @@
+@@ -0,0 +1,2644 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -7204,6 +7319,32 @@ index 0000000..bf9e1ea
 +{
 +   const HChar* nm = NULL;
 +   return VG_(zos_objinfo)( a, NULL, NULL, &nm ) ? nm : NULL;
++}
++
++Bool VG_(zos_objinfo_wsa) ( Addr a, Addr* wsa_out, SizeT* wsa_len_out )
++{
++   Addr cur_a = client_dlcb;
++   UInt steps = 0;
++   if (!cur_a) return False;
++   if (a & 1) a &= ~1UL;
++   else if ((a >> 32) == 0 && (a & 0x80000000UL)) a &= 0x7FFFFFFFUL;
++
++   while (cur_a && steps++ < 512) {
++      const ULong* b;
++      Addr load_a;
++      SizeT load_len;
++      if (!zos_dlcb_valid( cur_a, &b )) break;
++      if (cur_a == ignored_dlcb) {
++         cur_a = (Addr)b[0];
++         continue;
++      }
++      load_a   = (Addr)b[2];
++      load_len = (SizeT)(b[4] >> 32);
++      if (load_a && load_len && a >= load_a && a < load_a + load_len)
++         return VG_(zos_dlcb_wsa)( cur_a, wsa_out, wsa_len_out );
++      cur_a = (Addr)b[0];
++   }
++   return False;
 +}
 +
 +static void find_stubs ( void )
@@ -9048,7 +9189,7 @@ index 83bc622..297d2b9 100644
  
  const HChar* VG_(sysnum_string)(Word sysnum)
 diff --git a/coregrind/pub_core_debuginfo.h b/coregrind/pub_core_debuginfo.h
-index 68ffed8..da59653 100644
+index 68ffed8..23cfa77 100644
 --- a/coregrind/pub_core_debuginfo.h
 +++ b/coregrind/pub_core_debuginfo.h
 @@ -60,7 +60,7 @@ extern void VG_(di_initialise) ( void );
@@ -9060,7 +9201,7 @@ index 68ffed8..da59653 100644
  extern ULong VG_(di_notify_mmap)( Addr a, Bool allow_SkFileV, Int use_fd );
  
  extern void VG_(di_notify_munmap)( Addr a, SizeT len );
-@@ -256,6 +256,11 @@ Bool VG_(lookup_symbol_SLOW)(DiEpoch ep,
+@@ -256,6 +256,19 @@ Bool VG_(lookup_symbol_SLOW)(DiEpoch ep,
                               const HChar* sopatt, const HChar* name,
                               SymAVMAs* avmas);
  
@@ -9068,6 +9209,14 @@ index 68ffed8..da59653 100644
 +/* The entry point of the XPLINK function a is in (by its marker), or 0 */
 +extern Addr VG_(zos_entry_of) ( Addr a );
 +#endif
++
++/* Enumerate DWARF local variables at (ip, sp) (locals_only=True) or global
++   variables across all loaded DebugInfos (locals_only=False). */
++extern void VG_(di_enum_vars) ( DiEpoch ep, Addr ip, Addr sp, Bool locals_only,
++                                Bool (*cb)(const HChar* name, Addr addr,
++                                           SizeT sz, Bool is_local,
++                                           void* opaque),
++                                void* opaque );
 +
  #endif   // __PUB_CORE_DEBUGINFO_H
  

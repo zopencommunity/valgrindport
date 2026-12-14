@@ -194,6 +194,27 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
     "$BDIR/rewind-s390x-zos" --fast=yes --commands="blame 0x7766554433221101; blame 0x7766554433221102; find 0x7766554433221101; bt; goto badarg; q" ./rewind_adv_test mthread > rw_adv_mt.out 2>&1
     check "rewind: adv mthread >4KB syscall + child dlsym" 'grep -q "mthread OK: sym0=0 sym1=0 n0=8192 n1=8192 r0=10 r1=20" rw_adv_mt.out && grep -q "write of 0x7766554433221101" rw_adv_mt.out && grep -q "write of 0x7766554433221102" rw_adv_mt.out && grep -q "syscall:" rw_adv_mt.out && grep -q "goto: invalid sequence number" rw_adv_mt.out'
   fi
+  # Rewind v0.6: DWARF symbolic vars/locals + rn/rfin/bookmarks + persistent .rw save + offline valgrind-rewind
+  "$BDIR/rewind-s390x-zos" --watch=rw_target --commands="vars rw_; p rw_target; rw rw_target; p rw_target; mark m1; gf step_update; locals; rn; rfin; marks; jump m1; q" ./rewind_test > rw_v6_sym.out 2>&1
+  check "rewind: v0.6 DWARF vars/locals + rn/rfin/marks" 'grep -q "rw_target (global, 8B @ 0x.* = 0xdeadbeef" rw_v6_sym.out && grep -q "rw_target (global, 8B @ 0x.* = 0x3333333344444444" rw_v6_sym.out && grep -q "tag (local, 8B @ 0x" rw_v6_sym.out && grep -q "Reverse-finished to caller" rw_v6_sym.out && grep -q "Jumped to bookmark .m1." rw_v6_sym.out'
+  RW_VIEW=""
+  if [ -x "$BDIR/valgrind-rewind" ]; then
+    RW_VIEW="$BDIR/valgrind-rewind"
+  elif [ -x "$(dirname "$BDIR")/../bin/valgrind-rewind" ]; then
+    RW_VIEW="$(dirname "$BDIR")/../bin/valgrind-rewind"
+  elif command -v valgrind-rewind >/dev/null 2>&1; then
+    RW_VIEW="$(command -v valgrind-rewind)"
+  fi
+  if [ -n "$RW_VIEW" ]; then
+    "$BDIR/rewind-s390x-zos" --save=rw_crash.rw ./rewind_test crash > rw_v6_save.out 2>&1 || true
+    "$RW_VIEW" rw_crash.rw -c "status; p rw_target; rw rw_target; p rw_target; x rw_target; calls; threads; q" > rw_v6_off.out 2>&1
+    check "rewind: v0.6 save .rw + offline valgrind-rewind" 'grep -q "saved trace .rw_crash.rw." rw_v6_save.out && grep -q "Auto-blame: register .* holds bad address 0xdeadbeef" rw_v6_off.out && grep -q "rw_target (global, 8B @ 0x.* = 0xdeadbeef" rw_v6_off.out && grep -q "rw_target (global, 8B @ 0x.* = 0x3333333344444444" rw_v6_off.out && grep -q "A|3333DDDD|" rw_v6_off.out && grep -q "Recorded threads" rw_v6_off.out'
+    if [ -x ./rewind_adv_test ]; then
+      "$BDIR/rewind-s390x-zos" --fast=yes --save=rw_mt.rw --commands="syscalls; threads; q" ./rewind_adv_test mthread > rw_v6_mt_save.out 2>&1
+      "$RW_VIEW" rw_mt.rw -c "syscalls; threads; blame 0x7766554433221101; q" > rw_v6_mt_off.out 2>&1
+      check "rewind: v0.6 offline syscalls + threads" 'grep -q "len=8192" rw_v6_mt_save.out && grep -q "len=8192" rw_v6_mt_off.out && grep -q "T2" rw_v6_mt_off.out && grep -q "write of 0x7766554433221101" rw_v6_mt_off.out'
+    fi
+  fi
 fi
 # dlsym miss on global symbol object (triggers LE CEE3594I -> CEEHDSFX root-frame stack walk)
 if [ -x "$BDIR/none-s390x-zos" ]; then

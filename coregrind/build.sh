@@ -158,12 +158,18 @@ link_tool drd        drd        "-Wno-unused-parameter" drd_barrier.c drd_client
 # Port-local tools (in valgrindport/rewind, outside upstream valgrind tree)
 if [ -f "$PORT_ROOT/rewind/rw_main.c" ]; then
   o=$B/t_rewind_rw_main.o
-  clang $CF -c "$PORT_ROOT/rewind/rw_main.c" -o $o 2> $o.err || { echo "FAIL rewind/rw_main.c: $(grep -m1 error: $o.err)"; fail=1; }
+  clang $CF -I"$PORT_ROOT/rewind" -c "$PORT_ROOT/rewind/rw_main.c" -o $o 2> $o.err || { echo "FAIL rewind/rw_main.c: $(grep -m1 error: $o.err)"; fail=1; }
   cd "$B"
   clang -m64 -o rewind-s390x-zos cg_*.o as_*.o $o "$V/VEX/libvex-s390x-zos.a" > link_rewind.log 2>&1 || fail=1
   tr -s ' \n' ' ' < link_rewind.log | grep -o 'SYMBOL [^ ]* UNRESOLVED' | awk '{print $2}' | sort -u > unresolved_rewind.txt
   u=$(wc -l < unresolved_rewind.txt)
   [ "$u" -eq 0 ] || echo "rewind unresolved: $u"
   [ -x rewind-s390x-zos ] && echo "built $B/rewind-s390x-zos"
+fi
+if [ -f "$PORT_ROOT/rewind/valgrind_rewind.c" ]; then
+  clang -m64 -fzos-le-char-mode=ascii -O2 -I"$PORT_ROOT/rewind" \
+    "$PORT_ROOT/rewind/valgrind_rewind.c" -o "$B/valgrind-rewind" 2> "$B/valgrind_rewind.err" \
+    || { echo "FAIL rewind/valgrind_rewind.c: $(grep -m1 error: $B/valgrind_rewind.err)"; fail=1; }
+  [ -x "$B/valgrind-rewind" ] && echo "built $B/valgrind-rewind"
 fi
 exit $fail

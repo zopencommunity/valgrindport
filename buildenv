@@ -37,6 +37,7 @@ zopen_vg_install()
     cp dhat/dh_view.html dhat/dh_view.js dhat/dh_view.css "$d/libexec/valgrind/" &&
     cat ../zvex/le.supp ../zvex/zoslib.supp > "$d/libexec/valgrind/default.supp" &&
     cp ../zvex/valgrind "$d/bin/valgrind" &&
+    ( [ ! -x cgbuild/valgrind-rewind ] || (cp cgbuild/valgrind-rewind "$d/bin/valgrind-rewind" && chmod +x "$d/bin/valgrind-rewind") ) &&
     chtag -tc 819 "$d/bin/valgrind" "$d/libexec/valgrind/le.supp" "$d/libexec/valgrind/zoslib.supp" "$d/libexec/valgrind/default.supp" "$d/libexec/valgrind/dh_view.html" "$d/libexec/valgrind/dh_view.js" "$d/libexec/valgrind/dh_view.css" &&
     chmod +x "$d/bin/valgrind" || return 1
   for s in massif/ms_print cachegrind/cg_annotate cachegrind/cg_diff cachegrind/cg_merge callgrind/callgrind_annotate callgrind/callgrind_control; do

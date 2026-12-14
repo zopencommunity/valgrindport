@@ -214,6 +214,25 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
       "$RW_VIEW" rw_mt.rw -c "syscalls; threads; blame 0x7766554433221101; q" > rw_v6_mt_off.out 2>&1
       check "rewind: v0.6 offline syscalls + threads" 'grep -q "len=8192" rw_v6_mt_save.out && grep -q "len=8192" rw_v6_mt_off.out && grep -q "T2" rw_v6_mt_off.out && grep -q "write of 0x7766554433221101" rw_v6_mt_off.out'
     fi
+    if command -v python3 >/dev/null 2>&1 && [ -f "$here/test_rewind_proto.py" ]; then
+      python3 "$here/test_rewind_proto.py" "$RW_VIEW" rw_crash.rw > rw_proto.out 2>&1
+      check "rewind: v0.7 VS Code DAP + GDB RSP reverse" 'grep -q "DAP OK" rw_proto.out && grep -q "GDB OK" rw_proto.out'
+    else
+      # Pure-shell DAP protocol test (no python3 required on z/OS)
+      dap_msg() { printf "Content-Length: %d\r\n\r\n%s" "${#1}" "$1"; }
+      {
+        dap_msg '{"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"valgrind-rewind"}}'
+        dap_msg '{"seq":2,"type":"request","command":"launch","arguments":{"trace":"rw_crash.rw"}}'
+        dap_msg '{"seq":3,"type":"request","command":"configurationDone"}'
+        dap_msg '{"seq":4,"type":"request","command":"stackTrace","arguments":{"threadId":1}}'
+        dap_msg '{"seq":5,"type":"request","command":"variables","arguments":{"variablesReference":1}}'
+        dap_msg '{"seq":6,"type":"request","command":"dataBreakpointInfo","arguments":{"name":"rw_target"}}'
+        dap_msg '{"seq":7,"type":"request","command":"evaluate","arguments":{"expression":"rw rw_target","context":"repl"}}'
+        dap_msg '{"seq":8,"type":"request","command":"variables","arguments":{"variablesReference":1}}'
+        dap_msg '{"seq":9,"type":"request","command":"disconnect"}'
+      } | "$RW_VIEW" --dap > rw_dap.out 2>&1
+      check "rewind: v0.7 VS Code DAP reverse" 'grep -q "\"supportsStepBack\":true" rw_dap.out && grep -q "\"crash_use\"" rw_dap.out && grep -q "0xdeadbeef" rw_dap.out && grep -q "0x3333333344444444" rw_dap.out'
+    fi
   fi
 fi
 # dlsym miss on global symbol object (triggers LE CEE3594I -> CEEHDSFX root-frame stack walk)

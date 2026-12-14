@@ -167,8 +167,11 @@ if [ -f "$PORT_ROOT/rewind/rw_main.c" ]; then
   [ -x rewind-s390x-zos ] && echo "built $B/rewind-s390x-zos"
 fi
 if [ -f "$PORT_ROOT/rewind/valgrind_rewind.c" ]; then
-  clang -m64 -fzos-le-char-mode=ascii -O2 -I"$PORT_ROOT/rewind" \
-    "$PORT_ROOT/rewind/valgrind_rewind.c" -o "$B/valgrind-rewind" 2> "$B/valgrind_rewind.err" \
+  clang -m64 -fzos-le-char-mode=ascii -D_ALL_SOURCE -O2 -I"$PORT_ROOT/rewind" \
+    "$PORT_ROOT/rewind/valgrind_rewind.c" \
+    "$PORT_ROOT/rewind/rw_dap.c" \
+    "$PORT_ROOT/rewind/rw_gdb.c" \
+    -o "$B/valgrind-rewind" 2> "$B/valgrind_rewind.err" \
     || { echo "FAIL rewind/valgrind_rewind.c: $(grep -m1 error: $B/valgrind_rewind.err)"; fail=1; }
   [ -x "$B/valgrind-rewind" ] && echo "built $B/valgrind-rewind"
 fi

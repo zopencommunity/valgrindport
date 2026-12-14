@@ -16,46 +16,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "rw_format.h"
+#include "rw_viewer.h"
 
-#define RW_STORE_SYSCALL 0x01U
-#define RW_MAX_MARKS     32
-#define RW_DIFF_MAX      512
-
-typedef struct {
-   char     name[32];
-   uint64_t exec_seq;
-   uint64_t store_seq;
-} Bookmark;
-
-typedef struct {
-   uint32_t path_str;
-   uint32_t len;
-   char*    data;
-} SrcEntry;
-
-typedef struct {
-   RwFileHeader    hdr;
-   bool            swap_endian;
-   bool            guest_be;
-   char*           strtab;
-   RwFileSym*      syms;
-   RwFileVar*      vars;
-   RwFileExec*     execs;
-   RwFileStore*    stores;
-   RwFileReg*      regs;
-   RwFileHeap*     heaps;
-   RwFileSys*      syss;
-   RwFileMemChunk* mems;
-   SrcEntry*       srcs;
-
-   uint64_t        cur_view_exec;
-   uint64_t        mem_store_seq;
-   uint64_t        last_watch_a;
-   uint64_t        last_watch_sz;
-   Bookmark        marks[RW_MAX_MARKS];
-   uint32_t        n_marks;
-} Trace;
+FILE* rw_out = NULL;
+#define printf(...) fprintf(rw_out ? rw_out : stdout, __VA_ARGS__)
 
 /*--------------------------------------------------------------------*/
 /*--- Endian swapping & EBCDIC CP1047 -> ASCII                     ---*/
@@ -832,29 +796,45 @@ static void cmd_find ( Trace* t, uint64_t needle )
    printf("No earlier store writing 0x%" PRIx64 " in undo log.\n", needle);
 }
 
+static bool is_stack_addr ( const Trace* t, uint64_t addr )
+{
+   uint32_t i;
+   for (i = 0; i < t->hdr.n_exec; i += (t->hdr.n_exec > 256 ? t->hdr.n_exec / 256 : 1)) {
+      uint64_t sp = t->execs[i].sp;
+      if (sp && addr >= (sp > 65536 ? sp - 65536 : 0) && addr <= sp + 65536)
+         return true;
+   }
+   return false;
+}
+
 static void blame_value ( Trace* t, uint64_t target, uint64_t start_sseq )
 {
    uint64_t lo = min_store_seq(t), s;
+   const RwFileStore* nonstack_hit = NULL;
+   const RwFileStore* any_hit = NULL;
    const RwFileStore* hit = NULL;
    uint32_t hop = 0;
    for (s = start_sseq; s > lo; s--) {
       const RwFileStore* sr = get_store(t, s);
       if (sr && (sr->new_val == target
                  || (sr->sz == 4 && (uint32_t)sr->new_val == (uint32_t)target && (target >> 32) == 0))) {
-         hit = sr;
-         break;
+         if (!any_hit) any_hit = sr;
+         if (!is_stack_addr(t, sr->addr)) { nonstack_hit = sr; break; }
       }
    }
+   hit = nonstack_hit ? nonstack_hit : any_hit;
    if (!hit && start_sseq < t->hdr.g_store_seq) {
       for (s = t->hdr.g_store_seq; s > start_sseq; s--) {
          const RwFileStore* sr = get_store(t, s);
          if (sr && (sr->new_val == target
                     || (sr->sz == 4 && (uint32_t)sr->new_val == (uint32_t)target && (target >> 32) == 0))) {
-            hit = sr;
-            printf("  (not written before store_seq=%" PRIu64 "; found later in trace)\n", start_sseq);
-            break;
+            if (!any_hit) any_hit = sr;
+            if (!is_stack_addr(t, sr->addr)) { nonstack_hit = sr; break; }
          }
       }
+      hit = nonstack_hit ? nonstack_hit : any_hit;
+      if (hit)
+         printf("  (not written before store_seq=%" PRIu64 "; found later in trace)\n", start_sseq);
    }
    if (!hit) {
       printf("  (no recorded store wrote 0x%" PRIx64 ")\n", target);
@@ -1626,6 +1606,103 @@ static bool exec_cmd ( Trace* t, const char* line )
    return true;
 }
 
+static bool exec_cmd ( Trace* t, const char* line );
+
+/* Exported rw_* wrappers for DAP & GDB servers */
+bool              rw_trace_load     ( Trace* t, const char* path ) { return trace_load(t, path); }
+void              rw_trace_free     ( Trace* t ) { trace_free(t); }
+const char*       rw_tstr           ( const Trace* t, uint32_t off ) { return tstr(t, off); }
+const char*       rw_basename       ( const char* p ) { return basename_of(p); }
+const RwFileSym*  rw_find_sym       ( const Trace* t, uint64_t ip ) { return find_sym(t, ip); }
+void              rw_describe_ip    ( const Trace* t, uint64_t ip, char* out, size_t cap ) { describe_ip(t, ip, out, cap); }
+uint64_t          rw_min_exec_seq   ( const Trace* t ) { return min_exec_seq(t); }
+uint64_t          rw_min_store_seq  ( const Trace* t ) { return min_store_seq(t); }
+const RwFileExec* rw_get_exec       ( const Trace* t, uint64_t seq ) { return get_exec(t, seq); }
+const RwFileStore* rw_get_store     ( const Trace* t, uint64_t sseq ) { return get_store(t, sseq); }
+bool              rw_vmem_read_byte ( Trace* t, uint64_t addr, uint8_t* out ) { return vmem_read_byte(t, addr, out); }
+bool              rw_vmem_read_val  ( Trace* t, uint64_t addr, size_t sz, uint64_t* out ) { return vmem_read_val(t, addr, sz, out); }
+void              rw_sync_memory_to ( Trace* t, uint64_t target ) { sync_memory_to(t, target); }
+void              rw_goto_exec      ( Trace* t, uint64_t seq ) { goto_exec(t, seq); }
+bool              rw_ranges_overlap ( uint64_t a1, uint64_t n1, uint64_t a2, uint64_t n2 ) { return ranges_overlap(a1, n1, a2, n2); }
+uint64_t          rw_get_active_gpr ( const Trace* t, uint32_t r ) { return get_active_gpr(t, r); }
+const RwFileVar*  rw_find_var       ( const Trace* t, const char* name ) { return find_var(t, name); }
+void              rw_step_lines     ( Trace* t, int64_t delta, bool skip_callees ) { cmd_step_lines(t, delta, skip_callees); }
+
+bool rw_step_out_fwd ( Trace* t )
+{
+   uint64_t seq = t->cur_view_exec;
+   const RwFileExec* start_er = get_exec(t, seq);
+   if (!start_er) return false;
+   while (seq < t->hdr.g_exec_seq) {
+      const RwFileExec* er;
+      seq++;
+      er = get_exec(t, seq);
+      if (er && er->tid == start_er->tid && er->sp > start_er->sp) {
+         goto_exec(t, seq);
+         return true;
+      }
+   }
+   return false;
+}
+
+bool rw_step_out_rev ( Trace* t )
+{
+   uint64_t lo = min_exec_seq(t), seq = t->cur_view_exec;
+   const RwFileExec* start_er = get_exec(t, seq);
+   if (!start_er) return false;
+   while (seq > lo) {
+      const RwFileExec* er;
+      seq--;
+      er = get_exec(t, seq);
+      if (er && er->tid == start_er->tid && er->sp > start_er->sp) {
+         goto_exec(t, seq);
+         return true;
+      }
+   }
+   return false;
+}
+
+uint32_t rw_list_tids ( const Trace* t, uint32_t* out, uint32_t max_t )
+{
+   uint32_t nt = 0, i, k;
+   for (i = 0; i < t->hdr.n_exec; i++) {
+      uint32_t tid = t->execs[i].tid;
+      for (k = 0; k < nt; k++) if (out[k] == tid) break;
+      if (k == nt && nt < max_t) out[nt++] = tid;
+   }
+   for (i = 0; i < t->hdr.n_store; i++) {
+      uint32_t tid = t->stores[i].tid;
+      for (k = 0; k < nt; k++) if (out[k] == tid) break;
+      if (k == nt && nt < max_t) out[nt++] = tid;
+   }
+   if (nt == 0 && max_t > 0) out[nt++] = t->hdr.stop_tid ? t->hdr.stop_tid : 1;
+   return nt;
+}
+
+char* rw_exec_cmd_capture ( Trace* t, const char* cmdline )
+{
+   FILE* prev = rw_out;
+   FILE* tf = tmpfile();
+   long sz;
+   char* buf;
+   if (!tf) return strdup("(error: tmpfile failed)\n");
+   rw_out = tf;
+   (void)exec_cmd(t, cmdline);
+   fflush(tf);
+   rw_out = prev;
+   fseek(tf, 0, SEEK_END);
+   sz = ftell(tf);
+   if (sz < 0) sz = 0;
+   fseek(tf, 0, SEEK_SET);
+   buf = (char*)malloc((size_t)sz + 1);
+   if (buf) {
+      size_t got = (sz > 0) ? fread(buf, 1, (size_t)sz, tf) : 0;
+      buf[got] = '\0';
+   }
+   fclose(tf);
+   return buf ? buf : strdup("");
+}
+
 static void run_scripted ( Trace* t, const char* script )
 {
    char buf[256];
@@ -1644,6 +1721,9 @@ int main ( int argc, char** argv )
    const char* trace_path = NULL;
    const char* cmds = NULL;
    bool quiet = false;
+   bool dap_mode = false;
+   bool gdb_mode = false;
+   int  gdb_port = 1234;
    Trace t;
    int i;
 
@@ -1652,15 +1732,35 @@ int main ( int argc, char** argv )
          cmds = argv[++i];
       } else if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) {
          quiet = true;
+      } else if (strcmp(argv[i], "--dap") == 0) {
+         dap_mode = true;
+      } else if (strcmp(argv[i], "--gdb") == 0) {
+         gdb_mode = true;
+      } else if (strncmp(argv[i], "--gdb=", 6) == 0) {
+         gdb_mode = true;
+         gdb_port = atoi(argv[i] + 6);
       } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-         printf("Usage: valgrind-rewind [-q] [-c \"cmd1; cmd2; ...\"] <trace.rw>\n");
+         printf("Usage: valgrind-rewind [OPTIONS] <trace.rw>\n"
+                "  -c, --commands <c1; c2>  run scripted rewind commands\n"
+                "  -q, --quiet              suppress initial crash/exit summary\n"
+                "  --dap                    run VS Code Debug Adapter Protocol over stdio\n"
+                "  --gdb[=PORT]             run GDB RSP reverse-debugging server [1234]\n");
          return 0;
       } else if (!trace_path) {
          trace_path = argv[i];
       }
    }
+   if (dap_mode)
+      return rw_run_dap(trace_path);
+   if (gdb_mode) {
+      if (!trace_path) {
+         fprintf(stderr, "valgrind-rewind --gdb requires a <trace.rw> path.\n");
+         return 2;
+      }
+      return rw_run_gdb(trace_path, gdb_port);
+   }
    if (!trace_path) {
-      fprintf(stderr, "Usage: valgrind-rewind [-q] [-c \"cmd1; cmd2; ...\"] <trace.rw>\n");
+      fprintf(stderr, "Usage: valgrind-rewind [-q] [-c \"cmd1; c2; ...\"] [--dap] [--gdb[=PORT]] <trace.rw>\n");
       return 2;
    }
    if (!trace_load(&t, trace_path)) return 1;

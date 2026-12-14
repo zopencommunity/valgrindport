@@ -182,6 +182,18 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
   # Rewind v0.4: --fast=yes + calls + goto-fn + multi-hop blame + heap alloc/free lifecycle
   "$BDIR/rewind-s390x-zos" --fast=yes --commands="calls 12; gf step_update; blame 0xdeadbeef; blame 0xfeedfacecafebeef; heap; q" ./rewind_test > rw_v4.out 2>&1
   check "rewind: fast + calls + goto-fn + blame + heap" 'grep -q "Recent function calls" rw_v4.out && grep -q "Jumped to call .step_update." rw_v4.out && grep -q "args: r1=0x123456789abcdef0" rw_v4.out && grep -q "\[hop 1\].*write of 0xdeadbeef" rw_v4.out && grep -q "\[hop 2\] prior write" rw_v4.out && grep -q "Heap block:.*64B block" rw_v4.out && grep -q "FREED.*step_heap" rw_v4.out'
+  # Rewind v0.5 adversarial regressions: >64K heap realloc, quarantine rewind+continue, mprotect(PROT_READ) writability, multithreaded >4KB syscall + child dlsym
+  if [ -f "$here/rewind_adv_test.c" ]; then
+    clang -m64 -g -fzos-le-char-mode=ascii -D_XOPEN_SOURCE=600 -o rewind_adv_test "$here/rewind_adv_test.c" || exit 2
+    "$BDIR/rewind-s390x-zos" --fast=yes ./rewind_adv_test heap70k > rw_adv_h70.out 2>&1
+    check "rewind: adv 70k allocs + realloc" 'grep -q "heap70k OK" rw_adv_h70.out'
+    "$BDIR/rewind-s390x-zos" --fast=yes --stop-at=adv_checkpoint --commands="find 0xaabbccdd11223344; x; c" ./rewind_adv_test quarantine > rw_adv_quar.out 2>&1
+    check "rewind: adv quarantine rewind + continue" 'grep -q "Found write of 0xaabbccdd11223344" rw_adv_quar.out && grep -q "11111111 22222222" rw_adv_quar.out && grep -q "Resuming execution from .adv_checkpoint." rw_adv_quar.out && grep -q "quarantine OK" rw_adv_quar.out'
+    "$BDIR/rewind-s390x-zos" --commands="b 10; status; find 0xcafebabe12345678; q" ./rewind_adv_test mprotect_ro > rw_adv_mpr.out 2>&1 || true
+    check "rewind: adv mprotect(PROT_READ) safe rewind" 'grep -q "Rewind stopped on fatal signal 11" rw_adv_mpr.out && grep -q "Found write of 0xcafebabe12345678" rw_adv_mpr.out && ! grep -q -- "-> 0xdead0000bad00000" rw_adv_mpr.out'
+    "$BDIR/rewind-s390x-zos" --fast=yes --commands="blame 0x7766554433221101; blame 0x7766554433221102; find 0x7766554433221101; bt; goto badarg; q" ./rewind_adv_test mthread > rw_adv_mt.out 2>&1
+    check "rewind: adv mthread >4KB syscall + child dlsym" 'grep -q "mthread OK: sym0=0 sym1=0 n0=8192 n1=8192 r0=10 r1=20" rw_adv_mt.out && grep -q "write of 0x7766554433221101" rw_adv_mt.out && grep -q "write of 0x7766554433221102" rw_adv_mt.out && grep -q "syscall:" rw_adv_mt.out && grep -q "goto: invalid sequence number" rw_adv_mt.out'
+  fi
 fi
 # dlsym miss on global symbol object (triggers LE CEE3594I -> CEEHDSFX root-frame stack walk)
 if [ -x "$BDIR/none-s390x-zos" ]; then

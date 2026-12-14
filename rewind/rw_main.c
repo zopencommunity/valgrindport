@@ -27,6 +27,7 @@
 #include "pub_core_syscall.h"      /* VG_(zos_readable) */
 #include "pub_tool_basics.h"
 #include "pub_tool_debuginfo.h"
+#include "pub_tool_hashtable.h"
 #include "pub_tool_libcassert.h"
 #include "pub_tool_libcbase.h"
 #include "pub_tool_libcfile.h"
@@ -82,6 +83,7 @@ typedef struct {
 typedef struct {
    Addr   ptr;
    SizeT  sz;
+   ULong  seq;        /* 1-based monotonic heap sequence */
    ULong  alloc_seq;
    ULong  free_seq;
    Addr   alloc_ip;
@@ -91,6 +93,21 @@ typedef struct {
    Bool   freed;
    UChar  _pad[7];
 } HeapRec;
+
+typedef struct {
+   VgHashNode node;      /* key = (UWord)ptr */
+   SizeT      sz;
+   ULong      heap_seq;  /* 1-based index into heap_ring (0 if none) */
+} LiveHeapNode;
+
+#define RW_QUAR_MAX_BLOCKS 4096
+#define RW_QUAR_MAX_BYTES  (16UL << 20)
+#define RW_HEAP_LOG_STORE_MAX 65536
+
+typedef struct {
+   void* ptr;
+   SizeT sz;
+} QuarEnt;
 
 #define RW_TRACE_INSN 0
 #define RW_TRACE_BB   1
@@ -130,33 +147,46 @@ static RegSnap*  reg_ring    = NULL;
 static ULong     reg_cap     = 0;
 static ULong     g_reg_seq   = 0;   /* total function-entry GPR snapshots */
 
-static HeapRec*  heap_ring   = NULL;
-static ULong     heap_cap    = 0;
-static ULong     g_heap_seq  = 0;   /* total heap allocations logged */
+static HeapRec*     heap_ring   = NULL;
+static ULong        heap_cap    = 0;
+static ULong        g_heap_seq  = 0;   /* total heap allocations logged */
+static VgHashTable* live_heap_ht = NULL;
 
-/* 4-entry verified-readable 4KB page cache (invalidated on munmap/free/session) */
-static Addr      ok_pages[4] = { 0, 0, 0, 0 };
-static UInt      ok_page_idx = 0;
+/* Bounded FIFO quarantine for freed blocks: prevents Valgrind's client
+   allocator from overwriting recently freed payloads with freelist
+   metadata (keeping rewind-across-free + continue & UAF inspection safe). */
+static QuarEnt*     quar_ring   = NULL;
+static UInt         quar_head   = 0;
+static UInt         quar_count  = 0;
+static SizeT        quar_bytes  = 0;
 
-/* Current instruction metadata (set by rw_log_insn before stores in insn) */
-static ULong     cur_exec_seq = 0;
-static Addr      cur_ip       = 0;
-static Addr      cur_sp       = 0;
-static Addr      cur_lr       = 0;
-static UInt      cur_tid      = 1;
+/* 4-entry verified-writable 4KB page cache (invalidated on munmap/mprotect/
+   mmap/native-syscall/free/session). */
+static Addr         ok_w_pages[4] = { 0, 0, 0, 0 };
+static UInt         ok_w_page_idx = 0;
+
+/* Per-thread instruction metadata (allocated in rw_post_clo_init) */
+static ULong*       t_exec_seq  = NULL;
+static Addr*        t_ip        = NULL;
+static Addr*        t_sp        = NULL;
+static Addr*        t_lr        = NULL;
 
 /* Staging state for 16-byte / guarded / CAS pre+post store logging */
-static Addr      pending_addr = 0;
-static SizeT     pending_sz   = 0;
-static Addr      pending_ip   = 0;
-static ULong     pending_old[2];
+static Addr         pending_addr = 0;
+static SizeT        pending_sz   = 0;
+static Addr         pending_ip   = 0;
+static ULong        pending_old[2];
 
-/* Staging state for native syscall (pre_mem_write -> post_mem_write) */
-#define SYS_STAGE_MAX 4096
-static Addr         sys_w_addr = 0;
-static SizeT        sys_w_len  = 0;
-static const HChar* sys_w_name = NULL;
-static UChar        sys_w_old[SYS_STAGE_MAX];
+/* Per-thread staging state for native syscalls (pre_mem_write -> post_mem_write) */
+#define SYS_STAGE_MAX 65536
+typedef struct {
+   Addr         addr;
+   SizeT        len;
+   const HChar* name;
+   UChar*       old_buf;
+   SizeT        buf_cap;
+} SysStage;
+static SysStage*    sys_stage   = NULL;
 
 /* Rewind playback state (used inside rewind session at crash/stop/exit) */
 static Bool               rw_recording    = True;
@@ -227,7 +257,7 @@ static HChar rw_cp1047_to_ascii ( UChar c )
 
 static void rw_invalidate_page_cache ( void )
 {
-   ok_pages[0] = ok_pages[1] = ok_pages[2] = ok_pages[3] = 0;
+   ok_w_pages[0] = ok_w_pages[1] = ok_w_pages[2] = ok_w_pages[3] = 0;
 }
 
 static void rw_die_mem_munmap ( Addr a, SizeT len )
@@ -236,22 +266,57 @@ static void rw_die_mem_munmap ( Addr a, SizeT len )
    rw_invalidate_page_cache();
 }
 
-static Bool read_mem_val ( Addr a, SizeT sz, ULong* out )
+static void rw_change_mem_mprotect ( Addr a, SizeT len,
+                                     Bool rr, Bool ww, Bool xx )
 {
-   if (!a) return False;
+   (void)a; (void)len; (void)rr; (void)ww; (void)xx;
+   rw_invalidate_page_cache();
+}
+
+static void rw_new_mem_mmap ( Addr a, SizeT len,
+                              Bool rr, Bool ww, Bool xx, ULong di_handle )
+{
+   (void)a; (void)len; (void)rr; (void)ww; (void)xx; (void)di_handle;
+   rw_invalidate_page_cache();
+}
+
+static void rw_zos_native_post ( ThreadId tid )
+{
+   (void)tid;
+   rw_invalidate_page_cache();
+}
+
+static Bool rw_check_writable_cached ( Addr a, SizeT sz )
+{
+   if (!a || sz == 0) return False;
    if (sz <= 8 && ((a ^ (a + sz - 1)) >> 12) == 0) {
       Addr pg = a & ~(Addr)4095;
-      if (pg != ok_pages[0] && pg != ok_pages[1]
-          && pg != ok_pages[2] && pg != ok_pages[3]) {
-         if (!VG_(zos_readable)(a, sz)) return False;
-         if (VG_(zos_readable)(pg, 4096)) {
-            ok_pages[ok_page_idx & 3] = pg;
-            ok_page_idx++;
-         }
+      if (pg != ok_w_pages[0] && pg != ok_w_pages[1]
+          && pg != ok_w_pages[2] && pg != ok_w_pages[3]) {
+         if (!VG_(zos_writable)(a, sz)) return False;
+         ok_w_pages[ok_w_page_idx & 3] = pg;
+         ok_w_page_idx++;
       }
-   } else {
-      if (!VG_(zos_readable)(a, sz)) return False;
+      return True;
    }
+   return VG_(zos_writable)(a, sz);
+}
+
+static Bool read_mem_val ( Addr a, SizeT sz, ULong* out )
+{
+   if (!a || !VG_(zos_readable)(a, sz)) return False;
+   switch (sz) {
+      case 1: *out = (ULong)*(const UChar*)a;  return True;
+      case 2: *out = (ULong)*(const UShort*)a; return True;
+      case 4: *out = (ULong)*(const UInt*)a;   return True;
+      case 8: *out = *(const ULong*)a;         return True;
+      default: return False;
+   }
+}
+
+static Bool read_writable_mem_val ( Addr a, SizeT sz, ULong* out )
+{
+   if (!rw_check_writable_cached(a, sz)) return False;
    switch (sz) {
       case 1: *out = (ULong)*(const UChar*)a;  return True;
       case 2: *out = (ULong)*(const UShort*)a; return True;
@@ -263,7 +328,7 @@ static Bool read_mem_val ( Addr a, SizeT sz, ULong* out )
 
 static Bool write_mem_val ( Addr a, SizeT sz, ULong v )
 {
-   if (!a || !VG_(zos_readable)(a, sz)) return False;
+   if (!rw_check_writable_cached(a, sz)) return False;
    switch (sz) {
       case 1: *(UChar*)a  = (UChar)v;  return True;
       case 2: *(UShort*)a = (UShort)v; return True;
@@ -291,34 +356,52 @@ static Bool addr_on_any_client_stack ( Addr a )
 /*--- Runtime logging helpers called from VEX-instrumented code    ---*/
 /*--------------------------------------------------------------------*/
 
+static ThreadId rw_cur_tid ( void )
+{
+   ThreadId tid = VG_(get_running_tid)();
+   if (tid < 1 || tid >= VG_N_THREADS) tid = 1;
+   return tid;
+}
+
 static void rw_append_store ( Addr addr, ULong old_v, ULong new_v, SizeT sz,
                               Addr ip, UChar flags, const HChar* sname )
 {
+   ThreadId tid;
    StoreRec* sr;
    if (!rw_recording || !store_ring || sz == 0) return;
+   tid = rw_cur_tid();
    sr = &store_ring[g_store_seq % store_cap];
    g_store_seq++;
    sr->store_seq = g_store_seq;
-   sr->exec_seq  = cur_exec_seq;
+   sr->exec_seq  = t_exec_seq[tid] ? t_exec_seq[tid] : g_exec_seq;
    sr->addr      = addr;
    sr->old_val   = old_v;
    sr->new_val   = new_v;
-   sr->ip        = ip ? ip : cur_ip;
-   sr->sp        = cur_sp;
-   sr->lr        = cur_lr;
+   sr->ip        = ip ? ip : t_ip[tid];
+   sr->sp        = t_sp[tid];
+   sr->lr        = t_lr[tid];
    sr->sys_name  = sname;
    sr->sz        = (UShort)sz;
    sr->flags     = flags;
    sr->_pad      = 0;
-   sr->tid       = cur_tid;
+   sr->tid       = (UInt)tid;
+}
+
+static void VG_REGPARM(2) rw_sync_splr ( Addr sp, Addr lr )
+{
+   ThreadId tid;
+   if (!rw_recording || !t_sp) return;
+   tid = rw_cur_tid();
+   t_sp[tid] = sp;
+   t_lr[tid] = lr;
 }
 
 static void VG_REGPARM(3) rw_log_insn ( Addr ip, Addr sp, Addr lr )
 {
+   ThreadId tid;
    ExecRec* er;
    if (!rw_recording || !exec_ring) return;
-   cur_tid = (UInt)VG_(get_running_tid)();
-   if (cur_tid == 0) cur_tid = 1;
+   tid = rw_cur_tid();
    er = &exec_ring[g_exec_seq % exec_cap];
    g_exec_seq++;
    er->seq       = g_exec_seq;
@@ -326,19 +409,19 @@ static void VG_REGPARM(3) rw_log_insn ( Addr ip, Addr sp, Addr lr )
    er->ip        = ip;
    er->sp        = sp;
    er->lr        = lr;
-   er->tid       = cur_tid;
+   er->tid       = (UInt)tid;
    er->_pad      = 0;
-   cur_exec_seq  = g_exec_seq;
-   cur_ip        = ip;
-   cur_sp        = sp;
-   cur_lr        = lr;
+   t_exec_seq[tid] = g_exec_seq;
+   t_ip[tid]       = ip;
+   t_sp[tid]       = sp;
+   t_lr[tid]       = lr;
 }
 
 static void rw_log_store ( Addr addr, ULong new_val, SizeT sz, Addr ip )
 {
    ULong old_val = 0;
    if (!rw_recording || !store_ring) return;
-   if (!read_mem_val(addr, sz, &old_val)) return;
+   if (!read_writable_mem_val(addr, sz, &old_val)) return;
    if (old_val == new_val) {
       g_noop_elided++;
       return;
@@ -351,11 +434,10 @@ static void VG_REGPARM(1) rw_log_regs ( Addr ip )
    ThreadId tid;
    RegSnap* rs;
    if (!rw_recording || !reg_ring) return;
-   tid = VG_(get_running_tid)();
-   if (tid < 1 || tid >= VG_N_THREADS) tid = 1;
+   tid = rw_cur_tid();
    rs = &reg_ring[g_reg_seq % reg_cap];
    g_reg_seq++;
-   rs->exec_seq = cur_exec_seq;
+   rs->exec_seq = t_exec_seq[tid] ? t_exec_seq[tid] : g_exec_seq;
    rs->ip       = ip;
    rs->tid      = (UInt)tid;
    rs->_pad     = 0;
@@ -377,13 +459,13 @@ static void VG_REGPARM(3) rw_log_mem_pre ( Addr addr, SizeT sz, Addr ip )
    pending_sz   = 0;
    pending_ip   = ip;
    if (sz == 16) {
-      if (read_mem_val(addr, 8, &pending_old[0])
-          && read_mem_val(addr + 8, 8, &pending_old[1])) {
+      if (read_writable_mem_val(addr, 8, &pending_old[0])
+          && read_writable_mem_val(addr + 8, 8, &pending_old[1])) {
          pending_addr = addr;
          pending_sz   = 16;
       }
    } else if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
-      if (read_mem_val(addr, sz, &pending_old[0])) {
+      if (read_writable_mem_val(addr, sz, &pending_old[0])) {
          pending_addr = addr;
          pending_sz   = sz;
       }
@@ -408,58 +490,73 @@ static void rw_log_mem_post ( void )
    pending_ip   = 0;
 }
 
-/* Native syscall writes (e.g. BPX4 read/recv/stat) */
+/* Native syscall writes (e.g. BPX4 read/recv/stat) â per-thread staged */
 static void rw_pre_mem_write ( CorePart part, ThreadId tid, const HChar* s,
                                Addr a, SizeT len )
 {
-   if (!rw_recording || !store_ring || !a || !len) return;
+   SysStage* st;
+   (void)part;
+   if (!rw_recording || !store_ring || !sys_stage || !a || !len) return;
+   if (tid < 1 || tid >= VG_N_THREADS) return;
    if (len > SYS_STAGE_MAX) len = SYS_STAGE_MAX;
+   st = &sys_stage[tid];
    if (VG_(zos_readable)(a, len)) {
-      sys_w_addr = a;
-      sys_w_len  = len;
-      sys_w_name = s;
-      VG_(memcpy)(sys_w_old, (const void*)a, len);
+      if (st->buf_cap < len) {
+         SizeT ncap = (len <= 4096) ? 4096 : len;
+         st->old_buf = st->old_buf
+            ? VG_(realloc)("rw.sysstage", st->old_buf, ncap)
+            : VG_(malloc)("rw.sysstage", ncap);
+         st->buf_cap = ncap;
+      }
+      st->addr = a;
+      st->len  = len;
+      st->name = s;
+      VG_(memcpy)(st->old_buf, (const void*)a, len);
    } else {
-      sys_w_addr = 0;
-      sys_w_len  = 0;
-      sys_w_name = NULL;
+      st->addr = 0;
+      st->len  = 0;
+      st->name = NULL;
    }
 }
 
 static void rw_post_mem_write ( CorePart part, ThreadId tid, Addr a, SizeT len )
 {
+   SysStage* st;
    SizeT off = 0;
-   const HChar* sname = sys_w_name ? sys_w_name : "syscall";
-   if (!rw_recording || !store_ring || !a || !len) return;
-   if (a != sys_w_addr || sys_w_len == 0) return;
-   if (len > sys_w_len) len = sys_w_len;
-   cur_tid = (UInt)tid;
+   const HChar* sname;
+   (void)part;
+   if (!rw_recording || !store_ring || !sys_stage || !a || !len) return;
+   if (tid < 1 || tid >= VG_N_THREADS) return;
+   st = &sys_stage[tid];
+   if (a != st->addr || st->len == 0 || !st->old_buf) return;
+   if (len > st->len) len = st->len;
+   sname = st->name ? st->name : "syscall";
    while (off < len) {
       SizeT chunk = (len - off >= 8) ? 8 : (len - off >= 4) ? 4
                   : (len - off >= 2) ? 2 : 1;
       ULong ov = 0, nv = 0;
       if (chunk == 8) {
-         VG_(memcpy)(&ov, sys_w_old + off, 8);
+         VG_(memcpy)(&ov, st->old_buf + off, 8);
          if (read_mem_val(a + off, 8, &nv) && nv != ov)
             rw_append_store(a + off, ov, nv, 8, 0, RW_STORE_SYSCALL, sname);
       } else if (chunk == 4) {
-         UInt o4 = 0; VG_(memcpy)(&o4, sys_w_old + off, 4); ov = o4;
+         UInt o4 = 0; VG_(memcpy)(&o4, st->old_buf + off, 4); ov = o4;
          if (read_mem_val(a + off, 4, &nv) && nv != ov)
             rw_append_store(a + off, ov, nv, 4, 0, RW_STORE_SYSCALL, sname);
       } else if (chunk == 2) {
-         UShort o2 = 0; VG_(memcpy)(&o2, sys_w_old + off, 2); ov = o2;
+         UShort o2 = 0; VG_(memcpy)(&o2, st->old_buf + off, 2); ov = o2;
          if (read_mem_val(a + off, 2, &nv) && nv != ov)
             rw_append_store(a + off, ov, nv, 2, 0, RW_STORE_SYSCALL, sname);
       } else {
-         ov = sys_w_old[off];
+         ov = st->old_buf[off];
          if (read_mem_val(a + off, 1, &nv) && nv != ov)
             rw_append_store(a + off, ov, nv, 1, 0, RW_STORE_SYSCALL, sname);
       }
       off += chunk;
    }
-   sys_w_addr = 0;
-   sys_w_len  = 0;
-   sys_w_name = NULL;
+   st->addr = 0;
+   st->len  = 0;
+   st->name = NULL;
 }
 
 /*--------------------------------------------------------------------*/
@@ -471,27 +568,92 @@ static Addr rw_caller_ip ( ThreadId tid )
    if (tid >= 1 && tid < VG_N_THREADS) {
       Addr r7 = VG_(threads)[tid].arch.vex.guest_r7;
       if (r7 > 2) return r7 - 2;
+      if (t_ip) return t_ip[tid];
    }
-   return cur_ip;
+   return t_ip ? t_ip[1] : 0;
 }
 
-static HeapRec* rw_find_live_heap_exact ( Addr p )
+static ULong min_heap_seq ( void )
 {
-   ULong lo, s;
-   if (!heap_ring || g_heap_seq == 0) return NULL;
-   lo = (g_heap_seq > heap_cap) ? (g_heap_seq - heap_cap) : 0;
-   for (s = g_heap_seq; s > lo; s--) {
-      HeapRec* hr = &heap_ring[(s - 1) % heap_cap];
-      if (hr->ptr == p) return hr->freed ? NULL : hr;
+   return (g_heap_seq > heap_cap) ? (g_heap_seq - heap_cap) : 0;
+}
+
+static void rw_mark_heap_rec_freed ( ULong hseq, Addr p, ThreadId tid )
+{
+   if (!heap_ring || hseq == 0 || hseq <= min_heap_seq() || hseq > g_heap_seq)
+      return;
+   {
+      HeapRec* hr = &heap_ring[(hseq - 1) % heap_cap];
+      if (hr->seq == hseq && hr->ptr == p && !hr->freed) {
+         hr->freed    = True;
+         hr->free_seq = g_exec_seq;
+         hr->free_ip  = rw_caller_ip(tid);
+         hr->free_tid = (UInt)tid;
+      }
    }
-   return NULL;
+}
+
+static void rw_quarantine_push ( void* p, SizeT sz )
+{
+   if (!quar_ring || sz > (RW_QUAR_MAX_BYTES / 4)) {
+      VG_(cli_free)(p);
+      return;
+   }
+   while (quar_count >= RW_QUAR_MAX_BLOCKS
+          || (quar_count > 0 && quar_bytes + sz > RW_QUAR_MAX_BYTES)) {
+      QuarEnt* qe = &quar_ring[quar_head];
+      VG_(cli_free)(qe->ptr);
+      quar_bytes -= qe->sz;
+      quar_head = (quar_head + 1) % RW_QUAR_MAX_BLOCKS;
+      quar_count--;
+   }
+   {
+      UInt tail = (quar_head + quar_count) % RW_QUAR_MAX_BLOCKS;
+      quar_ring[tail].ptr = p;
+      quar_ring[tail].sz  = sz;
+      quar_count++;
+      quar_bytes += sz;
+   }
+}
+
+static void rw_log_buf_writes ( Addr dst, const UChar* src, SizeT len,
+                                Addr ip, Bool zero_fill )
+{
+   SizeT off = 0;
+   if (!rw_recording || !store_ring || len == 0) return;
+   if (len > RW_HEAP_LOG_STORE_MAX) len = RW_HEAP_LOG_STORE_MAX;
+   while (off < len) {
+      SizeT chunk = (len - off >= 8) ? 8 : (len - off >= 4) ? 4
+                  : (len - off >= 2) ? 2 : 1;
+      ULong ov = 0, nv = 0;
+      if (chunk == 8) {
+         VG_(memcpy)(&ov, (const void*)(dst + off), 8);
+         if (!zero_fill) VG_(memcpy)(&nv, src + off, 8);
+      } else if (chunk == 4) {
+         UInt o4 = 0, n4 = 0;
+         VG_(memcpy)(&o4, (const void*)(dst + off), 4);
+         if (!zero_fill) VG_(memcpy)(&n4, src + off, 4);
+         ov = o4; nv = n4;
+      } else if (chunk == 2) {
+         UShort o2 = 0, n2 = 0;
+         VG_(memcpy)(&o2, (const void*)(dst + off), 2);
+         if (!zero_fill) VG_(memcpy)(&n2, src + off, 2);
+         ov = o2; nv = n2;
+      } else {
+         ov = *(const UChar*)(dst + off);
+         nv = zero_fill ? 0 : src[off];
+      }
+      if (ov != nv)
+         rw_append_store(dst + off, ov, nv, chunk, ip, 0, NULL);
+      off += chunk;
+   }
 }
 
 static const HeapRec* rw_find_heap_rec ( Addr a )
 {
    ULong lo, s;
    if (!heap_ring || g_heap_seq == 0 || !a) return NULL;
-   lo = (g_heap_seq > heap_cap) ? (g_heap_seq - heap_cap) : 0;
+   lo = min_heap_seq();
    for (s = g_heap_seq; s > lo; s--) {
       const HeapRec* hr = &heap_ring[(s - 1) % heap_cap];
       SizeT span = hr->sz ? hr->sz : 1;
@@ -503,52 +665,65 @@ static const HeapRec* rw_find_heap_rec ( Addr a )
 static void* rw_alloc_block ( ThreadId tid, SizeT align, SizeT sz, Bool zeroed )
 {
    void* p = VG_(cli_malloc)(align, sz);
-   HeapRec* hr;
-   HeapRec* prev;
+   Addr cip;
+   ULong hseq = 0;
    if (!p) return NULL;
-   if (zeroed && sz > 0) VG_(memset)(p, 0, sz);
-   if (heap_ring) {
-      prev = rw_find_live_heap_exact((Addr)p);
+   cip = rw_caller_ip(tid);
+   if (zeroed && sz > 0) {
+      rw_log_buf_writes((Addr)p, NULL, sz, cip, True);
+      VG_(memset)(p, 0, sz);
+   }
+   if (live_heap_ht) {
+      LiveHeapNode* prev = VG_(HT_remove)(live_heap_ht, (UWord)p);
       if (prev) {
-         prev->freed    = True;
-         prev->free_seq = g_exec_seq;
-         prev->free_ip  = rw_caller_ip(tid);
-         prev->free_tid = (UInt)tid;
+         rw_mark_heap_rec_freed(prev->heap_seq, (Addr)p, tid);
+         VG_(free)(prev);
       }
-      hr = &heap_ring[g_heap_seq % heap_cap];
+   }
+   if (heap_ring) {
+      HeapRec* hr = &heap_ring[g_heap_seq % heap_cap];
       g_heap_seq++;
+      hseq          = g_heap_seq;
       hr->ptr       = (Addr)p;
       hr->sz        = sz;
+      hr->seq       = hseq;
       hr->alloc_seq = g_exec_seq;
       hr->free_seq  = 0;
-      hr->alloc_ip  = rw_caller_ip(tid);
+      hr->alloc_ip  = cip;
       hr->free_ip   = 0;
       hr->alloc_tid = (UInt)tid;
       hr->free_tid  = 0;
       hr->freed     = False;
+   }
+   if (live_heap_ht) {
+      LiveHeapNode* ln = VG_(malloc)("rw.live_heap_node", sizeof(LiveHeapNode));
+      ln->node.key = (UWord)p;
+      ln->sz       = sz;
+      ln->heap_seq = hseq;
+      VG_(HT_add_node)(live_heap_ht, ln);
    }
    return p;
 }
 
 static void rw_free_block ( ThreadId tid, void* p )
 {
-   HeapRec* hr;
+   LiveHeapNode* ln;
    if (!p) return;
    rw_invalidate_page_cache();
-   hr = rw_find_live_heap_exact((Addr)p);
-   if (hr) {
-      hr->freed    = True;
-      hr->free_seq = g_exec_seq;
-      hr->free_ip  = rw_caller_ip(tid);
-      hr->free_tid = (UInt)tid;
-      VG_(cli_free)(p);
-      return;
+   if (live_heap_ht) {
+      ln = VG_(HT_remove)(live_heap_ht, (UWord)p);
+      if (ln) {
+         SizeT sz = ln->sz;
+         rw_mark_heap_rec_freed(ln->heap_seq, (Addr)p, tid);
+         VG_(free)(ln);
+         rw_quarantine_push(p, sz);
+         return;
+      }
    }
    if (VG_(zos_le_size)(p)) {
       VG_(zos_le_free)(p);
       return;
    }
-   /* Fall back to cli_free if recognized by Valgrind's client arena */
    if (VG_(cli_malloc_usable_size)(p) > 0)
       VG_(cli_free)(p);
 }
@@ -591,33 +766,47 @@ static void rw___builtin_vec_delete_aligned ( ThreadId tid, void* p, SizeT align
 
 static void* rw_realloc ( ThreadId tid, void* p_old, SizeT new_sz )
 {
-   HeapRec* hr;
+   LiveHeapNode* ln = NULL;
+   SizeT old_sz = 0;
    void* p_new;
    SizeT copy_sz;
    if (!p_old) return rw_alloc_block(tid, VG_(clo_alignment), new_sz, False);
    if (new_sz == 0) { rw_free_block(tid, p_old); return NULL; }
-   hr = rw_find_live_heap_exact((Addr)p_old);
-   if (!hr) {
-      if (VG_(zos_le_size)(p_old))
-         return VG_(zos_le_realloc)(p_old, new_sz);
-      return NULL;
+   if (live_heap_ht)
+      ln = VG_(HT_lookup)(live_heap_ht, (UWord)p_old);
+   if (ln) {
+      old_sz = ln->sz;
+   } else if (VG_(zos_le_size)(p_old)) {
+      return VG_(zos_le_realloc)(p_old, new_sz);
+   } else {
+      old_sz = VG_(cli_malloc_usable_size)(p_old);
+      if (old_sz == 0) return NULL;
    }
    p_new = rw_alloc_block(tid, VG_(clo_alignment), new_sz, False);
    if (!p_new) return NULL;
-   copy_sz = (hr->sz < new_sz) ? hr->sz : new_sz;
-   if (copy_sz > 0) VG_(memcpy)(p_new, p_old, copy_sz);
+   copy_sz = (old_sz < new_sz) ? old_sz : new_sz;
+   if (copy_sz > 0) {
+      rw_log_buf_writes((Addr)p_new, (const UChar*)p_old, copy_sz,
+                        rw_caller_ip(tid), False);
+      VG_(memcpy)(p_new, p_old, copy_sz);
+   }
    rw_free_block(tid, p_old);
    return p_new;
 }
 
 static SizeT rw_malloc_usable_size ( ThreadId tid, void* p )
 {
-   HeapRec* hr;
+   LiveHeapNode* ln;
+   SizeT sz;
    (void)tid;
    if (!p) return 0;
-   hr = rw_find_live_heap_exact((Addr)p);
-   if (hr) return hr->sz;
-   return VG_(zos_le_size)(p);
+   if (live_heap_ht) {
+      ln = VG_(HT_lookup)(live_heap_ht, (UWord)p);
+      if (ln) return ln->sz;
+   }
+   sz = VG_(zos_le_size)(p);
+   if (sz) return sz;
+   return VG_(cli_malloc_usable_size)(p);
 }
 
 /* Forward declaration for --stop-at */
@@ -642,13 +831,14 @@ static void rw_print_source_lines ( Addr ip, UInt radius )
    UInt ln = 0;
    HChar path[512];
    SysRes sr;
-   Int fd;
-   UChar* buf;
-   SizeT cap = 262144, got = 0;
-   Int r;
+   Int fd, r;
+   UChar chunk[4096];
+   HChar out[200];
+   UInt oi = 0;
    UInt cur_line = 1, lo_line, hi_line;
-   SizeT pos = 0;
    Bool is_ebcdic = False;
+   Bool first_chunk = True;
+   Bool saw_bytes = False;
 
    if (!VG_(get_filename_linenum)(ep, ip, &fn, &dir, &ln) || !fn || ln == 0)
       return;
@@ -664,51 +854,52 @@ static void rw_print_source_lines ( Addr ip, UInt radius )
    if (sr_isError(sr)) return;
    fd = (Int)sr_Res(sr);
 
-   buf = VG_(malloc)("rw.srcbuf", cap);
-   while (got < cap) {
-      r = VG_(read)(fd, buf + got, (Int)(cap - got));
-      if (r <= 0) break;
-      got += (SizeT)r;
-   }
-   VG_(close)(fd);
-   if (got == 0) { VG_(free)(buf); return; }
-
-   /* Detect EBCDIC source file (NL=0x15, no LF=0x0A in first 256B) */
-   {
-      SizeT scan = got < 256 ? got : 256, k;
-      Bool has_lf = False, has_nl = False;
-      for (k = 0; k < scan; k++) {
-         if (buf[k] == 0x0A) has_lf = True;
-         if (buf[k] == 0x15) has_nl = True;
-      }
-      if (!has_lf && has_nl) is_ebcdic = True;
-   }
-
    lo_line = (ln > radius) ? (ln - radius) : 1;
    hi_line = ln + radius;
 
-   while (pos < got && cur_line <= hi_line) {
-      SizeT start = pos;
-      UChar nl = is_ebcdic ? 0x15 : 0x0A;
-      while (pos < got && buf[pos] != nl) pos++;
-      if (cur_line >= lo_line && cur_line <= hi_line) {
-         SizeT len = pos - start;
-         HChar out[200];
-         SizeT j, oi = 0;
-         if (len > 0 && !is_ebcdic && buf[start + len - 1] == '\r') len--;
-         for (j = 0; j < len && oi < sizeof(out) - 1; j++) {
-            UChar c = buf[start + j];
+   while (cur_line <= hi_line) {
+      Int i;
+      UChar nl;
+      r = VG_(read)(fd, chunk, sizeof(chunk));
+      if (r <= 0) break;
+      saw_bytes = True;
+      if (first_chunk) {
+         Int scan = r < 256 ? r : 256, k;
+         Bool has_lf = False, has_nl = False;
+         for (k = 0; k < scan; k++) {
+            if (chunk[k] == 0x0A) has_lf = True;
+            if (chunk[k] == 0x15) has_nl = True;
+         }
+         if (!has_lf && has_nl) is_ebcdic = True;
+         first_chunk = False;
+      }
+      nl = is_ebcdic ? 0x15 : 0x0A;
+      for (i = 0; i < r && cur_line <= hi_line; i++) {
+         UChar c = chunk[i];
+         if (c == nl) {
+            if (cur_line >= lo_line) {
+               if (oi > 0 && !is_ebcdic && out[oi - 1] == '\r') oi--;
+               out[oi] = '\0';
+               VG_(umsg)("  %s %4u | %s\n", (cur_line == ln) ? "=>" : "  ", cur_line, out);
+            }
+            oi = 0;
+            cur_line++;
+         } else if (cur_line >= lo_line && oi < sizeof(out) - 1) {
             HChar ch = is_ebcdic ? rw_cp1047_to_ascii(c)
-                       : (c == '\t' ? ' ' : (c >= 0x20 && c <= 0x7e ? (HChar)c : ' '));
+                       : (c == '\r' ? '\r'
+                          : (c == '\t' ? ' '
+                             : (c >= 0x20 && c <= 0x7e ? (HChar)c : ' ')));
             out[oi++] = ch;
          }
-         out[oi] = '\0';
-         VG_(umsg)("  %s %4u | %s\n", (cur_line == ln) ? "=>" : "  ", cur_line, out);
       }
-      if (pos < got && buf[pos] == nl) pos++;
-      cur_line++;
    }
-   VG_(free)(buf);
+   /* Flush final line without trailing newline */
+   if (saw_bytes && oi > 0 && cur_line >= lo_line && cur_line <= hi_line) {
+      if (!is_ebcdic && out[oi - 1] == '\r') oi--;
+      out[oi] = '\0';
+      VG_(umsg)("  %s %4u | %s\n", (cur_line == ln) ? "=>" : "  ", cur_line, out);
+   }
+   VG_(close)(fd);
 }
 
 /*--------------------------------------------------------------------*/
@@ -1018,9 +1209,73 @@ static void rw_cmd_goto_fn ( const HChar* pat )
    }
 }
 
+static void rw_blame_value ( ULong target, ULong start_sseq )
+{
+   ULong lo = min_store_seq();
+   ULong s;
+   UInt hop = 0;
+   const StoreRec* nonstack_hit = NULL;
+   const StoreRec* any_hit = NULL;
+   const StoreRec* hit = NULL;
+
+   for (s = start_sseq; s > lo; s--) {
+      const StoreRec* sr = get_store(s);
+      if (!sr) continue;
+      if (sr->new_val == target
+          || (sr->sz == 4 && (UInt)sr->new_val == (UInt)target && (target >> 32) == 0)) {
+         if (!any_hit) any_hit = sr;
+         if (!addr_on_any_client_stack(sr->addr)) {
+            nonstack_hit = sr;
+            break;
+         }
+      }
+   }
+   hit = nonstack_hit ? nonstack_hit : any_hit;
+   if (!hit && start_sseq < g_store_seq) {
+      for (s = g_store_seq; s > start_sseq; s--) {
+         const StoreRec* sr = get_store(s);
+         if (!sr) continue;
+         if (sr->new_val == target
+             || (sr->sz == 4 && (UInt)sr->new_val == (UInt)target && (target >> 32) == 0)) {
+            if (!any_hit) any_hit = sr;
+            if (!addr_on_any_client_stack(sr->addr)) {
+               nonstack_hit = sr;
+               break;
+            }
+         }
+      }
+      hit = nonstack_hit ? nonstack_hit : any_hit;
+      if (hit)
+         VG_(umsg)("  (not written before store_seq=%llu; found later in trace)\n",
+                   start_sseq);
+   }
+   if (!hit) {
+      VG_(umsg)("  (no recorded store wrote 0x%llx)\n", target);
+      return;
+   }
+   last_watch_a  = hit->addr;
+   last_watch_sz = hit->sz;
+   (void)rw_print_heap_info(hit->addr, False);
+   VG_(umsg)("  [hop 1] %s write of 0x%llx:\n",
+             nonstack_hit ? "Last non-stack" : "Last", target);
+   rw_print_store_rec(1, hit);
+   rw_print_source_lines(hit->ip, 1);
+   hop = 1;
+   for (s = hit->store_seq - 1; s > lo && hop < 5; s--) {
+      const StoreRec* sr = get_store(s);
+      if (sr && ranges_overlap(sr->addr, sr->sz, hit->addr, hit->sz)) {
+         hop++;
+         VG_(umsg)("  [hop %u] prior write to 0x%lx:\n", hop, sr->addr);
+         rw_print_store_rec(hop, sr);
+         rw_print_source_lines(sr->ip, 0);
+      }
+   }
+}
+
 /* Multi-hop data-flow blame: traces either a readable address (write
-   timeline + provenance of stored pointer/value) or an unreadable bad
-   value (who wrote it + full prior history of that storage location). */
+   timeline + provenance of stored pointer/value, with fallback to value
+   blame if no writes target that address) or an unreadable bad value
+   (who wrote it + full prior history of that storage location). */
 static void rw_cmd_blame ( ULong target )
 {
    ULong lo = min_store_seq();
@@ -1031,7 +1286,8 @@ static void rw_cmd_blame ( ULong target )
       Addr a = (Addr)target;
       ULong cur_v = 0;
       const StoreRec* latest = NULL;
-      VG_(umsg)("Blame trace for readable address 0x%lx:\n", a);
+      VG_(umsg)("Blame trace for readable address 0x%lx (at mem_store=%llu):\n",
+                a, mem_store_seq);
       (void)rw_print_heap_info(a, True);
       if (read_mem_val(a, 8, &cur_v))
          VG_(umsg)("  Current 8B value at 0x%lx: 0x%llx\n", a, cur_v);
@@ -1060,116 +1316,83 @@ static void rw_cmd_blame ( ULong target )
             }
          }
       }
-      if (hop == 0)
-         VG_(umsg)("  (no recorded writes to 0x%lx in undo log)\n", a);
+      if (hop == 0) {
+         VG_(umsg)("  (no recorded writes to 0x%lx; checking stores that wrote 0x%lx as a value)\n",
+                   a, a);
+         rw_blame_value(target, mem_store_seq);
+      }
       return;
    }
 
-   /* Unreadable / sentinel value: find non-stack producer + full history */
-   {
-      const StoreRec* nonstack_hit = NULL;
-      const StoreRec* any_hit = NULL;
-      const StoreRec* hit = NULL;
-      VG_(umsg)("Blame trace for value 0x%llx:\n", target);
-      for (s = g_store_seq; s > lo; s--) {
-         const StoreRec* sr = get_store(s);
-         if (!sr) continue;
-         if (sr->new_val == target
-             || (sr->sz == 4 && (UInt)sr->new_val == (UInt)target && (target >> 32) == 0)) {
-            if (!any_hit) any_hit = sr;
-            if (!addr_on_any_client_stack(sr->addr)) {
-               nonstack_hit = sr;
-               break;
-            }
-         }
-      }
-      hit = nonstack_hit ? nonstack_hit : any_hit;
-      if (!hit) {
-         VG_(umsg)("  (no recorded store wrote 0x%llx)\n", target);
-         return;
-      }
-      last_watch_a  = hit->addr;
-      last_watch_sz = hit->sz;
-      (void)rw_print_heap_info(hit->addr, False);
-      VG_(umsg)("  [hop 1] %s write of 0x%llx:\n",
-                nonstack_hit ? "Last non-stack" : "Last", target);
-      rw_print_store_rec(1, hit);
-      rw_print_source_lines(hit->ip, 1);
-      hop = 1;
-      for (s = hit->store_seq - 1; s > lo && hop < 5; s--) {
-         const StoreRec* sr = get_store(s);
-         if (sr && ranges_overlap(sr->addr, sr->sz, hit->addr, hit->sz)) {
-            hop++;
-            VG_(umsg)("  [hop %u] prior write to 0x%lx:\n", hop, sr->addr);
-            rw_print_store_rec(hop, sr);
-            rw_print_source_lines(sr->ip, 0);
-         }
-      }
-   }
+   VG_(umsg)("Blame trace for value 0x%llx (at mem_store=%llu):\n",
+             target, mem_store_seq);
+   rw_blame_value(target, mem_store_seq);
 }
 
-/* Automatic crash-time culprit finder: checks stop-point GPRs for
-   unreadable pointer-like values (>= 0x1000) or pointers into recently
-   freed heap blocks (Use-After-Free) and traces who wrote/freed them. */
+/* Automatic crash-time culprit finder:
+   Pass 1: unreadable pointer-like GPRs (>= 0x1000) â primary SIGSEGV cause.
+   Pass 2: GPRs pointing into recently freed heap blocks (Use-After-Free). */
 static void rw_auto_blame ( void )
 {
    ULong seen[16];
    UInt  n_seen = 0;
-   UInt  r, blamed = 0;
+   UInt  pass, r, blamed = 0;
    ULong lo = min_store_seq();
 
    if (!has_stop_regs) return;
 
-   for (r = 0; r < 16 && blamed < 3; r++) {
-      ULong v = get_stop_gpr(r);
-      UInt  j;
-      Bool  dup = False;
-      const StoreRec* nonstack_hit = NULL;
-      const StoreRec* any_hit = NULL;
-      const HeapRec* hr = NULL;
-      ULong s;
+   for (pass = 0; pass < 2 && blamed < 3; pass++) {
+      for (r = 0; r < 16 && blamed < 3; r++) {
+         ULong v = get_stop_gpr(r);
+         UInt  j;
+         Bool  dup = False;
 
-      /* Skip NULL/small ints, huge sentinel fill 0xa5..., and small negatives */
-      if (v < 0x1000UL || v == 0xa5a5a5a5a5a5a5a5ULL) continue;
-      if ((Long)v < 0 && (Long)v > -4096) continue;
+         if (v < 0x1000UL || v == 0xa5a5a5a5a5a5a5a5ULL) continue;
+         if ((Long)v < 0 && (Long)v > -4096) continue;
 
-      for (j = 0; j < n_seen; j++)
-         if (seen[j] == v) { dup = True; break; }
-      if (dup) continue;
-      seen[n_seen++] = v;
+         for (j = 0; j < n_seen; j++)
+            if (seen[j] == v) { dup = True; break; }
+         if (dup) continue;
 
-      /* Check Use-After-Free: register points into a freed heap block */
-      hr = rw_find_heap_rec((Addr)v);
-      if (hr && hr->freed) {
-         blamed++;
-         VG_(umsg)("Auto-blame (Use-After-Free): register r%u holds freed heap ptr 0x%llx\n", r, v);
-         (void)rw_print_heap_info((Addr)v, True);
-         continue;
-      }
+         if (pass == 0) {
+            const StoreRec* nonstack_hit = NULL;
+            const StoreRec* any_hit = NULL;
+            ULong s;
+            if (VG_(zos_readable)((Addr)v, 1)) continue;
+            seen[n_seen++] = v;
 
-      if (VG_(zos_readable)((Addr)v, 1)) continue;
+            for (s = g_store_seq; s > lo; s--) {
+               const StoreRec* sr = get_store(s);
+               if (!sr) continue;
+               if (sr->new_val == v
+                   || (sr->sz == 4 && (UInt)sr->new_val == (UInt)v && (v >> 32) == 0)) {
+                  if (!any_hit) any_hit = sr;
+                  if (!addr_on_any_client_stack(sr->addr)) {
+                     nonstack_hit = sr;
+                     break;
+                  }
+               }
+            }
 
-      for (s = g_store_seq; s > lo; s--) {
-         const StoreRec* sr = get_store(s);
-         if (!sr) continue;
-         if (sr->new_val == v || (sr->sz == 4 && (UInt)sr->new_val == (UInt)v && (v >> 32) == 0)) {
-            if (!any_hit) any_hit = sr;
-            if (!addr_on_any_client_stack(sr->addr)) {
-               nonstack_hit = sr;
-               break;
+            if (nonstack_hit || any_hit) {
+               const StoreRec* hit = nonstack_hit ? nonstack_hit : any_hit;
+               blamed++;
+               VG_(umsg)("Auto-blame: register r%u holds unreadable address 0x%llx\n", r, v);
+               (void)rw_print_heap_info(hit->addr, False);
+               VG_(umsg)("  %s write of 0x%llx:\n",
+                         nonstack_hit ? "Last non-stack" : "Last", v);
+               rw_print_store_rec(1, hit);
+               rw_print_source_lines(hit->ip, 1);
+            }
+         } else {
+            const HeapRec* hr = rw_find_heap_rec((Addr)v);
+            if (hr && hr->freed) {
+               seen[n_seen++] = v;
+               blamed++;
+               VG_(umsg)("Auto-blame (Use-After-Free): register r%u holds freed heap ptr 0x%llx\n", r, v);
+               (void)rw_print_heap_info((Addr)v, True);
             }
          }
-      }
-
-      if (nonstack_hit || any_hit) {
-         const StoreRec* hit = nonstack_hit ? nonstack_hit : any_hit;
-         blamed++;
-         VG_(umsg)("Auto-blame: register r%u holds unreadable address 0x%llx\n", r, v);
-         (void)rw_print_heap_info(hit->addr, False);
-         VG_(umsg)("  %s write of 0x%llx:\n",
-                   nonstack_hit ? "Last non-stack" : "Last", v);
-         rw_print_store_rec(1, hit);
-         rw_print_source_lines(hit->ip, 1);
       }
    }
 }
@@ -1271,11 +1494,13 @@ typedef struct {
    const HChar* sys_name;
 } DiffEnt;
 
+#define RW_DIFF_MAX 512
+
 static void rw_cmd_diff ( ULong seq1, ULong seq2, Bool skip_stack )
 {
    const ExecRec *e1, *e2;
    ULong s1, s2, s, lo = min_store_seq();
-   DiffEnt ents[64];
+   DiffEnt* ents;
    UInt n_ents = 0, overflow = 0, i, shown = 0;
 
    ULong lo_e = min_exec_seq();
@@ -1294,6 +1519,8 @@ static void rw_cmd_diff ( ULong seq1, ULong seq2, Bool skip_stack )
    if (s1 < lo) s1 = lo;
    if (s2 > g_store_seq) s2 = g_store_seq;
 
+   ents = VG_(malloc)("rw.diff", RW_DIFF_MAX * sizeof(DiffEnt));
+
    for (s = s1 + 1; s <= s2; s++) {
       const StoreRec* sr = get_store(s);
       if (!sr) continue;
@@ -1310,7 +1537,7 @@ static void rw_cmd_diff ( ULong seq1, ULong seq2, Bool skip_stack )
          }
       }
       if (i == n_ents) {
-         if (n_ents < 64) {
+         if (n_ents < RW_DIFF_MAX) {
             ents[n_ents].addr      = sr->addr;
             ents[n_ents].sz        = sr->sz;
             ents[n_ents].tid       = (UShort)sr->tid;
@@ -1346,6 +1573,7 @@ static void rw_cmd_diff ( ULong seq1, ULong seq2, Bool skip_stack )
       VG_(umsg)("  (no net memory changes)\n");
    if (overflow > 0)
       VG_(umsg)("  (... %u additional distinct addresses omitted)\n", overflow);
+   VG_(free)(ents);
 }
 
 static void rw_cmd_hist ( ULong count )
@@ -1487,9 +1715,10 @@ static const HChar* skip_ws ( const HChar* s )
    return s;
 }
 
-static ULong parse_val ( const HChar* s, const HChar** endp )
+static ULong parse_val_checked ( const HChar* s, const HChar** endp, Bool* ok )
 {
    ULong v = 0;
+   Bool valid = False;
    s = skip_ws(s);
    if (*s == '$') {
       s++;
@@ -1497,40 +1726,54 @@ static ULong parse_val ( const HChar* s, const HChar** endp )
          UInt r = (UInt)(s[1] - '0');
          s += 2;
          if (*s >= '0' && *s <= '9') { r = r * 10 + (UInt)(*s - '0'); s++; }
-         v = get_active_gpr(r);
+         if (r < 16) {
+            v = get_active_gpr(r);
+            valid = True;
+         }
       } else if (VG_(strncmp)(s, "sp", 2) == 0) {
          const ExecRec* er = get_exec(cur_view_exec);
          v = er ? er->sp : (has_stop_regs ? stop_regs.guest_r4 : 0);
          s += 2;
+         valid = True;
       } else if (VG_(strncmp)(s, "lr", 2) == 0) {
          const ExecRec* er = get_exec(cur_view_exec);
          v = er ? er->lr : (has_stop_regs ? stop_regs.guest_r7 : 0);
          s += 2;
+         valid = True;
       } else if (VG_(strncmp)(s, "ia", 2) == 0 || VG_(strncmp)(s, "pc", 2) == 0) {
          const ExecRec* er = get_exec(cur_view_exec);
          v = er ? er->ip : (has_stop_regs ? stop_regs.guest_IA : 0);
          s += 2;
+         valid = True;
       }
       if (endp) *endp = s;
+      if (ok) *ok = valid;
       return v;
    }
    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
       s += 2;
       while (True) {
-         if (*s >= '0' && *s <= '9')      v = (v << 4) | (ULong)(*s - '0');
-         else if (*s >= 'a' && *s <= 'f') v = (v << 4) | (ULong)(*s - 'a' + 10);
-         else if (*s >= 'A' && *s <= 'F') v = (v << 4) | (ULong)(*s - 'A' + 10);
+         if (*s >= '0' && *s <= '9')      { v = (v << 4) | (ULong)(*s - '0'); valid = True; }
+         else if (*s >= 'a' && *s <= 'f') { v = (v << 4) | (ULong)(*s - 'a' + 10); valid = True; }
+         else if (*s >= 'A' && *s <= 'F') { v = (v << 4) | (ULong)(*s - 'A' + 10); valid = True; }
          else break;
          s++;
       }
    } else {
       while (*s >= '0' && *s <= '9') {
          v = v * 10 + (ULong)(*s - '0');
+         valid = True;
          s++;
       }
    }
    if (endp) *endp = s;
+   if (ok) *ok = valid;
    return v;
+}
+
+static ULong parse_val ( const HChar* s, const HChar** endp )
+{
+   return parse_val_checked(s, endp, NULL);
 }
 
 static Bool rw_exec_cmd ( const HChar* line )
@@ -1615,10 +1858,15 @@ static Bool rw_exec_cmd ( const HChar* line )
       ULong n = *p ? parse_val(p, NULL) : 1;
       rw_cmd_step_lines((Long)(n ? n : 1));
    } else if (VG_(strcmp)(cmd, "goto") == 0) {
-      ULong seq = parse_val(p, NULL);
-      rw_goto_exec(seq);
-      const ExecRec* er = get_exec(cur_view_exec);
-      if (er) rw_print_loc(cur_view_exec, er);
+      Bool ok = False;
+      ULong seq = parse_val_checked(p, NULL, &ok);
+      if (!ok) {
+         VG_(umsg)("goto: invalid sequence number '%s'\n", p);
+      } else {
+         rw_goto_exec(seq);
+         const ExecRec* er = get_exec(cur_view_exec);
+         if (er) rw_print_loc(cur_view_exec, er);
+      }
    } else if (VG_(strcmp)(cmd, "bt") == 0) {
       const ExecRec* er = get_exec(cur_view_exec);
       if (er) {
@@ -1628,35 +1876,65 @@ static Bool rw_exec_cmd ( const HChar* line )
       }
    } else if (VG_(strcmp)(cmd, "x") == 0) {
       const HChar* q = NULL;
-      Addr a = *p ? (Addr)parse_val(p, &q) : last_watch_a;
-      SizeT n = (q && *skip_ws(q)) ? (SizeT)parse_val(q, NULL)
-                : (*p ? 16 : last_watch_sz);
-      rw_cmd_x(a, n);
+      Bool ok = True;
+      Addr a = *p ? (Addr)parse_val_checked(p, &q, &ok) : last_watch_a;
+      if (!ok) {
+         VG_(umsg)("x: invalid address/register '%s'\n", p);
+      } else {
+         SizeT n = (q && *skip_ws(q)) ? (SizeT)parse_val(q, NULL)
+                   : (*p ? 16 : last_watch_sz);
+         rw_cmd_x(a, n);
+      }
    } else if (VG_(strcmp)(cmd, "rw") == 0) {
       const HChar* q = NULL;
-      Addr a = *p ? (Addr)parse_val(p, &q) : last_watch_a;
-      SizeT sz = (q && *skip_ws(q)) ? (SizeT)parse_val(q, NULL) : last_watch_sz;
-      rw_cmd_rwatch(a, sz ? sz : 8);
+      Bool ok = True;
+      Addr a = *p ? (Addr)parse_val_checked(p, &q, &ok) : last_watch_a;
+      if (!ok) {
+         VG_(umsg)("rw: invalid address/register '%s'\n", p);
+      } else {
+         SizeT sz = (q && *skip_ws(q)) ? (SizeT)parse_val(q, NULL) : last_watch_sz;
+         rw_cmd_rwatch(a, sz ? sz : 8);
+      }
    } else if (VG_(strcmp)(cmd, "fw") == 0) {
       const HChar* q = NULL;
-      Addr a = *p ? (Addr)parse_val(p, &q) : last_watch_a;
-      SizeT sz = (q && *skip_ws(q)) ? (SizeT)parse_val(q, NULL) : last_watch_sz;
-      rw_cmd_fwatch(a, sz ? sz : 8);
+      Bool ok = True;
+      Addr a = *p ? (Addr)parse_val_checked(p, &q, &ok) : last_watch_a;
+      if (!ok) {
+         VG_(umsg)("fw: invalid address/register '%s'\n", p);
+      } else {
+         SizeT sz = (q && *skip_ws(q)) ? (SizeT)parse_val(q, NULL) : last_watch_sz;
+         rw_cmd_fwatch(a, sz ? sz : 8);
+      }
    } else if (VG_(strcmp)(cmd, "who") == 0) {
       const HChar* q = NULL;
-      Addr a = *p ? (Addr)parse_val(p, &q) : last_watch_a;
-      SizeT sz = (q && *skip_ws(q)) ? (SizeT)parse_val(q, NULL) : last_watch_sz;
-      last_watch_a = a; last_watch_sz = sz ? sz : 8;
-      rw_cmd_who(a, last_watch_sz, 20);
+      Bool ok = True;
+      Addr a = *p ? (Addr)parse_val_checked(p, &q, &ok) : last_watch_a;
+      if (!ok) {
+         VG_(umsg)("who: invalid address/register '%s'\n", p);
+      } else {
+         SizeT sz = (q && *skip_ws(q)) ? (SizeT)parse_val(q, NULL) : last_watch_sz;
+         last_watch_a = a; last_watch_sz = sz ? sz : 8;
+         rw_cmd_who(a, last_watch_sz, 20);
+      }
    } else if (VG_(strcmp)(cmd, "find") == 0) {
-      ULong needle = parse_val(p, NULL);
-      rw_cmd_find(needle);
+      Bool ok = False;
+      ULong needle = parse_val_checked(p, NULL, &ok);
+      if (!ok) VG_(umsg)("find: invalid value/register '%s'\n", p);
+      else     rw_cmd_find(needle);
    } else if (VG_(strcmp)(cmd, "blame") == 0) {
-      ULong v = *p ? parse_val(p, NULL) : (ULong)last_watch_a;
-      rw_cmd_blame(v);
+      Bool ok = True;
+      ULong v = *p ? parse_val_checked(p, NULL, &ok) : (ULong)last_watch_a;
+      if (!ok) VG_(umsg)("blame: invalid address/value/register '%s'\n", p);
+      else     rw_cmd_blame(v);
    } else if (VG_(strcmp)(cmd, "heap") == 0) {
-      if (*p) rw_cmd_heap((Addr)parse_val(p, NULL), True);
-      else    rw_cmd_heap(0, False);
+      if (*p) {
+         Bool ok = False;
+         Addr a = (Addr)parse_val_checked(p, NULL, &ok);
+         if (!ok) VG_(umsg)("heap: invalid address/register '%s'\n", p);
+         else     rw_cmd_heap(a, True);
+      } else {
+         rw_cmd_heap(0, False);
+      }
    } else if (VG_(strcmp)(cmd, "calls") == 0) {
       ULong n = *p ? parse_val(p, NULL) : 16;
       rw_cmd_calls(n);
@@ -1721,17 +1999,26 @@ static void rw_run_repl ( void )
    while (True) {
       HChar line[256];
       UInt n = 0;
-      HChar c = 0;
-      Int r;
+      UChar c = 0;
+      Int r = 0;
+      Bool is_ebcdic = False;
       VG_(umsg)("rewind> ");
       while (n < sizeof(line) - 1) {
          r = VG_(read)(fd, &c, 1);
          if (r <= 0) break;
-         if (c == '\n') break;
-         line[n++] = c;
+         if (c == 0x0A) break;
+         if (c == 0x15) { is_ebcdic = True; break; }
+         line[n++] = (HChar)c;
       }
       line[n] = '\0';
       if (n == 0 && r <= 0) break;
+      if (!is_ebcdic && n > 0 && (UChar)line[0] >= 0x80)
+         is_ebcdic = True;
+      if (is_ebcdic) {
+         UInt j;
+         for (j = 0; j < n; j++)
+            line[j] = rw_cp1047_to_ascii((UChar)line[j]);
+      }
       if (!rw_exec_cmd(line)) break;
    }
    if (fd != 0) VG_(close)(fd);
@@ -1775,7 +2062,16 @@ static void rw_enter_session ( Int fatalsig, Long exit_rc, ThreadId stop_tid,
    if (fatalsig > 0 || (clo_dump_on_nonzero && exit_rc != 0)
        || clo_dump_on_exit || reason) {
       const ExecRec* er = get_exec(cur_view_exec);
-      if (er) {
+      if (reason && has_stop_regs && (!er || er->ip != (Addr)stop_regs.guest_IA)) {
+         DiEpoch ep = VG_(current_DiEpoch)();
+         VG_(umsg)("Stop location:\n");
+         VG_(umsg)("  [seq=%llu store=%llu T%u] %s\n",
+                   cur_view_exec, g_store_seq, (UInt)stop_regs_tid,
+                   VG_(describe_IP)(ep, (Addr)stop_regs.guest_IA, NULL));
+         rw_print_source_lines((Addr)stop_regs.guest_IA, 2);
+         rw_print_bt_at((Addr)stop_regs.guest_IA, (Addr)stop_regs.guest_r4,
+                        (Addr)stop_regs.guest_r7, stop_regs_tid);
+      } else if (er) {
          VG_(umsg)("Stop location:\n");
          rw_print_loc(cur_view_exec, er);
          rw_print_source_lines(er->ip, 2);
@@ -1851,6 +2147,22 @@ static IRExpr* expr_to_u64 ( IRSB* sbOut, IRExpr* data, IRType ty )
    }
 }
 
+static void emit_sync_splr ( IRSB* sbOut )
+{
+   IRTemp t_sp = newIRTemp(sbOut->tyenv, Ity_I64);
+   IRTemp t_lr = newIRTemp(sbOut->tyenv, Ity_I64);
+   IRDirty* ds;
+   addStmtToIRSB(sbOut, IRStmt_WrTmp(
+      t_sp, IRExpr_Get(offsetof(VexGuestS390XState, guest_r4), Ity_I64)));
+   addStmtToIRSB(sbOut, IRStmt_WrTmp(
+      t_lr, IRExpr_Get(offsetof(VexGuestS390XState, guest_r7), Ity_I64)));
+   ds = unsafeIRDirty_0_N(
+           2, "rw_sync_splr",
+           VG_(fnptr_to_fnentry)(&rw_sync_splr),
+           mkIRExprVec_2(IRExpr_RdTmp(t_sp), IRExpr_RdTmp(t_lr)));
+   addStmtToIRSB(sbOut, IRStmt_Dirty(ds));
+}
+
 static IRSB* rw_instrument ( VgCallbackClosure* closure,
                              IRSB* sbIn,
                              const VexGuestLayout* layout,
@@ -1863,6 +2175,7 @@ static IRSB* rw_instrument ( VgCallbackClosure* closure,
    IRTypeEnv* tyenv = sbIn->tyenv;
    Addr   cur_sb_cia = 0;
    Bool   bb_logged = False;
+   Bool   splr_synced = False;
    const HChar* last_src_fn = NULL;
    UInt   last_src_ln = 0;
 
@@ -1887,6 +2200,8 @@ static IRSB* rw_instrument ( VgCallbackClosure* closure,
             const HChar* obj = NULL;
             Bool is_app = (!clo_app_only) || VG_(get_objname)(ep, cia, &obj);
             Bool is_fn_entry = VG_(get_fnname_if_entry)(ep, cia, &fn) && fn;
+            Bool is_stop_hit = (clo_stop_at && is_fn_entry
+                                && VG_(strcmp)(fn, clo_stop_at) == 0);
             Bool log_this_imark = False;
 
             cur_sb_cia = cia;
@@ -1902,7 +2217,9 @@ static IRSB* rw_instrument ( VgCallbackClosure* closure,
                addStmtToIRSB(sbOut, IRStmt_Dirty(drec));
             }
 
-            if (is_app) {
+            if (is_stop_hit) {
+               log_this_imark = True;
+            } else if (is_app) {
                if (clo_trace_mode == RW_TRACE_INSN) {
                   log_this_imark = True;
                } else {
@@ -1929,7 +2246,8 @@ static IRSB* rw_instrument ( VgCallbackClosure* closure,
                IRTemp t_sp = newIRTemp(sbOut->tyenv, Ity_I64);
                IRTemp t_lr = newIRTemp(sbOut->tyenv, Ity_I64);
                IRDirty* di;
-               bb_logged = True;
+               bb_logged   = True;
+               splr_synced = True;
                addStmtToIRSB(sbOut, IRStmt_WrTmp(
                   t_sp, IRExpr_Get(offsetof(VexGuestS390XState, guest_r4), Ity_I64)));
                addStmtToIRSB(sbOut, IRStmt_WrTmp(
@@ -1958,8 +2276,7 @@ static IRSB* rw_instrument ( VgCallbackClosure* closure,
                addStmtToIRSB(sbOut, IRStmt_Dirty(dreg));
             }
 
-            if (clo_stop_at && is_fn_entry
-                && VG_(strcmp)(fn, clo_stop_at) == 0) {
+            if (is_stop_hit) {
                IRDirty* dstop = unsafeIRDirty_0_N(
                   0, "rw_stop_at_hit",
                   VG_(fnptr_to_fnentry)(&rw_stop_at_hit),
@@ -1975,12 +2292,25 @@ static IRSB* rw_instrument ( VgCallbackClosure* closure,
             break;
          }
 
+         case Ist_Put: {
+            Int off = st->Ist.Put.offset;
+            if (off == offsetof(VexGuestS390XState, guest_r4)
+                || off == offsetof(VexGuestS390XState, guest_r7))
+               splr_synced = False;
+            addStmtToIRSB(sbOut, st);
+            break;
+         }
+
          case Ist_Store: {
             IRExpr* addr = st->Ist.Store.addr;
             IRExpr* data = st->Ist.Store.data;
             IRType  ty   = typeOfIRExpr(tyenv, data);
             SizeT   sz   = (SizeT)sizeofIRType(ty);
             IRExpr* val64 = expr_to_u64(sbOut, data, ty);
+            if (!splr_synced) {
+               emit_sync_splr(sbOut);
+               splr_synced = True;
+            }
             if (val64) {
                IRDirty* di = unsafeIRDirty_0_N(
                   0, "rw_log_store",
@@ -2012,6 +2342,10 @@ static IRSB* rw_instrument ( VgCallbackClosure* closure,
             IRStoreG* sg = st->Ist.StoreG.details;
             IRType    ty = typeOfIRExpr(tyenv, sg->data);
             SizeT     sz = (SizeT)sizeofIRType(ty);
+            if (!splr_synced) {
+               emit_sync_splr(sbOut);
+               splr_synced = True;
+            }
             IRDirty* dpre = unsafeIRDirty_0_N(
                3, "rw_log_mem_pre",
                VG_(fnptr_to_fnentry)(&rw_log_mem_pre),
@@ -2033,6 +2367,10 @@ static IRSB* rw_instrument ( VgCallbackClosure* closure,
             IRCAS* cas = st->Ist.CAS.details;
             SizeT  sz  = (SizeT)sizeofIRType(typeOfIRExpr(tyenv, cas->dataLo));
             if (cas->dataHi) sz *= 2;
+            if (!splr_synced) {
+               emit_sync_splr(sbOut);
+               splr_synced = True;
+            }
             IRDirty* dpre = unsafeIRDirty_0_N(
                3, "rw_log_mem_pre",
                VG_(fnptr_to_fnentry)(&rw_log_mem_pre),
@@ -2076,6 +2414,9 @@ static Bool rw_process_cmd_line_option ( const HChar* arg )
       if (fast_mode) {
          clo_trace_mode = RW_TRACE_BB;
          clo_app_only   = True;
+      } else {
+         clo_trace_mode = RW_TRACE_INSN;
+         clo_app_only   = False;
       }
    }
    else if VG_STR_CLO (arg, "--trace-mode",      val) {
@@ -2091,8 +2432,11 @@ static Bool rw_process_cmd_line_option ( const HChar* arg )
    else if VG_STR_CLO (arg, "--watch",           val) {
       if (clo_n_watches < MAX_WATCHES && val) {
          const HChar* q = NULL;
-         Addr  a  = (Addr)parse_val(val, &q);
-         SizeT sz = (q && *q == ':') ? (SizeT)parse_val(q + 1, NULL) : 8;
+         Bool ok = False;
+         Addr  a  = (Addr)parse_val_checked(val, &q, &ok);
+         SizeT sz;
+         if (!ok) return False;
+         sz = (q && *q == ':') ? (SizeT)parse_val(q + 1, NULL) : 8;
          if (sz == 0) sz = 8;
          clo_watches[clo_n_watches].addr = a;
          clo_watches[clo_n_watches].sz   = sz;
@@ -2132,19 +2476,29 @@ static void rw_print_debug_usage ( void )
 
 static void rw_post_clo_init ( void )
 {
-   exec_cap   = clo_exec_log;
-   store_cap  = clo_store_log;
-   reg_cap    = clo_reg_log;
-   heap_cap   = clo_heap_log;
-   exec_ring  = VG_(calloc)("rw.exec_ring",  exec_cap,  sizeof(ExecRec));
-   store_ring = VG_(calloc)("rw.store_ring", store_cap, sizeof(StoreRec));
-   reg_ring   = VG_(calloc)("rw.reg_ring",   reg_cap,   sizeof(RegSnap));
-   heap_ring  = VG_(calloc)("rw.heap_ring",  heap_cap,  sizeof(HeapRec));
+   exec_cap     = clo_exec_log;
+   store_cap    = clo_store_log;
+   reg_cap      = clo_reg_log;
+   heap_cap     = clo_heap_log;
+   exec_ring    = VG_(calloc)("rw.exec_ring",  exec_cap,  sizeof(ExecRec));
+   store_ring   = VG_(calloc)("rw.store_ring", store_cap, sizeof(StoreRec));
+   reg_ring     = VG_(calloc)("rw.reg_ring",   reg_cap,   sizeof(RegSnap));
+   heap_ring    = VG_(calloc)("rw.heap_ring",  heap_cap,  sizeof(HeapRec));
+   live_heap_ht = VG_(HT_construct)("rw.live_heap");
+   quar_ring    = VG_(calloc)("rw.quar_ring",  RW_QUAR_MAX_BLOCKS, sizeof(QuarEnt));
+   t_exec_seq   = VG_(calloc)("rw.t_exec_seq", VG_N_THREADS, sizeof(ULong));
+   t_ip         = VG_(calloc)("rw.t_ip",       VG_N_THREADS, sizeof(Addr));
+   t_sp         = VG_(calloc)("rw.t_sp",       VG_N_THREADS, sizeof(Addr));
+   t_lr         = VG_(calloc)("rw.t_lr",       VG_N_THREADS, sizeof(Addr));
+   sys_stage    = VG_(calloc)("rw.sys_stage",  VG_N_THREADS, sizeof(SysStage));
    if (clo_record_from)
       rw_recording = False;
-   VG_(track_pre_mem_write) (rw_pre_mem_write);
-   VG_(track_post_mem_write)(rw_post_mem_write);
-   VG_(track_die_mem_munmap)(rw_die_mem_munmap);
+   VG_(track_pre_mem_write)      (rw_pre_mem_write);
+   VG_(track_post_mem_write)     (rw_post_mem_write);
+   VG_(track_die_mem_munmap)     (rw_die_mem_munmap);
+   VG_(track_change_mem_mprotect)(rw_change_mem_mprotect);
+   VG_(track_new_mem_mmap)       (rw_new_mem_mmap);
+   VG_(track_zos_native_post)    (rw_zos_native_post);
 }
 
 static void rw_fini ( Int exitcode )
@@ -2181,7 +2535,7 @@ static void rw_fini ( Int exitcode )
 static void rw_pre_clo_init ( void )
 {
    VG_(details_name)            ("Rewind");
-   VG_(details_version)         ("0.4");
+   VG_(details_version)         ("0.5");
    VG_(details_description)     ("a VEX time-travel & reverse-watchpoint debugger for z/OS");
    VG_(details_copyright_author)("Copyright (C) 2026 zopencommunity/valgrindport, GNU GPL'd.");
    VG_(details_bug_reports_to)  (VG_BUGS_TO);

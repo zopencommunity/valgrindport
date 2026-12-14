@@ -1902,10 +1902,10 @@ index de0991c..3c78dc5 100644
  
 diff --git a/coregrind/m_initimg/initimg-zos.c b/coregrind/m_initimg/initimg-zos.c
 new file mode 100644
-index 0000000..25780da
+index 0000000..c8c81e8
 --- /dev/null
 +++ b/coregrind/m_initimg/initimg-zos.c
-@@ -0,0 +1,470 @@
+@@ -0,0 +1,482 @@
 +/*--------------------------------------------------------------------*/
 +/*--- Startup: create initial process image on z/OS                ---*/
 +/*---                                                 initimg-zos.c ---*/
@@ -2062,17 +2062,18 @@ index 0000000..25780da
 +   to this BOS DSA lets LE's CEEHDSFX stack walker terminate cleanly
 +   above main on handled LE conditions (e.g. dlsym misses / CEE3594I). */
 +__attribute__((noinline))
-+static Addr find_enclave_bos_dsa ( void )
++Addr VG_(zos_find_bos_dsa) ( void )
 +{
 +   Addr r4, pc;
 +   Int  depth;
 +   __asm__ __volatile__( " LGR %0,4\n" : "=r"(r4) );
-+   pc = ((const ULong*)(const void*)&find_enclave_bos_dsa)[1];
++   pc = ((const ULong*)(const void*)&VG_(zos_find_bos_dsa))[1];
 +   for (depth = 0; depth < 32; depth++) {
 +      Addr marker = 0, p;
++      Addr lo = (pc > 0x10000) ? (pc - 0x10000) : 0;
 +      UInt dsa_word, dsa_sz;
 +      Addr s_r4, s_r7;
-+      for (p = pc & ~(Addr)7; p > pc - 0x10000; p -= 8) {
++      for (p = pc & ~(Addr)7; p > lo; p -= 8) {
 +         if (!VG_(zos_readable)(p, 16)) break;
 +         if (VG_(memcmp)((const void*)p, epm, 8) == 0) { marker = p; break; }
 +      }
@@ -2088,6 +2089,55 @@ index 0000000..25780da
 +      pc = s_r7;
 +   }
 +   return 0;
++}
++
++/* Write a 0xA0-byte XPLINK-64 root return stub at `stub_addr` with
++   a valid Entry Point Marker (flags=4 backchain), PPA1, and PPA2
++   ("CELQINIT"), returning to `(env, ent)` with R1=R3. Returns the
++   synthetic callsite R7 (`stub_addr + 0x16`; XPLINK returns to R7+2). */
++Addr VG_(zos_write_root_stub) ( Addr stub_addr, Addr env, Addr ent )
++{
++   static const UChar stub[0xA0] = {
++      /* +0x00: XPLINK Entry Point Marker */
++      0x00, 0xC3, 0x00, 0xC5, 0x00, 0xC5, 0x00, 0xF1,
++      0x00, 0x00, 0x00, 0x60,               /* PPA1 offset (+0x60) */
++      0x00, 0x00, 0x00, 0x84,               /* DSA size 0x80 | flags=4 (backchain) */
++      /* +0x10: synthetic callsite (R7 -> +0x16, callee returns to R7+2 = +0x18) */
++      0x07, 0x00, 0x07, 0x00,
++      0x0D, 0x76,                           /* BASR R7,R6          */
++      0x07, 0x00,                           /* NOPR 0 (XPLINK NOP) */
++      /* +0x18: return-from-root code: target(R3) */
++      0xB9, 0x04, 0x00, 0x13,               /* LGR  R1,R3          */
++      0xC0, 0xF0, 0x00, 0x00, 0x00, 0x0E,   /* LARL R15,*+28 -> +0x38 */
++      0xE3, 0x50, 0xF0, 0x00, 0x00, 0x04,   /* LG   R5,0(,R15)     */
++      0xE3, 0x60, 0xF0, 0x08, 0x00, 0x04,   /* LG   R6,8(,R15)     */
++      0x0D, 0x76,                           /* BASR R7,R6          */
++      0x07, 0x00,                           /* BCR  0,0            */
++      0x07, 0x00, 0x07, 0x00, 0x07, 0x00,
++      /* +0x38..+0x47: target descriptor (env, ent) filled below */
++      0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
++      /* +0x48..+0x5F: padding */
++      0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
++      /* +0x60: PPA1 (XPLINK-64 root frame) */
++      0x02, 0xCE, 0x0F, 0xFF,               /* ver=2, sig=CE, GPR mask */
++      0x00, 0x00, 0x00, 0x20,               /* PPA2 offset (+0x20 -> +0x80) */
++      0x80, 0x00, 0x00, 0x01,               /* flags: name present, 64-bit */
++      0x00, 0x02, 0x00, 0x80,               /* flags2 */
++      0x00, 0x00, 0x00, 0x40,               /* code length */
++      0x00, 0x08, 0xC3, 0xC5, 0xD3, 0xD8, 0xC9, 0xD5, 0xC9, 0xE3, 0x00, 0x00,
++      /* +0x80: PPA2 */
++      0x01, 0x00, 0x00, 0x04,               /* member=LE, 64-bit ASCII */
++      0x00, 0x00, 0x00, 0x00,
++      0x00, 0x00, 0x00, 0x00,
++      0x00, 0x00, 0x00, 0x18,
++      0xFF, 0xFF, 0xFF, 0x80,               /* offset to EPM (-0x80) */
++      0x61, 0x00, 0x00, 0x00,
++      0xF2, 0xF0, 0xF2, 0xF6, 0xF1, 0xF2, 0xF1, 0xF3
++   };
++   VG_(memcpy)( (void*)stub_addr, stub, sizeof(stub) );
++   ((ULong*)(stub_addr + 0x38))[0] = (ULong)env;
++   ((ULong*)(stub_addr + 0x38))[1] = (ULong)ent;
++   return stub_addr + 0x16;
 +}
 +
 +/* What ii_create_image found, for ii_finalise_image */
@@ -2207,49 +2257,11 @@ index 0000000..25780da
 +      dlsym misses / CEE3594I) terminates cleanly above main instead of
 +      scanning off the guest stack. */
 +   {
-+      static const UChar stub[0xA0] = {
-+         /* +0x00: XPLINK Entry Point Marker */
-+         0x00, 0xC3, 0x00, 0xC5, 0x00, 0xC5, 0x00, 0xF1,
-+         0x00, 0x00, 0x00, 0x60,               /* PPA1 offset (+0x60) */
-+         0x00, 0x00, 0x00, 0x84,               /* DSA size 0x80 | flags=4 (backchain) */
-+         /* +0x10: synthetic callsite (R7 -> +0x16, main returns to R7+2 = +0x18) */
-+         0x07, 0x00, 0x07, 0x00,
-+         0x0D, 0x76,                           /* BASR R7,R6          */
-+         0x07, 0x00,                           /* NOPR 0 (XPLINK NOP) */
-+         /* +0x18: return-from-main code: exit(R3) */
-+         0xB9, 0x04, 0x00, 0x13,               /* LGR  R1,R3          */
-+         0xC0, 0xF0, 0x00, 0x00, 0x00, 0x0E,   /* LARL R15,*+28 -> +0x38 */
-+         0xE3, 0x50, 0xF0, 0x00, 0x00, 0x04,   /* LG   R5,0(,R15)     */
-+         0xE3, 0x60, 0xF0, 0x08, 0x00, 0x04,   /* LG   R6,8(,R15)     */
-+         0x0D, 0x76,                           /* BASR R7,R6          */
-+         0x07, 0x00,                           /* BCR  0,0            */
-+         0x07, 0x00, 0x07, 0x00, 0x07, 0x00,
-+         /* +0x38..+0x47: exit's descriptor (filled below) */
-+         0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
-+         /* +0x48..+0x5F: padding */
-+         0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
-+         /* +0x60: PPA1 (XPLINK-64 root frame) */
-+         0x02, 0xCE, 0x0F, 0xFF,               /* ver=2, sig=CE, GPR mask */
-+         0x00, 0x00, 0x00, 0x20,               /* PPA2 offset (+0x20 -> +0x80) */
-+         0x80, 0x00, 0x00, 0x01,               /* flags: name present, 64-bit */
-+         0x00, 0x02, 0x00, 0x80,               /* flags2 */
-+         0x00, 0x00, 0x00, 0x40,               /* code length */
-+         0x00, 0x08, 0xC3, 0xC5, 0xD3, 0xD8, 0xC9, 0xD5, 0xC9, 0xE3, 0x00, 0x00,
-+         /* +0x80: PPA2 */
-+         0x01, 0x00, 0x00, 0x04,               /* member=LE, 64-bit ASCII */
-+         0x00, 0x00, 0x00, 0x00,
-+         0x00, 0x00, 0x00, 0x00,
-+         0x00, 0x00, 0x00, 0x18,
-+         0xFF, 0xFF, 0xFF, 0x80,               /* offset to EPM (-0x80) */
-+         0x61, 0x00, 0x00, 0x00,
-+         0xF2, 0xF0, 0xF2, 0xF6, 0xF1, 0xF2, 0xF1, 0xF3
-+      };
 +      void (*ex)(int) = exit;
-+      top -= sizeof(stub);
-+      VG_(memcpy)( (void*)top, stub, sizeof(stub) );
-+      ((ULong*)(top + 0x38))[0] = ((const ULong*)(void*)ex)[0];
-+      ((ULong*)(top + 0x38))[1] = ((const ULong*)(void*)ex)[1];
-+      client_ret = top + 0x16;   /* (XPLINK returns to R7+2 = top+0x18) */
++      top -= 0xA0;
++      client_ret = VG_(zos_write_root_stub)( top,
++                                             ((const ULong*)(void*)ex)[0],
++                                             ((const ULong*)(void*)ex)[1] );
 +   }
 +
 +   /* the arguments and environment (converted to IBM-1047 if the client
@@ -2300,7 +2312,7 @@ index 0000000..25780da
 +      main instead of dereferencing 0. */
 +   sp = ((Addr)argv - 4096) & ~(Addr)31;
 +   {
-+      Addr bos_dsa = find_enclave_bos_dsa();
++      Addr bos_dsa = VG_(zos_find_bos_dsa)();
 +      VG_(memset)( (void*)sp, 0, 128 );
 +      ((ULong*)sp)[0] = (ULong)bos_dsa;
 +      ((ULong*)sp)[2] = client_ret - 6;
@@ -4262,10 +4274,10 @@ index b9cf0e6..9b136fb 100644
        involving checking syscall arguments. So when processing a syscall just
 diff --git a/coregrind/m_syscall-zos.c b/coregrind/m_syscall-zos.c
 new file mode 100644
-index 0000000..7963864
+index 0000000..5900c9f
 --- /dev/null
 +++ b/coregrind/m_syscall-zos.c
-@@ -0,0 +1,1189 @@
+@@ -0,0 +1,1233 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The core's system calls on z/OS: Linux's, done with LE's.    ---*/
 +/*---                                                 m_syscall-zos.c ---*/
@@ -5298,6 +5310,50 @@ index 0000000..7963864
 +   return ok;
 +}
 +
++/* Can the core both read and write [a, a+n)? Uses a pipe round-trip
++   (write 1 byte from q to pipe, then read that same byte back into q).
++   If q is unmapped or PROT_READ, write or read fails with EFAULT without
++   raising SIGSEGV or altering memory. */
++Bool VG_(zos_writable) ( Addr a, SizeT n )
++{
++   static int fds[2] = { -1, -1 };
++   static pid_t fds_pid = 0;
++   int saved_errno = errno;
++   pid_t cur_pid = getpid();
++   char buf[64];
++   Addr p;
++   Bool ok = True;
++   if (n == 0) return True;
++   if (n > (1UL << 31) || a + n < a) return False;
++   if (fds[0] >= 0 && cur_pid != fds_pid) {
++      close(fds[0]);
++      close(fds[1]);
++      fds[0] = fds[1] = -1;
++   }
++   if (fds[0] < 0) {
++      if (pipe(fds) == -1) { errno = saved_errno; return False; }
++      fcntl(fds[0], F_SETFL, O_NONBLOCK);
++      fcntl(fds[1], F_SETFL, O_NONBLOCK);
++      fcntl(fds[0], F_SETFD, FD_CLOEXEC);
++      fcntl(fds[1], F_SETFD, FD_CLOEXEC);
++      fds_pid = cur_pid;
++   }
++   while (read(fds[0], buf, sizeof(buf)) > 0) ;
++   for (p = a & ~(Addr)4095; p < a + n; p += 4096) {
++      Addr q = p < a ? a : p;
++      ssize_t w = write(fds[1], (const void*)q, 1);
++      if (w != 1) { ok = False; break; }
++      ssize_t r = read(fds[0], (void*)q, 1);
++      if (r != 1) {
++         while (read(fds[0], buf, sizeof(buf)) > 0) ;
++         ok = False;
++         break;
++      }
++   }
++   errno = saved_errno;
++   return ok;
++}
++
 +static SysRes zos_syscall_body ( UWord sysno, UWord a1, UWord a2, UWord a3,
 +                                 UWord a4, UWord a5, UWord a6 );
 +
@@ -5882,10 +5938,10 @@ index 0000000..54fdf70
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..3af1f70
+index 0000000..bf9e1ea
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,2604 @@
+@@ -0,0 +1,2618 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -6134,11 +6190,15 @@ index 0000000..3af1f70
 +   return mutex_type_default_mutex;
 +}
 +
++extern Addr VG_(zos_find_bos_dsa)    ( void );
++extern Addr VG_(zos_write_root_stub) ( Addr stub_addr, Addr env, Addr ent );
++
 +typedef struct {
 +   ThreadId tid;
 +   Addr     start;    /* the start routine's descriptor */
 +   ULong    arg;
 +   Addr     sp0;      /* its R4 at the start: back there, it returned */
++   Addr     ret;      /* synthetic XPLINK root return callsite (R7) */
 +   Bool     joinable;
 +} NewThread;
 +static NewThread* new_threads;   /* by thread id (VG_N_THREADS) */
@@ -6173,14 +6233,22 @@ index 0000000..3af1f70
 +   ThreadState* tst = VG_(get_ThreadState)(tid);
 +   VexGuestS390XState* g = &tst->arch.vex;
 +   ULong r12;
++   Addr sp = nt->sp0 + 2048;
++   Addr bos_dsa = VG_(zos_find_bos_dsa)();
 +   __asm__ __volatile__( " LGR %0,12\n" : "=r"(r12) );
-+   /* start(arg), XPLINK, returning to pthread_exit's entry with its
-+      value in R3 */
++   /* Populate the child thread's root caller DSA with a backchain to this
++      thread's native LE BOS DSA so CEEHDSFX terminates cleanly on handled
++      LE conditions (e.g. dlsym misses / CEE3594I in worker threads). */
++   VG_(memset)( (void*)sp, 0, 128 );
++   ((ULong*)sp)[0] = (ULong)bos_dsa;
++   ((ULong*)sp)[2] = nt->ret - 6;
++   ((ULong*)sp)[3] = (ULong)nt->ret;
++   /* start(arg), XPLINK, returning via the root stub to pthread_exit */
 +   g->guest_r1  = nt->arg;
 +   g->guest_r4  = nt->sp0;
 +   g->guest_r5  = ((const ULong*)nt->start)[0];
 +   g->guest_r6  = ((const ULong*)nt->start)[1];
-+   g->guest_r7  = ent_pthread_exit - 2;
++   g->guest_r7  = nt->ret;
 +   g->guest_r12 = r12;   /* (this thread's LE anchor) */
 +   g->guest_IA  = g->guest_r6;
 +   return (void*)VG_(zos_run_thread)(tid);
@@ -6578,7 +6646,7 @@ index 0000000..3af1f70
 +         return True;
 +      }
 +      sres = VG_(am_mmap_anon_float_client)
-+                ( THREAD_STACK_SIZE, VKI_PROT_READ|VKI_PROT_WRITE );
++                ( THREAD_STACK_SIZE, VKI_PROT_READ|VKI_PROT_WRITE|VKI_PROT_EXEC );
 +      if (sr_isError(sres))
 +         VG_(core_panic)("z/OS: no storage for a thread's stack");
 +      top = sr_Res(sres) + THREAD_STACK_SIZE;
@@ -6600,10 +6668,12 @@ index 0000000..3af1f70
 +      nt->arg = VG_(zos_readable)(g->guest_r4 + 2200, 8)
 +                ? *(const ULong*)(g->guest_r4 + 2200) : 0;
 +      nt->sp0 = top - 8192;   /* (R4, biased by 2048) */
++      nt->ret = VG_(zos_write_root_stub)( top - 0xA0,
++                                          env_pthread_exit, ent_pthread_exit );
 +      /* Seed initial SP/IA/LR before pre_thread_ll_create so DRD's sg_init()
 +         sees VG_(get_SP)(ctid) != 0 and captures a valid initial stacktrace. */
 +      ctst->arch.vex.guest_r4 = nt->sp0;
-+      ctst->arch.vex.guest_r7 = ent_pthread_exit - 2;
++      ctst->arch.vex.guest_r7 = nt->ret;
 +      if (a3 && VG_(zos_readable)(a3, 16)) {
 +         ctst->arch.vex.guest_r5 = ((const ULong*)a3)[0];
 +         ctst->arch.vex.guest_r6 = ((const ULong*)a3)[1];
@@ -9197,10 +9267,10 @@ index a272404..bda4c17 100644
  
  /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_syscall.h b/coregrind/pub_core_syscall.h
-index f8a5c3a..a0fee4e 100644
+index f8a5c3a..40e7372 100644
 --- a/coregrind/pub_core_syscall.h
 +++ b/coregrind/pub_core_syscall.h
-@@ -126,6 +126,25 @@ extern SysRes VG_(mk_SysRes_SuccessEx)   ( UWord val, UWord valEx );
+@@ -126,6 +126,27 @@ extern SysRes VG_(mk_SysRes_SuccessEx)   ( UWord val, UWord valEx );
  
  extern const HChar* VG_(strerror) ( UWord errnum );
  
@@ -9217,6 +9287,8 @@ index f8a5c3a..a0fee4e 100644
 +extern SizeT VG_(zos_le_size)    ( void* p );
 +/* Can the core read [a, a+n)? (memory it has not seen) */
 +extern Bool VG_(zos_readable) ( Addr a, SizeT n );
++/* Can the core read AND write [a, a+n)? (pipe round-trip check) */
++extern Bool VG_(zos_writable) ( Addr a, SizeT n );
 +/* Per-thread monotonic lwpid table maintenance (m_syscall-zos.c) */
 +extern void VG_(zos_tid_rebind)     ( Int lwpid );
 +extern void VG_(zos_tid_unregister) ( Int lwpid );

@@ -1536,10 +1536,10 @@ index 9e29fef..49d6cd5 100644
  /*--- end                                                          ---*/
 diff --git a/coregrind/m_debuginfo/readzos.c b/coregrind/m_debuginfo/readzos.c
 new file mode 100644
-index 0000000..0697d56
+index 0000000..f9325d6
 --- /dev/null
 +++ b/coregrind/m_debuginfo/readzos.c
-@@ -0,0 +1,467 @@
+@@ -0,0 +1,488 @@
 +/*--------------------------------------------------------------------*/
 +/*--- Reading DWARF debug info from z/OS Program Objects (GOFF).   ---*/
 +/*---                                                    readzos.c ---*/
@@ -1639,13 +1639,34 @@ index 0000000..0697d56
 +   return True;
 +}
 +
++/* Pure IBM-1047 ASCII->EBCDIC table so debuginfo loading never calls LE's
++   __atoe_l() / iconv re-entrantly while the guest is inside LE conversion. */
++static const UChar a2e_1047[256] = {
++   0x00,0x01,0x02,0x03,0x37,0x2D,0x2E,0x2F,0x16,0x05,0x15,0x0B,0x0C,0x0D,0x0E,0x0F,
++   0x10,0x11,0x12,0x13,0x3C,0x3D,0x32,0x26,0x18,0x19,0x3F,0x27,0x1C,0x1D,0x1E,0x1F,
++   0x40,0x5A,0x7F,0x7B,0x5B,0x6C,0x50,0x7D,0x4D,0x5D,0x5C,0x4E,0x6B,0x60,0x4B,0x61,
++   0xF0,0xF1,0xF2,0xF3,0xF4,0xF5,0xF6,0xF7,0xF8,0xF9,0x7A,0x5E,0x4C,0x7E,0x6E,0x6F,
++   0x7C,0xC1,0xC2,0xC3,0xC4,0xC5,0xC6,0xC7,0xC8,0xC9,0xD1,0xD2,0xD3,0xD4,0xD5,0xD6,
++   0xD7,0xD8,0xD9,0xE2,0xE3,0xE4,0xE5,0xE6,0xE7,0xE8,0xE9,0xAD,0xE0,0xBD,0x5F,0x6D,
++   0x79,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x91,0x92,0x93,0x94,0x95,0x96,
++   0x97,0x98,0x99,0xA2,0xA3,0xA4,0xA5,0xA6,0xA7,0xA8,0xA9,0xC0,0x4F,0xD0,0xA1,0x07,
++   0x20,0x21,0x22,0x23,0x24,0x25,0x06,0x17,0x28,0x29,0x2A,0x2B,0x2C,0x09,0x0A,0x1B,
++   0x30,0x31,0x1A,0x33,0x34,0x35,0x36,0x08,0x38,0x39,0x3A,0x3B,0x04,0x14,0x3E,0xFF,
++   0x41,0xAA,0x4A,0xB1,0x9F,0xB2,0x6A,0xB5,0xBB,0xB4,0x9A,0x8A,0xB0,0xCA,0xAF,0xBC,
++   0x90,0x8F,0xEA,0xFA,0xBE,0xA0,0xB6,0xB3,0x9D,0xDA,0x9B,0x8B,0xB7,0xB8,0xB9,0xAB,
++   0x64,0x65,0x62,0x66,0x63,0x67,0x9E,0x68,0x74,0x71,0x72,0x73,0x78,0x75,0x76,0x77,
++   0xAC,0x69,0xED,0xEE,0xEB,0xEF,0xEC,0xBF,0x80,0xFD,0xFE,0xFB,0xFC,0xBA,0xAE,0x59,
++   0x44,0x45,0x42,0x46,0x43,0x47,0x9C,0x48,0x54,0x51,0x52,0x53,0x58,0x55,0x56,0x57,
++   0x8C,0x49,0xCD,0xCE,0xCB,0xCF,0xCC,0xE1,0x70,0xDD,0xDE,0xDB,0xDC,0x8D,0x8E,0xDF
++};
++
 +static void ascii_to_ebcdic ( const HChar* src, HChar* dst, SizeT cap )
 +{
-+   SizeT n = VG_(strlen)(src);
++   SizeT n = VG_(strlen)(src), i;
 +   if (n >= cap) n = cap - 1;
-+   VG_(memcpy)( dst, src, n );
++   for (i = 0; i < n; i++)
++      dst[i] = (HChar)a2e_1047[(UChar)src[i]];
 +   dst[n] = '\0';
-+   if (n > 0) __atoe_l( dst, n );
 +}
 +
 +static Bool is_readable_file ( const HChar* path )
@@ -2345,10 +2366,10 @@ index de0991c..3c78dc5 100644
  
 diff --git a/coregrind/m_initimg/initimg-zos.c b/coregrind/m_initimg/initimg-zos.c
 new file mode 100644
-index 0000000..c8c81e8
+index 0000000..b79d6a2
 --- /dev/null
 +++ b/coregrind/m_initimg/initimg-zos.c
-@@ -0,0 +1,482 @@
+@@ -0,0 +1,530 @@
 +/*--------------------------------------------------------------------*/
 +/*--- Startup: create initial process image on z/OS                ---*/
 +/*---                                                 initimg-zos.c ---*/
@@ -2634,9 +2655,57 @@ index 0000000..c8c81e8
 +   }
 +   VG_(debugLog)(1, "initimg", "Loading client: %s\n", exe);
 +
++   /* Prepend <real_exe_dir>/../lib and <real_exe_dir> to LIBPATH before
++      dlopen() so clients whose DLLs live relative to the executable
++      (e.g. node -> ../lib/libnode.*.so, perl -> ../lib/libperl.so) resolve
++      automatically just as $ORIGIN/../lib does on native execution. */
++   {
++      HChar resolved[1024];
++      const HChar* base = realpath( exe, resolved );
++      const HChar* slash;
++      if (!base) base = exe;
++      slash = VG_(strrchr)( base, '/' );
++      if (slash && slash > base) {
++         SizeT dlen = (SizeT)(slash - base);
++         HChar exedir[1024], libdir[1032];
++         if (dlen < sizeof(exedir) - 8) {
++            const HChar* cur = getenv("LIBPATH");
++            HChar add[2100];
++            SizeT alen = 0;
++            VG_(memcpy)( exedir, base, dlen );
++            exedir[dlen] = '\0';
++            VG_(snprintf)( libdir, sizeof(libdir), "%s/../lib", exedir );
++            add[0] = '\0';
++            if (access(libdir, R_OK | X_OK) == 0
++                && (!cur || !VG_(strstr)(cur, libdir))) {
++               alen += VG_(snprintf)( add + alen, sizeof(add) - alen,
++                                      "%s:", libdir );
++            }
++            if (!cur || !VG_(strstr)(cur, exedir)) {
++               alen += VG_(snprintf)( add + alen, sizeof(add) - alen,
++                                      "%s:", exedir );
++            }
++            if (alen > 0) {
++               SizeT clen = cur ? VG_(strlen)(cur) : 0;
++               HChar* npath = VG_(malloc)( "initimg-zos.libpath",
++                                           alen + clen + 16 );
++               if (cur && *cur)
++                  VG_(snprintf)( npath, alen + clen + 16, "%s%s", add, cur );
++               else
++                  VG_(snprintf)( npath, alen + clen + 16, "%s/lib:/usr/lib", add );
++               setenv( "LIBPATH", npath, 1 );
++               VG_(debugLog)(1, "initimg", "z/OS: LIBPATH=%s\n", npath);
++               VG_(free)( npath );
++            }
++         }
++      }
++   }
++
 +   /* LE loads it: its handle (eyecatcher DLLHADLL); h[2] has the load
-+      point (+8) and length (+24), h[1][5] is the WSA */
-+   h = dlopen( exe, RTLD_NOW );
++      point (+8) and length (+24), h[1][5] is the WSA. Use RTLD_LAZY so
++      executables with zoslib_env_hook (e.g. zopen perl) do not run circular
++      dependent-DLL constructors before the executable's own WSA is ready. */
++   h = dlopen( exe, RTLD_LAZY );
 +   if (!h) {
 +      VG_(printf)("valgrind: %s: %s\n", exe, dlerror());
 +      VG_(exit)(126);
@@ -4374,7 +4443,7 @@ index 0000000..733726d
 +
 +#endif /* defined(VGP_s390x_zos) */
 diff --git a/coregrind/m_signals.c b/coregrind/m_signals.c
-index 17069df..cf8cf71 100644
+index 17069df..c50e85b 100644
 --- a/coregrind/m_signals.c
 +++ b/coregrind/m_signals.c
 @@ -565,6 +565,28 @@ VgHashTable *ht_sigchld_ignore = NULL;
@@ -4424,7 +4493,7 @@ index 17069df..cf8cf71 100644
  #  define _MY_SIGRETURN(name) \
     ".text\n" \
     ".globl my_sigreturn\n" \
-@@ -1122,9 +1144,15 @@ extern void my_sigreturn(void);
+@@ -1122,11 +1144,27 @@ extern void my_sigreturn(void);
  #endif
  
  #define MY_SIGRETURN(name)  _MY_SIGRETURN(name)
@@ -4439,8 +4508,46 @@ index 17069df..cf8cf71 100644
 +#endif
  
  
++#if defined(VGO_zos)
++/* z/OS signals mapped into 40..49 that accept sigaction(sig, NULL, &old)
++   and SIG_DFL, but reject installing a custom handler with EINVAL
++   (SIGTHSTOP=34, SIGTHCONT=35, SIGTRACE=37, SIGDUMP=39, and sig 40). */
++static Bool zos_sig_uncatchable ( Int sig )
++{
++   return sig == 43 || sig == 44 || sig == 45 || sig == 46 || sig == 49;
++}
++#endif
++
  static void handle_SCSS_change ( Bool force_update )
-@@ -1731,7 +1759,7 @@ void VG_(kill_self)(Int sigNo)
+ {
+    Int  res, sig;
+@@ -1146,6 +1184,10 @@ static void handle_SCSS_change ( Bool force_update )
+          it. */
+       if (sig == VKI_SIGKILL || sig == VKI_SIGSTOP)
+          continue;
++#if defined(VGO_zos)
++      if (zos_sig_uncatchable(sig))
++         continue;
++#endif
+ 
+       if (!force_update) {
+          if ((skss_old.skss_per_sig[sig].skss_handler
+@@ -1321,6 +1363,14 @@ SysRes VG_(do_sys_sigaction) ( Int signo,
+    if ( (signo == VKI_SIGKILL || signo == VKI_SIGSTOP) && new_act )
+       goto bad_sigkill_or_sigstop;
+ 
++#if defined(VGO_zos)
++   /* z/OS uncatchable signals reject custom handlers with EINVAL quietly,
++      while allowing query (new_act == NULL) and SIG_DFL. */
++   if ( zos_sig_uncatchable(signo) && new_act
++        && new_act->ksa_handler != VKI_SIG_DFL )
++      return VG_(mk_SysRes_Error)( VKI_EINVAL );
++#endif
++
+    /* If the client supplied non-NULL old_act, copy the relevant SCSS
+       entry into it. */
+    if (old_act) {
+@@ -1731,7 +1781,7 @@ void VG_(kill_self)(Int sigNo)
  // pass in some other details that can help when si_code is unreliable.
  static Bool is_signal_from_kernel(ThreadId tid, int signum, int si_code)
  {
@@ -4449,7 +4556,7 @@ index 17069df..cf8cf71 100644
     // On Linux, SI_USER is zero, negative values are from the user, positive
     // values are from the kernel.  There are SI_FROMUSER and SI_FROMKERNEL
     // macros but we don't use them here because other platforms don't have
-@@ -1866,7 +1894,7 @@ static void default_action(const vki_siginfo_t *info, ThreadId tid)
+@@ -1866,7 +1916,7 @@ static void default_action(const vki_siginfo_t *info, ThreadId tid)
     if (!terminate)
        return;			/* nothing to do */
  
@@ -4458,7 +4565,7 @@ index 17069df..cf8cf71 100644
     if (terminate && (tst->ptrace & VKI_PT_PTRACED)
         && (sigNo != VKI_SIGKILL)) {
        VG_(kill)(VG_(getpid)(), VKI_SIGSTOP);
-@@ -2006,7 +2034,7 @@ static void default_action(const vki_siginfo_t *info, ThreadId tid)
+@@ -2006,7 +2056,7 @@ static void default_action(const vki_siginfo_t *info, ThreadId tid)
           likely cause a segfault. */
        if (VG_(is_valid_tid)(tid)) {
           Word first_ip_delta = 0;
@@ -4467,7 +4574,7 @@ index 17069df..cf8cf71 100644
           /* Make sure that the address stored in the stack pointer is 
              located in a mapped page. That is not necessarily so. E.g.
              consider the scenario where the stack pointer was decreased
-@@ -2113,7 +2141,7 @@ static void deliver_signal ( ThreadId tid, const vki_siginfo_t *info,
+@@ -2113,7 +2163,7 @@ static void deliver_signal ( ThreadId tid, const vki_siginfo_t *info,
     void			*handler_fn;
     ThreadState		*tst = VG_(get_ThreadState)(tid);
  
@@ -4476,7 +4583,7 @@ index 17069df..cf8cf71 100644
     /* If this signal is SIGCHLD and it came from a process which valgrind
        created for some internal use, then it should not be delivered to
        the client.  */
-@@ -2458,7 +2486,7 @@ static vki_siginfo_t *next_queued(ThreadId tid, const vki_sigset_t *set)
+@@ -2458,7 +2508,7 @@ static vki_siginfo_t *next_queued(ThreadId tid, const vki_sigset_t *set)
  
  static int sanitize_si_code(int si_code)
  {
@@ -4485,7 +4592,7 @@ index 17069df..cf8cf71 100644
     /* The linux kernel uses the top 16 bits of si_code for it's own
        use and only exports the bottom 16 bits to user space - at least
        that is the theory, but it turns out that there are some kernels
-@@ -2801,7 +2829,7 @@ void sync_signalhandler_from_user ( ThreadId tid,
+@@ -2801,7 +2851,7 @@ void sync_signalhandler_from_user ( ThreadId tid,
        if (VG_(clo_trace_signals))
           VG_(dmsg)("Routing user-sent sync signal %d via queue\n", sigNo);
  
@@ -4494,7 +4601,7 @@ index 17069df..cf8cf71 100644
        /* On Linux, first we have to do a sanity check of the siginfo. */
        if (info->VKI_SIGINFO_si_pid == 0) {
           /* There's a per-user limit of pending siginfo signals.  If
-@@ -2838,7 +2866,7 @@ void sync_signalhandler_from_user ( ThreadId tid,
+@@ -2838,7 +2888,7 @@ void sync_signalhandler_from_user ( ThreadId tid,
  #     endif
  
        qtid = 0;         /* shared pending by default */
@@ -4503,6 +4610,19 @@ index 17069df..cf8cf71 100644
        if (info->si_code == VKI_SI_TKILL)
           qtid = tid;    /* directed to us specifically */
  #     endif
+@@ -3239,7 +3289,11 @@ void VG_(sigstartup_actions) ( void )
+       /* Try setting it back to see if this signal is really
+ 	 available */
+       if (vKI_SIGRTMIN > 0 /* it actually exists on this platform */
+-          && i >= vKI_SIGRTMIN) {
++          && i >= vKI_SIGRTMIN
++#if defined(VGO_zos)
++          && !zos_sig_uncatchable(i)
++#endif
++         ) {
+          vki_sigaction_toK_t tsa, sa2;
+ 
+ 	 tsa.ksa_handler = (void *)sync_signalhandler;
 diff --git a/coregrind/m_stacks.c b/coregrind/m_stacks.c
 index 821ef3e..bf0bfe5 100644
 --- a/coregrind/m_stacks.c
@@ -4717,10 +4837,10 @@ index b9cf0e6..9b136fb 100644
        involving checking syscall arguments. So when processing a syscall just
 diff --git a/coregrind/m_syscall-zos.c b/coregrind/m_syscall-zos.c
 new file mode 100644
-index 0000000..5900c9f
+index 0000000..a4c2950
 --- /dev/null
 +++ b/coregrind/m_syscall-zos.c
-@@ -0,0 +1,1233 @@
+@@ -0,0 +1,1240 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The core's system calls on z/OS: Linux's, done with LE's.    ---*/
 +/*---                                                 m_syscall-zos.c ---*/
@@ -5030,6 +5150,13 @@ index 0000000..5900c9f
 +   /* z/OS's own signals, as Linux real-time ones (SIGABND: an abend) */
 +   { 40, SIGABND }, { 41, SIGIOERR }, { 42, SIGDANGER }, { 43, SIGTHSTOP },
 +   { 44, SIGTHCONT }, { 45, SIGTRACE }, { 46, SIGDUMP },
++   { 47, SIGPOLL },
++#ifdef SIGDSIOER
++   { 48, SIGDSIOER },
++#else
++   { 48, 41 },
++#endif
++   { 49, 40 },
 +   /* VG_SIGVGKILL (the highest: 64), the core's own */
 +   { 64, SIGDCE },
 +};
@@ -6381,10 +6508,10 @@ index 0000000..54fdf70
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..c98a1b8
+index 0000000..006fdaf
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,3183 @@
+@@ -0,0 +1,3224 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -6533,6 +6660,40 @@ index 0000000..c98a1b8
 +static Addr ent_kill, env_kill;
 +static Addr ent_pthread_kill, env_pthread_kill;
 +static Addr ent_sigreturn;
++static Addr ent_get_stack_start;
++
++/* Check if XPLINK entry `ip` has PPA1 name "__get_stack_start" (zoslib).
++   In Valgrind, zoslib's __init_zoslib runs during dlopen() on Valgrind's host
++   stack and caches the host stack start; returning the guest thread's actual
++   client stack top fixes V8/Node.js IsOnCentralStack() checks. */
++static Bool zos_is_get_stack_start ( Addr ip )
++{
++   /* EBCDIC length(17) + "__get_stack_start" */
++   static const UChar epm[8] = { 0x00, 0xC3, 0x00, 0xC5, 0x00, 0xC5, 0x00, 0xF1 };
++   static const UChar nm[19] = {
++      0x00, 0x11,
++      0x6D, 0x6D, 0x87, 0x85, 0xA3, 0x6D,
++      0xA2, 0xA3, 0x81, 0x83, 0x92, 0x6D,
++      0xA2, 0xA3, 0x81, 0x99, 0xA3
++   };
++   const UChar* ppa1;
++   Int ppa1_off, off;
++   if (ip == ent_get_stack_start && ip != 0) return True;
++   if (ip < 0x10000UL || (ip & 7) != 0) return False;
++   if (!VG_(zos_readable)(ip - 16, 16)) return False;
++   if (VG_(memcmp)((const void*)(ip - 16), epm, 8) != 0) return False;
++   ppa1_off = *(const Int*)(ip - 8);
++   if (ppa1_off < 0 || ppa1_off > 0x100000) return False;
++   ppa1 = (const UChar*)(ip - 16 + ppa1_off);
++   if (!VG_(zos_readable)((Addr)ppa1, 96) || ppa1[1] != 0xCE) return False;
++   for (off = 20; off <= 64; off += 2) {
++      if (VG_(memcmp)(ppa1 + off, nm, sizeof(nm)) == 0) {
++         ent_get_stack_start = ip;
++         return True;
++      }
++   }
++   return False;
++}
 +
 +/* ---------------------------------------------------------------------
 +   Threads. pthread_create makes a thread of the core's (a thread
@@ -8141,6 +8302,13 @@ index 0000000..c98a1b8
 +      return True;
 +   }
 +
++   if (zos_is_get_stack_start(ip)) {
++      Addr top = tst->client_stack_highest_byte & ~(Addr)15;
++      g->guest_r3 = (ULong)top;
++      regs_written( tid, OFF(guest_r3), 8 );
++      g->guest_IA = g->guest_r7 + 2;
++      return True;
++   }
 +   if (AT(atexit)) {
 +      if (n_atexit < N_ATEXIT) atexit_fns[n_atexit++] = g->guest_r1;
 +      g->guest_r3 = n_atexit <= N_ATEXIT ? 0 : (ULong)-1;

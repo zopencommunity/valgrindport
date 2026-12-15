@@ -370,5 +370,27 @@ fi
 PY3_BIN=$(command -v python3 2>/dev/null || ls /usr/lpp/IBM/cyp/*/pyz/bin/python3 2>/dev/null | tail -n 1)
 if [ -n "$PY3_BIN" ] && [ -x "$PY3_BIN" ]; then
   "$MC" "$PY3_BIN" -c "import os; os.listdir('/tmp'); print(sum(range(100)))" > mc_python3.out 2>&1
-  check "memcheck: python3 + BPX4RDD (os.listdir) clean" 'grep -q "^4950$" mc_python3.out && grep -q "ERROR SUMMARY: 0 errors" mc_python3.out'
+  check "memcheck: python3 + BPX4RDD + signals clean" 'grep -q "^4950$" mc_python3.out && grep -q "ERROR SUMMARY: 0 errors" mc_python3.out && ! grep -q "bad signal number" mc_python3.out'
+fi
+if command -v perl >/dev/null 2>&1; then
+  "$MC" "$(command -v perl)" -e 'print 6*7, "\n"' > mc_perl.out 2>&1
+  check "memcheck: perl (RTLD_LAZY zoslib_env_hook) clean" 'grep -q "^42$" mc_perl.out && grep -q "ERROR SUMMARY: 0 errors" mc_perl.out'
+fi
+cat > iconv_test.c <<'EOF'
+#include <stdio.h>
+#include <iconv.h>
+int main(void) {
+   iconv_t cd = iconv_open("UTF-8", "IBM-1047");
+   printf("iconv=%d\n", cd != (iconv_t)-1);
+   if (cd != (iconv_t)-1) iconv_close(cd);
+   return cd == (iconv_t)-1;
+}
+EOF
+clang -m64 -fzos-le-char-mode=ascii -o iconv_test iconv_test.c || exit 2
+"$MC" ./iconv_test > mc_iconv.out 2>&1
+check "memcheck: iconv_open (_CS_info) clean" 'grep -q "iconv=1" mc_iconv.out && grep -q "ERROR SUMMARY: 0 errors" mc_iconv.out'
+NODE_BIN=$(command -v node 2>/dev/null || ls "$HOME"/install_test/node-*/bin/node 2>/dev/null | tail -n 1)
+if [ -n "$NODE_BIN" ] && [ -x "$NODE_BIN" ] && [ -x "$BDIR/none-s390x-zos" ]; then
+  "$BDIR/none-s390x-zos" "$NODE_BIN" -e 'console.log(6*7)' > none_node.out 2>&1
+  check "none: node v24 (V8 JS engine + auto-LIBPATH + __get_stack_start)" 'grep -q "^42$" none_node.out'
 fi

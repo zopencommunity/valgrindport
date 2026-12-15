@@ -65,3 +65,9 @@
    fun:CEEMMGF
    fun:CEEMMGET
 }
+{
+   LE: _CS_info (iconv_open) scans converter strings with TRT over uninit stack padding
+   Memcheck:Value8
+   fun:_CS_info
+   fun:_iconv_open_ucs
+}

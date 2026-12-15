@@ -174,6 +174,10 @@ static ULong        rw_stop_at_hits     = 0;
 static const HChar* clo_record_from     = NULL;
 static const HChar* clo_save_file       = NULL;
 static Int          clo_compress        = 2; /* 0=no, 1=yes, 2=auto (>=256KB) */
+static const HChar* clo_spill_dir       = NULL;
+static Int          spill_fd            = -1;
+static HChar        spill_path[256];
+static ULong        spill_count         = 0; /* stores 1..spill_count spilled as RwFileStore */
 static Int          clo_snapshot_sig    = 0;
 static UInt         rw_snap_count       = 0;
 
@@ -430,12 +434,64 @@ static ThreadId rw_cur_tid ( void )
    return tid;
 }
 
+static Bool rw_write_all ( Int fd, const void* buf, SizeT len );
+
+static void rw_spill_flush_oldest ( void )
+{
+   RwFileStore chunk[256];
+   ULong avail, batch, done = 0;
+   if (!clo_spill_dir || !store_ring || g_store_seq <= spill_count) return;
+   if (spill_fd < 0) {
+      SysRes sr;
+      VG_(snprintf)(spill_path, sizeof(spill_path), "%s/rw_spill.%d.bin",
+                    clo_spill_dir, VG_(getpid)());
+      sr = VG_(open)(spill_path, VKI_O_RDWR | VKI_O_CREAT | VKI_O_TRUNC, 0600);
+      if (sr_isError(sr)) {
+         clo_spill_dir = NULL;
+         return;
+      }
+      spill_fd = (Int)sr_Res(sr);
+   }
+   avail = g_store_seq - spill_count;
+   batch = store_cap / 2;
+   if (batch == 0) batch = 1;
+   if (batch > avail) batch = avail;
+   while (done < batch) {
+      UInt n = (batch - done > 256) ? 256 : (UInt)(batch - done), k;
+      for (k = 0; k < n; k++) {
+         const StoreRec* sr = &store_ring[(spill_count + done + k) % store_cap];
+         chunk[k].store_seq    = sr->store_seq;
+         chunk[k].exec_seq     = sr->exec_seq;
+         chunk[k].addr         = sr->addr;
+         chunk[k].old_val      = sr->old_val;
+         chunk[k].new_val      = sr->new_val;
+         chunk[k].ip           = sr->ip;
+         chunk[k].sp           = sr->sp;
+         chunk[k].lr           = sr->lr;
+         chunk[k].sys_name_str = 0;
+         chunk[k].sz           = sr->sz;
+         chunk[k].flags        = sr->flags;
+         chunk[k]._pad         = 0;
+         chunk[k].tid          = sr->tid;
+         chunk[k]._pad2        = 0;
+      }
+      if (!rw_write_all(spill_fd, chunk, (SizeT)n * sizeof(RwFileStore))) {
+         clo_spill_dir = NULL;
+         return;
+      }
+      done += n;
+   }
+   spill_count += batch;
+}
+
 static void rw_append_store ( Addr addr, ULong old_v, ULong new_v, SizeT sz,
                               Addr ip, UChar flags, const HChar* sname )
 {
    ThreadId tid;
    StoreRec* sr;
    if (!rw_recording || !store_ring || sz == 0) return;
+   if (clo_spill_dir && (g_store_seq - spill_count) >= store_cap)
+      rw_spill_flush_oldest();
    tid = rw_cur_tid();
    sr = &store_ring[g_store_seq % store_cap];
    g_store_seq++;
@@ -616,15 +672,28 @@ static void rw_record_event ( ThreadId tid, UInt kind, const HChar* name,
       sy->detail[0] = '\0';
 }
 
+static void rw_take_live_snapshot ( ThreadId tid, const HChar* path_override,
+                                    const HChar* reason );
+
 static void rw_on_zos_event ( ThreadId tid, UInt kind, const HChar* name,
                               ULong arg0, ULong arg1, Long ret_val, Int err_no,
                               UInt err_rsn, const HChar* detail )
 {
    rw_record_event(tid, kind, name, arg0, arg1, ret_val, err_no, err_rsn, detail, 0);
+   if (kind == ZOS_EV_ZOS && name && VG_(strcmp)(name, "PRE_EXEC") == 0
+       && clo_save_file && clo_save_file[0]) {
+      HChar epath[512];
+      SizeT l = VG_(strlen)(clo_save_file);
+      if (l >= 3 && l + 10 < sizeof(epath)
+          && VG_(strcmp)(clo_save_file + l - 3, ".rw") == 0) {
+         VG_(memcpy)(epath, clo_save_file, l - 3);
+         VG_(strcpy)(epath + l - 3, ".preexec.rw");
+      } else {
+         VG_(snprintf)(epath, sizeof(epath), "%s.preexec.rw", clo_save_file);
+      }
+      rw_take_live_snapshot(tid, epath, detail ? detail : "pre-exec");
+   }
 }
-
-static void rw_take_live_snapshot ( ThreadId tid, const HChar* path_override,
-                                    const HChar* reason );
 
 static void rw_on_signal ( ThreadId tid, Int sigNo, Bool alt_stack )
 {
@@ -2913,7 +2982,7 @@ static void rw_save_trace ( const HChar* path )
    VgHashTable* mem_set;
    VgHashTable* sp_set;
    UInt n_ips = 0, n_mems = 0, n_sps = 0;
-   ULong lo_e, n_e, lo_s, n_s, lo_r, n_r, lo_h, n_h, lo_y, n_y, i;
+   ULong lo_e, n_e, lo_s, n_s, spilled_s, total_s, lo_r, n_r, lo_h, n_h, lo_y, n_y, i;
    RwFileSym*      syms    = NULL;
    RwFileVar*      fvars   = NULL;
    RwFileType*     ftypes  = NULL;
@@ -2949,8 +3018,17 @@ static void rw_save_trace ( const HChar* path )
 
    lo_e = (g_exec_seq > exec_cap) ? (g_exec_seq - exec_cap) : 0;
    n_e  = g_exec_seq - lo_e;
-   lo_s = (g_store_seq > store_cap) ? (g_store_seq - store_cap) : 0;
-   n_s  = g_store_seq - lo_s;
+   spilled_s = (spill_fd >= 0 && spill_count > 0 && spill_count <= g_store_seq) ? spill_count : 0;
+   if (spilled_s > 0) {
+      lo_s = spilled_s;
+      n_s  = g_store_seq - lo_s;
+      if (n_s > store_cap) { lo_s = g_store_seq - store_cap; n_s = store_cap; }
+      total_s = spilled_s + n_s;
+   } else {
+      lo_s = (g_store_seq > store_cap) ? (g_store_seq - store_cap) : 0;
+      n_s  = g_store_seq - lo_s;
+      total_s = n_s;
+   }
    lo_r = (g_reg_seq > reg_cap) ? (g_reg_seq - reg_cap) : 0;
    n_r  = g_reg_seq - lo_r;
    lo_h = (g_heap_seq > heap_cap) ? (g_heap_seq - heap_cap) : 0;
@@ -2962,6 +3040,8 @@ static void rw_save_trace ( const HChar* path )
    if (has_stop_regs) {
       rw_addrset_add(ip_set, (Addr)stop_regs.guest_IA, &n_ips, 65536);
       rw_addrset_add(sp_set, (Addr)stop_regs.guest_r4, &n_sps, 512);
+      if (stop_regs.guest_r12 >= 0x1000ULL)
+         rw_save_add_range(mem_set, &n_mems, (Addr)stop_regs.guest_r12, 128);
    }
 
    if (n_e > 0) {
@@ -2978,6 +3058,27 @@ static void rw_save_trace ( const HChar* path )
          rw_addrset_add(ip_set, er->ip, &n_ips, 65536);
          rw_addrset_add(sp_set, er->sp, &n_sps, 512);
       }
+   }
+
+   if (spilled_s > 0) {
+      RwFileStore sbuf[256];
+      ULong rem = spilled_s;
+      VG_(lseek)(spill_fd, 0, 0/*SEEK_SET*/);
+      while (rem > 0) {
+         UInt take = (rem > 256) ? 256 : (UInt)rem;
+         Int want = (Int)(take * sizeof(RwFileStore));
+         Int got  = VG_(read)(spill_fd, sbuf, want);
+         UInt k, ngot;
+         if (got <= 0) { spilled_s = 0; total_s = n_s; break; }
+         ngot = (UInt)got / (UInt)sizeof(RwFileStore);
+         for (k = 0; k < ngot; k++) {
+            rw_addrset_add(ip_set, (Addr)sbuf[k].ip, &n_ips, 65536);
+            rw_save_add_range(mem_set, &n_mems, (Addr)sbuf[k].addr, (SizeT)sbuf[k].sz);
+         }
+         rem -= ngot;
+         if (ngot < take) break;
+      }
+      VG_(lseek)(spill_fd, 0, 2/*SEEK_END*/);
    }
 
    if (n_s > 0) {
@@ -3062,59 +3163,6 @@ static void rw_save_trace ( const HChar* path )
       }
    }
 
-   /* Export DWARF variables (globals + all frame-locals) & type/field tables */
-   if (rw_n_types > 0 && rw_types) {
-      n_ftypes = rw_n_types;
-      ftypes = VG_(malloc)("rw.ftypes", (SizeT)n_ftypes * sizeof(RwFileType));
-      for (i = 0; i < n_ftypes; i++) {
-         ftypes[i].kind        = rw_types[i].kind;
-         ftypes[i].sz          = rw_types[i].sz;
-         ftypes[i].enc         = rw_types[i].enc;
-         ftypes[i].elem_type   = rw_types[i].elem_type;
-         ftypes[i].first_field = rw_types[i].first_field;
-         ftypes[i].n_fields    = rw_types[i].n_fields;
-         ftypes[i].name_str    = rw_strtab_add(&st, rw_types[i].name);
-         ftypes[i]._pad        = 0;
-      }
-   }
-   if (rw_n_fields > 0 && rw_fields) {
-      n_ffields = rw_n_fields;
-      ffields = VG_(malloc)("rw.ffields", (SizeT)n_ffields * sizeof(RwFileField));
-      for (i = 0; i < n_ffields; i++) {
-         ffields[i].name_str = rw_strtab_add(&st, rw_fields[i].name);
-         ffields[i].offset   = rw_fields[i].offset;
-         ffields[i].type_idx = rw_fields[i].type_idx;
-         ffields[i]._pad     = 0;
-      }
-   }
-   if (rw_n_vars > 0 && rw_vars) {
-      UInt ptr_budget = 256;
-      const ExecRec* er = get_exec(g_exec_seq);
-      Addr stop_ip = has_stop_regs ? (Addr)stop_regs.guest_IA : (er ? er->ip : 0);
-      Addr stop_sp = has_stop_regs ? (Addr)stop_regs.guest_r4 : (er ? er->sp : 0);
-      n_fvars = rw_n_vars;
-      fvars = VG_(malloc)("rw.fvars", (SizeT)n_fvars * sizeof(RwFileVar));
-      for (i = 0; i < n_fvars; i++) {
-         const DiVarDesc* v = &rw_vars[i];
-         fvars[i].addr     = (rw_u64)v->addr;
-         fvars[i].ip_lo    = (rw_u64)v->ip_lo;
-         fvars[i].ip_hi    = (rw_u64)v->ip_hi;
-         fvars[i].sp_off   = (rw_i64)v->sp_off;
-         fvars[i].sz       = (rw_u64)v->sz;
-         fvars[i].name_str = rw_strtab_add(&st, v->name);
-         fvars[i].type_idx = v->type_idx;
-         fvars[i].flags    = v->is_local ? 1U : 0U;
-         fvars[i]._pad     = 0;
-         if (!v->is_local && v->addr) {
-            rw_save_chase_ptrs(mem_set, &n_mems, v->addr, v->sz,
-                               v->type_idx, 0, &ptr_budget);
-         } else if (v->is_local && stop_ip && stop_ip >= v->ip_lo && stop_ip <= v->ip_hi) {
-            Addr la = (Addr)((Long)stop_sp + v->sp_off);
-            rw_save_chase_ptrs(mem_set, &n_mems, la, v->sz,
-                               v->type_idx, 0, &ptr_budget);
-         }
-      }
-   }
    /* Snapshot XPLINK stack frame bytes around each distinct recorded SP so
       offline per-frame locals work even if initialized before recording. */
    if (n_sps > 0) {
@@ -3204,6 +3252,63 @@ static void rw_save_trace ( const HChar* path )
       rw_sort_syms(syms, n_ips);
    }
 
+   /* Now that resolving all trace IPs has triggered lazy z/OS DWARF loading for
+      every executed module (including pre-exec/fork children), refresh & export
+      DWARF variables and types, chasing their pointers into mem_set. */
+   rw_refresh_dwarf_cache();
+   if (rw_n_types > 0 && rw_types) {
+      n_ftypes = rw_n_types;
+      ftypes = VG_(malloc)("rw.ftypes", (SizeT)n_ftypes * sizeof(RwFileType));
+      for (i = 0; i < n_ftypes; i++) {
+         ftypes[i].kind        = rw_types[i].kind;
+         ftypes[i].sz          = rw_types[i].sz;
+         ftypes[i].enc         = rw_types[i].enc;
+         ftypes[i].elem_type   = rw_types[i].elem_type;
+         ftypes[i].first_field = rw_types[i].first_field;
+         ftypes[i].n_fields    = rw_types[i].n_fields;
+         ftypes[i].name_str    = rw_strtab_add(&st, rw_types[i].name);
+         ftypes[i]._pad        = 0;
+      }
+   }
+   if (rw_n_fields > 0 && rw_fields) {
+      n_ffields = rw_n_fields;
+      ffields = VG_(malloc)("rw.ffields", (SizeT)n_ffields * sizeof(RwFileField));
+      for (i = 0; i < n_ffields; i++) {
+         ffields[i].name_str = rw_strtab_add(&st, rw_fields[i].name);
+         ffields[i].offset   = rw_fields[i].offset;
+         ffields[i].type_idx = rw_fields[i].type_idx;
+         ffields[i]._pad     = 0;
+      }
+   }
+   if (rw_n_vars > 0 && rw_vars) {
+      UInt ptr_budget = 256;
+      const ExecRec* er = get_exec(g_exec_seq);
+      Addr stop_ip = has_stop_regs ? (Addr)stop_regs.guest_IA : (er ? er->ip : 0);
+      Addr stop_sp = has_stop_regs ? (Addr)stop_regs.guest_r4 : (er ? er->sp : 0);
+      n_fvars = rw_n_vars;
+      fvars = VG_(malloc)("rw.fvars", (SizeT)n_fvars * sizeof(RwFileVar));
+      for (i = 0; i < n_fvars; i++) {
+         const DiVarDesc* v = &rw_vars[i];
+         fvars[i].addr     = (rw_u64)v->addr;
+         fvars[i].ip_lo    = (rw_u64)v->ip_lo;
+         fvars[i].ip_hi    = (rw_u64)v->ip_hi;
+         fvars[i].sp_off   = (rw_i64)v->sp_off;
+         fvars[i].sz       = (rw_u64)v->sz;
+         fvars[i].name_str = rw_strtab_add(&st, v->name);
+         fvars[i].type_idx = v->type_idx;
+         fvars[i].flags    = v->is_local ? 1U : 0U;
+         fvars[i]._pad     = 0;
+         if (!v->is_local && v->addr) {
+            rw_save_chase_ptrs(mem_set, &n_mems, v->addr, v->sz,
+                               v->type_idx, 0, &ptr_budget);
+         } else if (v->is_local && stop_ip && stop_ip >= v->ip_lo && stop_ip <= v->ip_hi) {
+            Addr la = (Addr)((Long)stop_sp + v->sp_off);
+            rw_save_chase_ptrs(mem_set, &n_mems, la, v->sz,
+                               v->type_idx, 0, &ptr_budget);
+         }
+      }
+   }
+
    /* Snapshot final 64B memory chunks for all readable touched cachelines */
    if (n_mems > 0) {
       AddrSetNode* mn;
@@ -3261,7 +3366,7 @@ static void rw_save_trace ( const HChar* path )
    hdr.n_types      = n_ftypes;
    hdr.n_fields     = n_ffields;
    hdr.n_exec       = (rw_u32)n_e;
-   hdr.n_store      = (rw_u32)n_s;
+   hdr.n_store      = (rw_u32)total_s;
    hdr.n_reg        = (rw_u32)n_r;
    hdr.n_heap       = (rw_u32)n_h;
    hdr.n_sys        = (rw_u32)n_y;
@@ -3276,7 +3381,7 @@ static void rw_save_trace ( const HChar* path )
                       + (ULong)n_ftypes * sizeof(RwFileType)
                       + (ULong)n_ffields * sizeof(RwFileField)
                       + (ULong)n_e * sizeof(RwFileExec)
-                      + (ULong)n_s * sizeof(RwFileStore)
+                      + (ULong)total_s * sizeof(RwFileStore)
                       + (ULong)n_r * sizeof(RwFileReg)
                       + (ULong)n_h * sizeof(RwFileHeap)
                       + (ULong)n_y * sizeof(RwFileSys)
@@ -3323,6 +3428,20 @@ static void rw_save_trace ( const HChar* path )
          if (ok && n_ftypes)  ok = rw_zw_write(&zw, ftypes,   (SizeT)n_ftypes * sizeof(RwFileType));
          if (ok && n_ffields) ok = rw_zw_write(&zw, ffields,  (SizeT)n_ffields * sizeof(RwFileField));
          if (ok && n_e)       ok = rw_zw_write(&zw, fexec,    (SizeT)n_e * sizeof(RwFileExec));
+         if (ok && spilled_s) {
+            RwFileStore sbuf[256];
+            ULong rem = spilled_s;
+            VG_(lseek)(spill_fd, 0, 0/*SEEK_SET*/);
+            while (ok && rem > 0) {
+               UInt take = (rem > 256) ? 256 : (UInt)rem;
+               Int want = (Int)(take * sizeof(RwFileStore));
+               Int got  = VG_(read)(spill_fd, sbuf, want);
+               if (got != want) { ok = False; break; }
+               ok = rw_zw_write(&zw, sbuf, (SizeT)got);
+               rem -= take;
+            }
+            VG_(lseek)(spill_fd, 0, 2/*SEEK_END*/);
+         }
          if (ok && n_s)       ok = rw_zw_write(&zw, fstore,   (SizeT)n_s * sizeof(RwFileStore));
          if (ok && n_r)       ok = rw_zw_write(&zw, freg,     (SizeT)n_r * sizeof(RwFileReg));
          if (ok && n_h)       ok = rw_zw_write(&zw, fheap,    (SizeT)n_h * sizeof(RwFileHeap));
@@ -3342,11 +3461,13 @@ static void rw_save_trace ( const HChar* path )
          VG_(close)(fd);
          if (ok) {
             if (want_comp) {
-               VG_(umsg)("Rewind: saved trace '%s' [compressed %lluB -> %lluB] (%llu insns, %llu stores, %u syms, %u vars, %u types, %u mem64, %u src)\n",
-                         xpath, total_raw, zw.written_bytes, n_e, n_s, n_ips, n_fvars, n_ftypes, n_mems, n_src);
+               VG_(umsg)("Rewind: saved trace '%s' [compressed %lluB -> %lluB] (%llu insns, %llu stores%s, %u syms, %u vars, %u types, %u mem64, %u src)\n",
+                         xpath, total_raw, zw.written_bytes, n_e, total_s,
+                         spilled_s ? "+spill" : "", n_ips, n_fvars, n_ftypes, n_mems, n_src);
             } else {
-               VG_(umsg)("Rewind: saved trace '%s' (%llu insns, %llu stores, %u syms, %u vars, %u types, %u mem64, %u src)\n",
-                         xpath, n_e, n_s, n_ips, n_fvars, n_ftypes, n_mems, n_src);
+               VG_(umsg)("Rewind: saved trace '%s' (%llu insns, %llu stores%s, %u syms, %u vars, %u types, %u mem64, %u src)\n",
+                         xpath, n_e, total_s, spilled_s ? "+spill" : "",
+                         n_ips, n_fvars, n_ftypes, n_mems, n_src);
             }
          } else {
             VG_(umsg)("Rewind: I/O error writing trace '%s'.\n", xpath);
@@ -4355,6 +4476,24 @@ static void rw_ensure_debuginfo_loaded ( void )
    DiEpoch ep = VG_(current_DiEpoch)();
    const HChar *sfn = NULL, *sdir = NULL;
    UInt ln = 0;
+   if (has_stop_regs) {
+      UnwindStartRegs uregs;
+      Addr ips[32];
+      UInt n, k;
+      Addr fp_max = 0;
+      VG_(memset)(&uregs, 0, sizeof(uregs));
+      uregs.r_pc = (Addr)stop_regs.guest_IA;
+      uregs.r_sp = (Addr)stop_regs.guest_r4;
+      uregs.misc.S390X.r_lr = (Addr)stop_regs.guest_r7;
+      if (stop_regs_tid >= 1 && stop_regs_tid < VG_N_THREADS)
+         fp_max = VG_(get_ThreadState)(stop_regs_tid)->client_stack_highest_byte;
+      if (!fp_max) fp_max = uregs.r_sp + (4UL << 20);
+      n = VG_(get_StackTrace_wrk)(stop_regs_tid ? stop_regs_tid : 1,
+                                  ips, 32, NULL, NULL, &uregs, fp_max);
+      for (k = 0; k < n; k++) {
+         if (ips[k]) (void)VG_(get_filename_linenum)(ep, ips[k], &sfn, &sdir, &ln);
+      }
+   }
    if (reg_ring && g_reg_seq > 0) {
       ULong lo = (g_reg_seq > reg_cap) ? (g_reg_seq - reg_cap) : 0;
       ULong n = g_reg_seq - lo;
@@ -4369,8 +4508,32 @@ static void rw_ensure_debuginfo_loaded ( void )
    }
    if (exec_ring && g_exec_seq > 0) {
       ULong lo = (g_exec_seq > exec_cap) ? (g_exec_seq - exec_cap) : 0;
-      (void)VG_(get_filename_linenum)(ep, exec_ring[lo % exec_cap].ip,
-                                      &sfn, &sdir, &ln);
+      ULong n  = g_exec_seq - lo;
+      ULong step = (n > 32) ? (n / 32) : 1;
+      ULong i;
+      for (i = 0; i < n; i += step) {
+         Addr ip = exec_ring[(lo + i) % exec_cap].ip;
+         if (ip) (void)VG_(get_filename_linenum)(ep, ip, &sfn, &sdir, &ln);
+      }
+   }
+   if (store_ring && g_store_seq > 0) {
+      ULong lo = (g_store_seq > store_cap) ? (g_store_seq - store_cap) : 0;
+      ULong n  = g_store_seq - lo;
+      ULong step = (n > 32) ? (n / 32) : 1;
+      ULong i;
+      for (i = 0; i < n; i += step) {
+         Addr ip = store_ring[(lo + i) % store_cap].ip;
+         if (ip) (void)VG_(get_filename_linenum)(ep, ip, &sfn, &sdir, &ln);
+      }
+      /* Also check the first few execs after fork (where child returns to app) */
+      if (exec_ring && g_exec_seq > 0) {
+         ULong lo_e = (g_exec_seq > exec_cap) ? (g_exec_seq - exec_cap) : 0;
+         ULong k, lim = (g_exec_seq - lo_e < 64) ? (g_exec_seq - lo_e) : 64;
+         for (k = 0; k < lim; k++) {
+            Addr ip = exec_ring[(lo_e + k) % exec_cap].ip;
+            if (ip) (void)VG_(get_filename_linenum)(ep, ip, &sfn, &sdir, &ln);
+         }
+      }
    }
 }
 
@@ -4385,15 +4548,15 @@ static void rw_take_live_snapshot ( ThreadId tid, const HChar* path_override,
 
    rw_recording = False;
    rw_invalidate_page_cache();
-   rw_ensure_debuginfo_loaded();
-   rw_refresh_dwarf_cache();
-   cur_view_exec = g_exec_seq;
-   mem_store_seq = g_store_seq;
    if (tid >= 1 && tid < VG_N_THREADS) {
       stop_regs     = VG_(threads)[tid].arch.vex;
       stop_regs_tid = tid;
       has_stop_regs = True;
    }
+   rw_ensure_debuginfo_loaded();
+   rw_refresh_dwarf_cache();
+   cur_view_exec = g_exec_seq;
+   mem_store_seq = g_store_seq;
    rw_last_reason = reason ? reason : "snapshot";
    rw_snap_count++;
    if (path_override && path_override[0]) {
@@ -4473,6 +4636,9 @@ static void rw_atfork_child ( ThreadId tid )
    UInt i;
    (void)tid;
    rw_invalidate_page_cache();
+   if (spill_fd >= 0) { VG_(close)(spill_fd); spill_fd = -1; }
+   spill_path[0]   = '\0';
+   spill_count     = 0;
    g_exec_seq      = 0;
    g_store_seq     = 0;
    g_noop_elided   = 0;
@@ -4939,6 +5105,12 @@ static Bool rw_process_cmd_line_option ( const HChar* arg )
       else if (VG_(strcmp)(optval, "no") == 0)             clo_compress = 0;
       else return False;
    }
+   else if VG_STR_CLO (arg, "--spill-dir",       clo_spill_dir)                 {}
+   else if VG_STR_CLO (arg, "--spill",           optval) {
+      if (optval && VG_(strcmp)(optval, "yes") == 0)      clo_spill_dir = "/tmp";
+      else if (optval && VG_(strcmp)(optval, "no") == 0)  clo_spill_dir = NULL;
+      else return False;
+   }
    else if VG_STR_CLO (arg, "--snapshot-sig",    optval) {
       if (optval) {
          if (VG_(strcmp)(optval, "USR1") == 0 || VG_(strcmp)(optval, "SIGUSR1") == 0)
@@ -5006,6 +5178,8 @@ static void rw_print_usage ( void )
 "    --record-from=<func>      defer recording until first entry to <func>\n"
 "    --save=<file.rw>          write self-contained trace (%%p expands to PID)\n"
 "    --compress=auto|yes|no    compress .rw trace blocks [auto (>=256KB)]\n"
+"    --spill-dir=<dir>         spill wrapped stores to disk for unbounded recording\n"
+"    --spill=no|yes            shortcut for --spill-dir=/tmp [no]\n"
 "    --snapshot-sig=USR1|USR2  dump non-stopping .rw flight snapshot on signal\n"
 "    --dump-last=<N>           source lines to show on crash/stop [16]\n"
 "    --dump-on-exit=no|yes     print rewind summary on normal exit [no]\n"
@@ -5091,12 +5265,17 @@ static void rw_fini ( Int exitcode )
                 "--dump-on-exit=yes to inspect).\n",
                 g_exec_seq, g_store_seq);
    }
+   if (spill_fd >= 0) {
+      VG_(close)(spill_fd);
+      spill_fd = -1;
+      if (spill_path[0]) VG_(unlink)(spill_path);
+   }
 }
 
 static void rw_pre_clo_init ( void )
 {
    VG_(details_name)            ("Rewind");
-   VG_(details_version)         ("0.11");
+   VG_(details_version)         ("0.12");
    VG_(details_description)     ("a VEX time-travel & reverse-watchpoint debugger for z/OS");
    VG_(details_copyright_author)("Copyright (C) 2026 zopencommunity/valgrindport, GNU GPL'd.");
    VG_(details_bug_reports_to)  (VG_BUGS_TO);

@@ -6381,10 +6381,10 @@ index 0000000..54fdf70
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..6704296
+index 0000000..376bf57
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,2985 @@
+@@ -0,0 +1,3006 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -6497,7 +6497,7 @@ index 0000000..6704296
 +static UInt stubs[N_STUBS];   /* sorted */
 +static UInt n_stubs;
 +static const UInt* stub_vec;   /* the services' vector */
-+static Addr stub_read, stub_write, stub_fork, stub_rw;   /* BPX4RED (+176), BPX4WRT (+220), BPX4FRK (+240), BPX4RW (+1108) */
++static Addr stub_read, stub_write, stub_exec, stub_fork, stub_rw; /* BPX4RED (+176), BPX4WRT (+220), BPX4EXC (+228), BPX4FRK (+240), BPX4RW (+1108) */
 +static Addr stub_readv, stub_writev;                     /* BPX4RDV (+536), BPX4WRV (+580) */
 +static Addr stub_recv, stub_send;                        /* BPX4RCV (+540), BPX4SND (+556) */
 +static Addr stub_recvfrom, stub_sendto;                  /* BPX4RFM (+544), BPX4STO (+564) */
@@ -6650,7 +6650,9 @@ index 0000000..6704296
 +      case 192:  idx = 6; break; /* stat */
 +      case 212:  idx = 4; break; /* unlink */
 +      case 220:  idx = 6; break; /* write */
++      case 228:  idx = 12; break; /* exec */
 +      case 240:  idx = 2; break; /* fork */
++      case 380:  idx = 5; break; /* waitpid */
 +      case 508:  idx = 5; break; /* accept */
 +      case 512:  idx = 5; break; /* bind */
 +      case 516:  idx = 5; break; /* connect */
@@ -6661,6 +6663,7 @@ index 0000000..6704296
 +      case 564:  idx = 9; break; /* sendto */
 +      case 576:  idx = 7; break; /* socket */
 +      case 580:  idx = 7; break; /* writev */
++      case 760:  idx = 14; break; /* spawn */
 +      case 796:  idx = 8; break; /* mmap */
 +      case 800:  idx = 5; break; /* mprotect */
 +      case 808:  idx = 4; break; /* munmap */
@@ -6759,8 +6762,14 @@ index 0000000..6704296
 +      case 220:  name = "write";
 +         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 3)); rv = zos_rd_i32(zos_pl(pl_a, 4)); err = zos_rd_i32(zos_pl(pl_a, 5)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 6)); }
 +         break;
++      case 228:  name = "exec";
++         if (pl_a) { zos_copy_path_ascii(zos_pl(pl_a, 1), zos_rd_i32(zos_pl(pl_a, 0)), det, sizeof(det)); rv = zos_rd_i32(zos_pl(pl_a, 10)); err = zos_rd_i32(zos_pl(pl_a, 11)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 12)); }
++         break;
 +      case 240:  name = "fork";
 +         if (pl_a) { rv = zos_rd_i32(zos_pl(pl_a, 0)); err = zos_rd_i32(zos_pl(pl_a, 1)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 2)); }
++         break;
++      case 380:  name = "waitpid";
++         if (pl_a) { a0 = (ULong)(UInt)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)(UInt)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 5)); }
 +         break;
 +      case 508:  name = "accept";
 +         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); rv = zos_rd_i32(zos_pl(pl_a, 3)); err = zos_rd_i32(zos_pl(pl_a, 4)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 5)); }
@@ -6792,6 +6801,9 @@ index 0000000..6704296
 +         break;
 +      case 580:  name = "writev";
 +         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 5)); err = zos_rd_i32(zos_pl(pl_a, 6)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 7)); }
++         break;
++      case 760:  name = "spawn";
++         if (pl_a) { zos_copy_path_ascii(zos_pl(pl_a, 1), zos_rd_i32(zos_pl(pl_a, 0)), det, sizeof(det)); rv = zos_rd_i32(zos_pl(pl_a, 12)); err = zos_rd_i32(zos_pl(pl_a, 13)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 14)); }
 +         break;
 +      case 796:  name = "mmap";
 +         if (pl_a) { a0 = zos_rd_u64(zos_pl(pl_a, 0)); a1 = zos_rd_u64(zos_pl(pl_a, 1)); rv = (Long)zos_rd_u64(zos_pl(pl_a, 6)); err = zos_rd_i32(zos_pl(pl_a, 7)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 8)); }
@@ -7959,6 +7971,7 @@ index 0000000..6704296
 +   stub_read     = (Addr)(vec[44]  & 0x7fffffffu);
 +   stub_stat     = (Addr)(vec[48]  & 0x7fffffffu);
 +   stub_write    = (Addr)(vec[55]  & 0x7fffffffu);
++   stub_exec     = (Addr)(vec[57]  & 0x7fffffffu);
 +   stub_fork     = (Addr)(vec[60]  & 0x7fffffffu);
 +   stub_accept   = (Addr)(vec[127] & 0x7fffffffu);
 +   stub_getname  = (Addr)(vec[131] & 0x7fffffffu);
@@ -8704,6 +8717,14 @@ index 0000000..6704296
 +               fork_pidp = (const Int*)p0;
 +         }
 +         VG_TRACK( zos_native_pre, tid, regs );
++         if (ip == stub_exec && zos_event_cb && saved_r1) {
++            HChar epath[96];
++            zos_copy_path_ascii(zos_pl(saved_r1, 1), zos_rd_i32(zos_pl(saved_r1, 0)),
++                                epath, sizeof(epath));
++            zos_event_cb( tid, ZOS_EV_ZOS, "PRE_EXEC",
++                          (ULong)(UInt)VG_(getpid)(), 0, 0, 0, 0U,
++                          epath[0] ? epath : NULL );
++         }
 +         if (is_fork)
 +            VG_(do_atfork_pre)( tid );
 +         else

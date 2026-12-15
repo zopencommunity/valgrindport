@@ -2408,6 +2408,11 @@ static void cmd_ipcs ( Trace* t )
    if (t->hdr.reason_str)
       printf("  Context      : %s\n", tstr(t, t->hdr.reason_str));
    printf("  Abend / Cond : %s / %s (%s)\n", ab, ce, ds);
+   {
+      uint64_t caa = get_active_gpr(t, 12);
+      uint64_t dsa = get_active_gpr(t, 4);
+      printf("  LE Control   : CAA(r12)=0x%016" PRIx64 "  DSA(r4)=0x%016" PRIx64 "\n", caa, dsa);
+   }
    printf("  Storage      : %u chunks (%" PRIu64 " bytes mapped)\n",
           t->hdr.n_mem, (uint64_t)t->hdr.n_mem * RW_MEM_CHUNK_SZ);
    for (i = 0; i < t->hdr.n_mem; i++) {
@@ -2438,6 +2443,47 @@ static void cmd_ipcs ( Trace* t )
    }
 }
 
+static void cmd_caa ( Trace* t )
+{
+   uint64_t caa = get_active_gpr(t, 12);
+   uint64_t dsa = get_active_gpr(t, 4);
+   uint64_t lr  = get_active_gpr(t, 7);
+   uint8_t b = 0;
+   printf("z/OS Language Environment Control Blocks (XPLINK-64):\n");
+   printf("  CAA (GPR12)  : 0x%016" PRIx64 " [%s]\n",
+          caa, caa >= 0x80000000ULL ? "64-bit/above-bar" : (caa ? "31-bit/below-bar" : "NULL"));
+   printf("  DSA (GPR4)   : 0x%016" PRIx64 "\n", dsa);
+   printf("  LR  (GPR7)   : 0x%016" PRIx64 "\n", lr);
+   if (t->hdr.reason_str)
+      printf("  Context      : %s\n", tstr(t, t->hdr.reason_str));
+   if (caa >= 0x1000ULL && vmem_read_byte(t, caa, &b)) {
+      uint32_t row;
+      printf("  CAA Storage (first 128B @ 0x%016" PRIx64 "):\n", caa);
+      for (row = 0; row < 8; row++) {
+         uint64_t ra = caa + row * 16;
+         uint8_t bp[16];
+         char asc[17], ebc[17];
+         uint32_t j, w[4];
+         bool any = false;
+         for (j = 0; j < 16; j++) {
+            if (vmem_read_byte(t, ra + j, &bp[j])) any = true;
+            else bp[j] = 0;
+            asc[j] = (bp[j] >= 0x20 && bp[j] <= 0x7e) ? (char)bp[j] : '.';
+            ebc[j] = cp1047_to_ascii(bp[j]);
+         }
+         if (!any) break;
+         asc[16] = '\0'; ebc[16] = '\0';
+         for (j = 0; j < 4; j++)
+            w[j] = ((uint32_t)bp[j*4]<<24)|((uint32_t)bp[j*4+1]<<16)
+                 | ((uint32_t)bp[j*4+2]<<8)|bp[j*4+3];
+         printf("    +0x%02x  0x%016" PRIx64 ": %08x %08x %08x %08x  A|%s| E|%s|\n",
+                row * 16, ra, w[0], w[1], w[2], w[3], asc, ebc);
+      }
+   } else {
+      printf("  (CAA storage @ 0x%016" PRIx64 " not captured in trace/dump snapshot)\n", caa);
+   }
+}
+
 static bool find_child_trace_path ( const Trace* t, uint64_t child_pid, char* out, size_t cap )
 {
    const char* lp = t->loaded_path;
@@ -2447,7 +2493,7 @@ static bool find_child_trace_path ( const Trace* t, uint64_t child_pid, char* ou
    if (!lp[0]) return false;
    dot_rw = strstr(lp, ".rw");
    if (dot_rw && dot_rw[3] == '\0') {
-      /* Replace .<digits>.rw -> .<child_pid>.rw if present, else <stem>.<child_pid>.rw */
+      /* Replace .<digits>.rw -> .<child_pid>.rw or .<child_pid>.preexec.rw */
       prev_dot = dot_rw - 1;
       while (prev_dot > lp && *prev_dot >= '0' && *prev_dot <= '9') prev_dot--;
       if (prev_dot > lp && *prev_dot == '.' && prev_dot + 1 < dot_rw) {
@@ -2455,10 +2501,16 @@ static bool find_child_trace_path ( const Trace* t, uint64_t child_pid, char* ou
          snprintf(out, cap, "%.*s.%" PRIu64 ".rw", (int)plen, lp, child_pid);
          f = fopen(out, "rb");
          if (f) { fclose(f); return true; }
+         snprintf(out, cap, "%.*s.%" PRIu64 ".preexec.rw", (int)plen, lp, child_pid);
+         f = fopen(out, "rb");
+         if (f) { fclose(f); return true; }
       }
       {
          size_t slen = (size_t)(dot_rw - lp);
          snprintf(out, cap, "%.*s.%" PRIu64 ".rw", (int)slen, lp, child_pid);
+         f = fopen(out, "rb");
+         if (f) { fclose(f); return true; }
+         snprintf(out, cap, "%.*s.%" PRIu64 ".preexec.rw", (int)slen, lp, child_pid);
          f = fopen(out, "rb");
          if (f) { fclose(f); return true; }
       }
@@ -2469,7 +2521,7 @@ static bool find_child_trace_path ( const Trace* t, uint64_t child_pid, char* ou
 static void cmd_procs ( const Trace* t )
 {
    uint64_t my_pid = 0, my_ppid = 0;
-   uint32_t i, n_kids = 0;
+   uint32_t i, n_kids = 0, n_exec = 0;
    for (i = 0; i < t->hdr.n_sys; i++) {
       const RwFileSys* sy = &t->syss[i];
       if (sy->kind == RW_EV_ZOS && sy->name_str && strcmp(tstr(t, sy->name_str), "PROC") == 0) {
@@ -2482,20 +2534,28 @@ static void cmd_procs ( const Trace* t )
       printf("  Current Process : PID=%" PRIu64 "  PPID=%" PRIu64 "\n", my_pid, my_ppid);
    for (i = 0; i < t->hdr.n_sys; i++) {
       const RwFileSys* sy = &t->syss[i];
-      if (sy->kind == RW_EV_SYSCALL && sy->name_str
-          && strcmp(tstr(t, sy->name_str), "fork") == 0 && sy->ret_val > 0) {
+      const char* nm = sy->name_str ? tstr(t, sy->name_str) : "";
+      const char* dt = sy->detail_str ? tstr(t, sy->detail_str) : "";
+      if (sy->kind == RW_EV_SYSCALL && (strcmp(nm, "fork") == 0 || strcmp(nm, "spawn") == 0)
+          && sy->ret_val > 0) {
          char cpath[512];
          bool found = find_child_trace_path(t, (uint64_t)sy->ret_val, cpath, sizeof(cpath));
          n_kids++;
-         printf("  Child #%-2u       : PID=%" PRId64 " (forked at seq=%" PRIu64 " T%u)%s%s\n",
-                n_kids, sy->ret_val, sy->exec_seq, sy->tid,
+         printf("  Child #%-2u       : PID=%" PRId64 " (%s%s%s at seq=%" PRIu64 " T%u)%s%s\n",
+                n_kids, sy->ret_val, nm, dt[0] ? " " : "", dt, sy->exec_seq, sy->tid,
                 found ? "  trace=" : "  (no sibling .rw found)",
                 found ? cpath : "");
+      } else if ((sy->kind == RW_EV_ZOS && strcmp(nm, "PRE_EXEC") == 0)
+                 || (sy->kind == RW_EV_SYSCALL && strcmp(nm, "exec") == 0)) {
+         n_exec++;
+         printf("  Exec  #%-2u       : %s \"%s\" (seq=%" PRIu64 " T%u%s)\n",
+                n_exec, nm, dt, sy->exec_seq, sy->tid,
+                (sy->kind == RW_EV_SYSCALL && sy->err_no) ? ", failed" : "");
       }
    }
-   if (n_kids == 0)
-      printf("  (no forked child processes recorded in this trace)\n");
-   else
+   if (n_kids == 0 && n_exec == 0)
+      printf("  (no fork/spawn/exec child processes recorded in this trace)\n");
+   else if (n_kids > 0)
       printf("  Tip: run 'child <pid>' to switch directly into a child trace.\n");
 }
 
@@ -3062,8 +3122,8 @@ static bool exec_cmd ( Trace* t, const char* line )
              "  rsys/rlock/rsig/rzos [pat|err]         reverse to prev matching event\n"
              "  abend                                  z/OS S0Cx/CEE32xx analysis & blame\n"
              "  ceedump [file]                         export LE CEEDUMP at rewound state\n"
-             "  dsa / ipcs                             XPLINK-64 DSA chain / IPCS storage map\n"
-             "  procs / child <pid>                    fork() process tree / switch to child .rw\n"
+             "  dsa / ipcs / caa                       DSA chain / IPCS map / LE CAA ($r12)\n"
+             "  procs / child <pid>                    fork/spawn/exec tree / switch child\n"
              "  threads / thread T  thread summary / jump to thread T\n"
              "  mark|jump <name>    save / jump to bookmark (marks lists all)\n"
              "  diff [s1] [s2]      net memory changes between seq s1 and s2\n"
@@ -3341,6 +3401,8 @@ static bool exec_cmd ( Trace* t, const char* line )
       cmd_dsa(t);
    } else if (strcmp(cmd, "ipcs") == 0) {
       cmd_ipcs(t);
+   } else if (strcmp(cmd, "caa") == 0) {
+      cmd_caa(t);
    } else if (strcmp(cmd, "procs") == 0) {
       cmd_procs(t);
    } else if (strcmp(cmd, "child") == 0) {

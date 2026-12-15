@@ -310,6 +310,22 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
         rm -f CEEDUMP.*
       fi
     fi
+    # Rewind v0.12: unbounded disk-spilled stores, spawn/waitpid, fork+exec PRE_EXEC auto-save, LE CAA ($r12)
+    if [ -f "$here/rewind_v12_test.c" ]; then
+      clang -m64 -g -fzos-le-char-mode=ascii -o rewind_v12_test "$here/rewind_v12_test.c" || exit 2
+      rm -f rw_v12.*.rw rw_v12_off.out
+      "$BDIR/rewind-s390x-zos" --store-log=1024 --spill-dir=/tmp --compress=yes \
+        --save="rw_v12.%p.rw" ./rewind_v12_test > rw_v12_run.out 2>&1
+      V12_PPID=$(sed -n 's/.*v12 OK: parent=\([0-9]*\) sp=\([0-9]*\) fp=\([0-9]*\).*/\1/p' rw_v12_run.out | head -n 1)
+      V12_FPID=$(sed -n 's/.*v12 OK: parent=\([0-9]*\) sp=\([0-9]*\) fp=\([0-9]*\).*/\3/p' rw_v12_run.out | head -n 1)
+      if [ -n "$V12_PPID" ] && [ -n "$V12_FPID" ] && [ -f "rw_v12.${V12_PPID}.rw" ]; then
+        "$RW_VIEW" -q "rw_v12.${V12_PPID}.rw" \
+          -c "syscalls 40; caa; procs; p v12_first; rw v12_first; p v12_first; rw v12_first; p v12_first; child ${V12_FPID}; p v12_preexec; procs; q" \
+          > rw_v12_off.out 2>&1
+      fi
+      check "rewind: v0.12 disk-spilled unbounded stores + spawn/PRE_EXEC + CAA" \
+        '[ -f rw_v12_off.out ] && grep -q "+spill" rw_v12_run.out && grep -q "0x777788889999aaaa" rw_v12_off.out && grep -q "0x123456789abcdef0" rw_v12_off.out && grep -q "v12_first.* = 0x0 (0)" rw_v12_off.out && grep -q "spawn.*bin/true" rw_v12_off.out && grep -q "waitpid" rw_v12_off.out && grep -q "CAA Storage" rw_v12_off.out && grep -q "Switched to child trace.*preexec.rw" rw_v12_off.out && grep -q "0x5555aaaa5555aaaa" rw_v12_off.out && grep -q "PRE_EXEC.*bin/true" rw_v12_off.out'
+    fi
   fi
 fi
 # dlsym miss on global symbol object (triggers LE CEE3594I -> CEEHDSFX root-frame stack walk)

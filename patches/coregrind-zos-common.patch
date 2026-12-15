@@ -6381,10 +6381,10 @@ index 0000000..54fdf70
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..376bf57
+index 0000000..c98a1b8
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,3006 @@
+@@ -0,0 +1,3183 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -6504,6 +6504,7 @@ index 0000000..376bf57
 +static Addr stub_fstat, stub_lstat, stub_stat;           /* BPX4FST (+104), BPX4LST (+132), BPX4STA (+192) */
 +static Addr stub_accept, stub_getname, stub_sockopt;     /* BPX4ACP (+508), BPX4GNM (+524), BPX4OPT (+528) */
 +static Addr stub_select, stub_poll, stub_ttyname;         /* BPX4SEL (+552), BPX4POL (+932), BPX4TTY (+924) */
++static Addr stub_readdir;                                 /* BPX4RDD (+168) */
 +static Addr stub_recvmsg, stub_sendmsg;                  /* BPX4RMS (+976), BPX4SMS (+980) */
 +/* VG_(zos_in_amode31) is declared in pub_core_syswrap.h */
 +static UInt native_insn ( ThreadId tid, const UChar* insn, Int len );
@@ -6644,8 +6645,10 @@ index 0000000..376bf57
 +      case 104:  idx = 5; break; /* fstat */
 +      case 128:  idx = 5; break; /* lseek */
 +      case 132:  idx = 6; break; /* lstat */
++      case 152:  idx = 4; break; /* opendir */
 +      case 156:  idx = 6; break; /* open */
 +      case 164:  idx = 4; break; /* pipe */
++      case 168:  idx = 6; break; /* readdir */
 +      case 176:  idx = 6; break; /* read */
 +      case 192:  idx = 6; break; /* stat */
 +      case 212:  idx = 4; break; /* unlink */
@@ -6737,6 +6740,15 @@ index 0000000..376bf57
 +      case 132:  name = "lstat";
 +         if (pl_a) { zos_copy_path_ascii(zos_pl(pl_a, 1), zos_rd_i32(zos_pl(pl_a, 0)), det, sizeof(det)); rv = zos_rd_i32(zos_pl(pl_a, 4)); err = zos_rd_i32(zos_pl(pl_a, 5)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 6)); }
 +         break;
++      case 152:  name = "opendir";
++         if (pl_a) {
++            Int plen = zos_rd_i32(zos_pl(pl_a, 0));
++            zos_copy_path_ascii(zos_pl(pl_a, 1), plen, det, sizeof(det));
++            rv = zos_rd_i32(zos_pl(pl_a, 2));
++            err = zos_rd_i32(zos_pl(pl_a, 3));
++            if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 4));
++         }
++         break;
 +      case 156:  name = "open";
 +         if (pl_a) {
 +            zos_copy_path_ascii(zos_pl(pl_a, 1), zos_rd_i32(zos_pl(pl_a, 0)), det, sizeof(det));
@@ -6749,6 +6761,9 @@ index 0000000..376bf57
 +         break;
 +      case 164:  name = "pipe";
 +         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 1)); rv = zos_rd_i32(zos_pl(pl_a, 2)); err = zos_rd_i32(zos_pl(pl_a, 3)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 4)); }
++         break;
++      case 168:  name = "readdir";
++         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 3)); rv = zos_rd_i32(zos_pl(pl_a, 4)); err = zos_rd_i32(zos_pl(pl_a, 5)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 6)); }
 +         break;
 +      case 176:  name = "read";
 +         if (pl_a) { a0 = (ULong)zos_rd_i32(zos_pl(pl_a, 0)); a1 = (ULong)zos_rd_i32(zos_pl(pl_a, 3)); rv = zos_rd_i32(zos_pl(pl_a, 4)); err = zos_rd_i32(zos_pl(pl_a, 5)); if (!rsn) rsn = (UInt)zos_rd_i32(zos_pl(pl_a, 6)); }
@@ -7968,6 +7983,7 @@ index 0000000..376bf57
 +   stub_vec = vec;
 +   stub_fstat    = (Addr)(vec[26]  & 0x7fffffffu);
 +   stub_lstat    = (Addr)(vec[33]  & 0x7fffffffu);
++   stub_readdir  = (Addr)(vec[42]  & 0x7fffffffu);
 +   stub_read     = (Addr)(vec[44]  & 0x7fffffffu);
 +   stub_stat     = (Addr)(vec[48]  & 0x7fffffffu);
 +   stub_write    = (Addr)(vec[55]  & 0x7fffffffu);
@@ -8428,6 +8444,27 @@ index 0000000..376bf57
 +                  rdv_iov = iov;
 +                  rdv_cnt = iovcnt;
 +                  rw_gotp = (const Int*)pl[5];
++               }
++            }
++         }
++      } else if (ip == stub_readdir
++                 && VG_(zos_readable)(regs[1], 5 * sizeof(ULong))) {
++         /* BPX4RDD (readdir): pl[0] -> Int dirfd, pl[1] -> Addr buf_ptr,
++            pl[2] -> Int alet, pl[3] -> Int buflen, pl[4] -> Int retval */
++         const ULong* pl = (const ULong*)regs[1];
++         if (VG_(zos_readable)(pl[1], sizeof(ULong))
++             && VG_(zos_readable)(pl[3], sizeof(Int))) {
++            Addr buf = (Addr)(*(const ULong*)pl[1]);
++            Int  len = *(const Int*)pl[3];
++            if (buf && len > 0 && len <= (1 << 24)) {
++               g->guest_IA = g->guest_r14;
++               VG_TRACK( pre_mem_write, Vg_CoreSysCall, tid,
++                         "readdir(buf)", buf, (SizeT)len );
++               g->guest_IA = ip;
++               if (VG_(zos_readable)(pl[4], sizeof(Int))) {
++                  fixed_buf = buf;
++                  fixed_len = len;
++                  rw_gotp   = (const Int*)pl[4];
 +               }
 +            }
 +         }
@@ -9334,19 +9371,157 @@ index 0000000..376bf57
 +   return True;
 +}
 +
++static void zos_ebcdic_trim_copy ( Addr a, UInt len, HChar* out, SizeT cap )
++{
++   UInt i, n = len;
++   if (!out || cap < 2) return;
++   out[0] = '\0';
++   if (!a || !len || !VG_(zos_readable)(a, len)) return;
++   if (n > cap - 1) n = (UInt)(cap - 1);
++   for (i = 0; i < n; i++) {
++      UChar c = *(const UChar*)(a + i);
++      if (c >= 0x81 && c <= 0x89)      out[i] = (HChar)('a' + c - 0x81);
++      else if (c >= 0x91 && c <= 0x99) out[i] = (HChar)('j' + c - 0x91);
++      else if (c >= 0xA2 && c <= 0xA9) out[i] = (HChar)('s' + c - 0xA2);
++      else if (c >= 0xC1 && c <= 0xC9) out[i] = (HChar)('A' + c - 0xC1);
++      else if (c >= 0xD1 && c <= 0xD9) out[i] = (HChar)('J' + c - 0xD1);
++      else if (c >= 0xE2 && c <= 0xE9) out[i] = (HChar)('S' + c - 0xE2);
++      else if (c >= 0xF0 && c <= 0xF9) out[i] = (HChar)('0' + c - 0xF0);
++      else if (c == 0x4B) out[i] = '.';
++      else if (c == 0x5B) out[i] = '$';
++      else if (c == 0x7B) out[i] = '#';
++      else if (c == 0x7C) out[i] = '@';
++      else if (c == 0x60) out[i] = '-';
++      else if (c == 0x6D) out[i] = '_';
++      else if (c == 0x40) out[i] = ' ';
++      else out[i] = '?';
++   }
++   while (n > 0 && out[n - 1] == ' ') n--;
++   out[n] = '\0';
++}
++
++static void zos_emit_svc99_event ( ThreadId tid, ULong r1_in, Long rc )
++{
++   Addr rbp_a = (Addr)(r1_in & 0x7FFFFFFFUL);
++   HChar dsn[48], dd[12], mem[12], det[96];
++   const HChar* verb_s = "VERB";
++   const HChar* disp_s = NULL;
++   UChar verb = 0;
++   UShort s99err = 0, s99info = 0;
++   UInt pos = 0;
++   dsn[0] = dd[0] = mem[0] = det[0] = '\0';
++
++   if (rbp_a >= 0x1000UL && VG_(zos_readable)(rbp_a, 4)) {
++      UInt rbp = *(const UInt*)rbp_a;
++      Addr rb = (Addr)(rbp & 0x7FFFFFFFUL);
++      if (rb >= 0x1000UL && VG_(zos_readable)(rb, 20)) {
++         UInt txtpp = *(const UInt*)(rb + 8);
++         Addr tup_a = (Addr)(txtpp & 0x7FFFFFFFUL);
++         verb    = *(const UChar*)(rb + 1);
++         s99err  = *(const UShort*)(rb + 4);
++         s99info = *(const UShort*)(rb + 6);
++         switch (verb) {
++            case 1: verb_s = "ALLOC";   break;
++            case 2: verb_s = "UNALLOC"; break;
++            case 3: verb_s = "CONCAT";  break;
++            case 4: verb_s = "DECONC";  break;
++            case 5: verb_s = "REMINU";  break;
++            case 6: verb_s = "DDALLOC"; break;
++            case 7: verb_s = "INFO";    break;
++            default: break;
++         }
++         if (tup_a >= 0x1000UL) {
++            UInt k;
++            for (k = 0; k < 32; k++) {
++               UInt tu_w;
++               Addr tu;
++               if (!VG_(zos_readable)(tup_a + (Addr)k * 4, 4)) break;
++               tu_w = *(const UInt*)(tup_a + (Addr)k * 4);
++               tu = (Addr)(tu_w & 0x7FFFFFFFUL);
++               if (tu >= 0x1000UL && VG_(zos_readable)(tu, 6)) {
++                  UShort key = *(const UShort*)tu;
++                  UShort num = *(const UShort*)(tu + 2);
++                  UShort len = *(const UShort*)(tu + 4);
++                  if (num >= 1 && len > 0 && len <= 44) {
++                     if ((key == 0x0001 || (key == 0x0055 && !dd[0])))
++                        zos_ebcdic_trim_copy(tu + 6, len, dd, sizeof(dd));
++                     else if ((key == 0x0002 || (key == 0x0056 && !dsn[0])))
++                        zos_ebcdic_trim_copy(tu + 6, len, dsn, sizeof(dsn));
++                     else if (key == 0x0003)
++                        zos_ebcdic_trim_copy(tu + 6, len, mem, sizeof(mem));
++                     else if (key == 0x0004 && len == 1 && VG_(zos_readable)(tu + 6, 1)) {
++                        UChar st = *(const UChar*)(tu + 6);
++                        if (st == 0x01)      disp_s = "OLD";
++                        else if (st == 0x02) disp_s = "MOD";
++                        else if (st == 0x04) disp_s = "NEW";
++                        else if (st == 0x08) disp_s = "SHR";
++                     }
++                  }
++               }
++               if (tu_w & 0x80000000U) break;
++            }
++         }
++      }
++   }
++   pos += (UInt)VG_(snprintf)(det + pos, sizeof(det) - pos, "%s", verb_s);
++   if (dsn[0]) {
++      if (mem[0])
++         pos += (UInt)VG_(snprintf)(det + pos, sizeof(det) - pos, " DSN=%s(%s)", dsn, mem);
++      else
++         pos += (UInt)VG_(snprintf)(det + pos, sizeof(det) - pos, " DSN=%s", dsn);
++   }
++   if (dd[0])
++      pos += (UInt)VG_(snprintf)(det + pos, sizeof(det) - pos, " DD=%s", dd);
++   if (disp_s)
++      pos += (UInt)VG_(snprintf)(det + pos, sizeof(det) - pos, " DISP=%s", disp_s);
++
++   zos_event_cb( tid, ZOS_EV_ZOS, "DYNALLOC",
++                 (ULong)verb, ((ULong)s99err << 16) | (ULong)s99info,
++                 rc, rc ? (Int)rc : 0, (UInt)s99err, det );
++}
++
 +/* SVC: VEX ends the block after it */
 +void VG_(zos_svc) ( ThreadId tid )
 +{
 +   VexGuestS390XState* g = G(tid);
 +   const UChar* svc = (const UChar*)g->guest_IA - 2;
 +   ULong r1_in = g->guest_r1;
++   UInt  snum  = (UInt)svc[1];
 +   vg_assert(svc[0] == 0x0A);
 +   native_insn( tid, svc, 2 );
 +   if (zos_event_cb) {
-+      HChar sdet[24];
-+      VG_(snprintf)(sdet, sizeof(sdet), "SVC #%u", (UInt)svc[1]);
-+      zos_event_cb( tid, ZOS_EV_ZOS, "SVC", (ULong)svc[1], r1_in,
-+                    (Long)g->guest_r15, 0, 0U, sdet );
++      if (snum == 99) {
++         zos_emit_svc99_event( tid, r1_in, (Long)g->guest_r15 );
++      } else {
++         HChar sdet[40];
++         const HChar* sn = NULL;
++         switch (snum) {
++            case 18:  sn = "BLDL/FIND"; break;
++            case 19:  sn = "OPEN";      break;
++            case 20:  sn = "CLOSE";     break;
++            case 21:  sn = "STOW";      break;
++            case 22:  sn = "OPENJ";     break;
++            case 23:  sn = "TCLOSE";    break;
++            case 24:  sn = "DEVTYPE";   break;
++            case 26:  sn = "LOCATE";    break;
++            case 27:  sn = "OBTAIN";    break;
++            case 29:  sn = "SCRATCH";   break;
++            case 30:  sn = "RENAME";    break;
++            case 35:  sn = "WTO";       break;
++            case 48:  sn = "DEQ";       break;
++            case 51:  sn = "SNAP";      break;
++            case 55:  sn = "EOV";       break;
++            case 56:  sn = "ENQ";       break;
++            case 64:  sn = "RDJFCB";    break;
++            case 114: sn = "EXCPVR";    break;
++            case 120: sn = "GETMAIN";   break;
++            default:  break;
++         }
++         if (sn) VG_(snprintf)(sdet, sizeof(sdet), "SVC #%u(%s)", snum, sn);
++         else    VG_(snprintf)(sdet, sizeof(sdet), "SVC #%u", snum);
++         zos_event_cb( tid, ZOS_EV_ZOS, "SVC", (ULong)snum, r1_in,
++                       (Long)g->guest_r15, 0, 0U, sdet );
++      }
 +   }
 +}
 +
@@ -9377,7 +9552,9 @@ index 0000000..376bf57
 +   UInt cc = native_insn( tid, insn, 4 );
 +   if (id == 4) {   /* S390_EXT_STFLE */
 +      UInt b2 = insn[2] >> 4, d2 = (insn[2] & 0xF) << 8 | insn[3];
-+      ULong* list = (ULong*)(d2 + (b2 ? (&g->guest_r0)[b2] : 0));
++      Addr list_a = (Addr)(d2 + (b2 ? (&g->guest_r0)[b2] : 0));
++      if (VG_(zos_in_amode31)(tid)) list_a &= 0x7FFFFFFFUL;
++      ULong* list = (ULong*)list_a;
 +      ULong n = (r0_before & 0xFF) + 1, i;
 +      if (n > (g->guest_r0 & 0xFF) + 1) n = (g->guest_r0 & 0xFF) + 1;
 +      for (i = 0; i < n; i++) list[i] &= i < 4 ? stfle_ok[i] : 0;
@@ -9590,20 +9767,21 @@ index 1362cd1..b7587eb 100644
  DEF0(track_stop_client_code,      ThreadId, ULong)
  
 diff --git a/coregrind/m_translate.c b/coregrind/m_translate.c
-index 4f1c287..ecd3890 100644
+index 4f1c287..b5146b8 100644
 --- a/coregrind/m_translate.c
 +++ b/coregrind/m_translate.c
-@@ -45,6 +45,9 @@
+@@ -45,6 +45,10 @@
  #include "pub_core_signals.h"    // VG_(synth_fault_{perms,mapping}
  #include "pub_core_stacks.h"     // VG_(unknown_SP_update*)()
  #include "pub_core_tooliface.h"  // VG_(tdict)
 +#if defined(VGP_s390x_zos)
++#include "pub_core_debuglog.h"   // VG_(debugLog_getLevel)
 +#include "pub_core_syswrap.h"    // VG_(zos_in_amode31)
 +#endif
  
  #include "pub_core_translate.h"
  #include "pub_core_transtab.h"
-@@ -407,6 +410,10 @@ IRSB* vg_SP_update_pass ( void*             closureV,
+@@ -407,6 +411,10 @@ IRSB* vg_SP_update_pass ( void*             closureV,
  
     clear_SP_aliases();
  
@@ -9614,7 +9792,7 @@ index 4f1c287..ecd3890 100644
     for (i = 0; i <  sb_in->stmts_used; i++) {
  
        st = sb_in->stmts[i];
-@@ -414,7 +421,24 @@ IRSB* vg_SP_update_pass ( void*             closureV,
+@@ -414,7 +422,24 @@ IRSB* vg_SP_update_pass ( void*             closureV,
        if (st->tag == Ist_IMark) {
           curr_IP_known = True;
           curr_IP       = st->Ist.IMark.addr;
@@ -9639,7 +9817,7 @@ index 4f1c287..ecd3890 100644
  
        /* t = Get(sp):   curr = t, delta = 0 */
        if (st->tag != Ist_WrTmp) goto case2;
-@@ -490,6 +514,28 @@ IRSB* vg_SP_update_pass ( void*             closureV,
+@@ -490,6 +515,28 @@ IRSB* vg_SP_update_pass ( void*             closureV,
              we found a useable alias, it must for an "exact" write of SP. */
           vg_assert(first_SP == first_Put);
           vg_assert(last_SP == last_Put);
@@ -9668,7 +9846,7 @@ index 4f1c287..ecd3890 100644
           switch (delta) {
              case    0:                      addStmtToIRSB(bb,st); continue;
              case    4: DO_DIE(  4,  tttmp); addStmtToIRSB(bb,st); continue;
-@@ -785,6 +831,14 @@ static Bool translations_allowable_from_seg ( NSegment const* seg, Addr addr )
+@@ -785,6 +832,14 @@ static Bool translations_allowable_from_seg ( NSegment const* seg, Addr addr )
     Bool allowR = True;
  #  else
     Bool allowR = False;
@@ -9683,7 +9861,7 @@ index 4f1c287..ecd3890 100644
  #  endif
     return seg != NULL
            && (seg->kind == SkAnonC || seg->kind == SkFileC || seg->kind == SkShmC)
-@@ -1682,7 +1736,11 @@ Bool VG_(translate) ( ThreadId tid,
+@@ -1682,7 +1737,11 @@ Bool VG_(translate) ( ThreadId tid,
        the guest and host ABIs. */
  
     LibVEX_default_VexAbiInfo( &vex_abiinfo );
@@ -9695,7 +9873,7 @@ index 4f1c287..ecd3890 100644
  
  #  if defined(VGP_amd64_linux)
     vex_abiinfo.guest_amd64_assume_fs_is_const = True;
-@@ -1754,6 +1812,10 @@ Bool VG_(translate) ( ThreadId tid,
+@@ -1754,6 +1813,10 @@ Bool VG_(translate) ( ThreadId tid,
     vex_abiinfo.guest__use_fallback_LLSC = True;
  #  endif
  
@@ -9706,7 +9884,7 @@ index 4f1c287..ecd3890 100644
     /* Set up closure args. */
     closure.tid    = tid;
     closure.nraddr = nraddr;
-@@ -1800,7 +1862,16 @@ Bool VG_(translate) ( ThreadId tid,
+@@ -1800,7 +1863,16 @@ Bool VG_(translate) ( ThreadId tid,
     vta.needs_self_check  = needs_self_check;
     vta.preamble_function = preamble_fn;
     vta.traceflags        = verbosity;

@@ -2536,6 +2536,20 @@ static void rw_print_sys_rec ( const SysRec* sy )
       return;
    }
    if (sy->kind == RW_EV_ZOS) {
+      if (VG_(strcmp)(sy->name, "DYNALLOC") == 0) {
+         if (sy->ret_val != 0 || sy->err_rsn != 0) {
+            const HChar* s99s = rw_zos_s99err_name(sy->err_rsn);
+            VG_(umsg)("  #%llu [seq=%llu store=%llu T%u %s] DYNALLOC %s rc=%lld s99err=0x%04x%s%s%s\n",
+                      sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag,
+                      sy->detail, sy->ret_val, sy->err_rsn & 0xFFFFU,
+                      s99s ? "(" : "", s99s ? s99s : "", s99s ? ")" : "");
+         } else {
+            VG_(umsg)("  #%llu [seq=%llu store=%llu T%u %s] DYNALLOC %s rc=0\n",
+                      sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag,
+                      sy->detail);
+         }
+         return;
+      }
       VG_(umsg)("  #%llu [seq=%llu store=%llu T%u %s] %s%s%s (arg0=0x%llx arg1=0x%llx)\n",
                 sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag,
                 sy->name, sy->detail[0] ? " " : "", sy->detail,
@@ -2602,6 +2616,96 @@ static void rw_print_sys_rec ( const SysRec* sy )
    VG_(umsg)("  #%llu [seq=%llu store=%llu T%u %s] %s%s\n",
              sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag,
              sy->name, extra);
+}
+
+static Bool rw_is_dsn_event ( const SysRec* sy )
+{
+   if (sy->kind != RW_EV_ZOS) return False;
+   if (VG_(strcmp)(sy->name, "DYNALLOC") == 0) return True;
+   if (VG_(strcmp)(sy->name, "SVC") == 0) {
+      switch ((UInt)sy->arg0) {
+         case 18: case 19: case 20: case 21: case 22: case 23:
+         case 24: case 26: case 27: case 29: case 30: case 55: case 64:
+            return True;
+         default: break;
+      }
+   }
+   return False;
+}
+
+static void rw_cmd_dsn ( ULong count )
+{
+   ULong lo, s;
+   UInt max_c = (count == 0) ? 24 : (count > 64 ? 64 : (UInt)count);
+   const SysRec* shown[64];
+   UInt n = 0;
+   Int k;
+   if (!sys_ring || g_sys_seq == 0) { VG_(umsg)("No MVS dataset events recorded.\n"); return; }
+   lo = (g_sys_seq > sys_cap) ? (g_sys_seq - sys_cap) : 0;
+   for (s = g_sys_seq; s > lo && n < max_c; s--) {
+      const SysRec* sy = &sys_ring[(s - 1) % sys_cap];
+      if (sy->exec_seq > cur_view_exec) continue;
+      if (!rw_is_dsn_event(sy)) continue;
+      shown[n++] = sy;
+   }
+   VG_(umsg)("Recent MVS dataset events (up to seq=%llu, %u shown):\n", cur_view_exec, n);
+   for (k = (Int)n - 1; k >= 0; k--) rw_print_sys_rec(shown[k]);
+}
+
+static void rw_cmd_rdsn ( const HChar* pat )
+{
+   ULong lo, s;
+   Bool want_err = (pat && (VG_(strcmp)(pat, "err") == 0 || VG_(strcmp)(pat, "error") == 0));
+   if (!sys_ring || g_sys_seq == 0) { VG_(umsg)("No MVS dataset events recorded.\n"); return; }
+   lo = (g_sys_seq > sys_cap) ? (g_sys_seq - sys_cap) : 0;
+   for (s = g_sys_seq; s > lo; s--) {
+      const SysRec* sy = &sys_ring[(s - 1) % sys_cap];
+      if (sy->exec_seq >= cur_view_exec) continue;
+      if (!rw_is_dsn_event(sy)) continue;
+      if (want_err) {
+         if (sy->ret_val == 0 && sy->err_rsn == 0) continue;
+      } else if (pat && pat[0]) {
+         if (!VG_(strstr)(sy->name, pat) && !VG_(strstr)(sy->detail, pat)) continue;
+      }
+      rw_goto_exec(sy->exec_seq);
+      VG_(umsg)("Rewound to MVS dataset event:\n");
+      rw_print_sys_rec(sy);
+      {
+         const ExecRec* er = get_exec(cur_view_exec);
+         if (er) { rw_print_loc(cur_view_exec, er); rw_print_source_lines(er->ip, 1); }
+      }
+      return;
+   }
+   VG_(umsg)("No earlier matching MVS dataset event before seq=%llu.\n", cur_view_exec);
+}
+
+static void rw_cmd_pdec ( Addr a, SizeT len )
+{
+   UChar raw[16];
+   HChar hex[64], pbuf[48], zbuf[48];
+   UInt i, hp = 0, bad_off = 0;
+   HChar bad_kind = 'D';
+   if (len == 0) len = 8;
+   if (len > 16) len = 16;
+   if (!a || !VG_(zos_readable)(a, len)) {
+      VG_(umsg)("pdec: unreadable address 0x%lx (%lluB)\n", a, (ULong)len);
+      return;
+   }
+   VG_(memcpy)(raw, (const void*)a, len);
+   for (i = 0; i < (UInt)len; i++)
+      hp += (UInt)VG_(snprintf)(hex + hp, sizeof(hex) - hp, "%s%02x", i ? " " : "", raw[i]);
+   if (rw_zos_decode_pdec(raw, (UInt)len, pbuf, sizeof(pbuf), &bad_off, &bad_kind)) {
+      VG_(umsg)("  0x%lx (%uB) [%s] -> COMP-3 Packed Decimal: %s (valid)\n",
+                a, (UInt)len, hex, pbuf);
+   } else {
+      VG_(umsg)("  0x%lx (%uB) [%s] -> INVALID COMP-3 at +%u (%s nibble 0x%02x -> S0C7 Data Exception!)\n",
+                a, (UInt)len, hex, bad_off,
+                bad_kind == 'S' ? "bad sign" : "bad digit", (UInt)raw[bad_off]);
+   }
+   if (rw_zos_decode_zoned(raw, (UInt)len, zbuf, sizeof(zbuf))) {
+      VG_(umsg)("  0x%lx (%uB) -> EBCDIC Zoned Decimal (DISPLAY): %s\n",
+                a, (UInt)len, zbuf);
+   }
 }
 
 static void rw_cmd_events ( ULong count, UInt filter_kind )
@@ -4127,7 +4231,9 @@ static Bool rw_exec_cmd ( const HChar* line )
                 "  syscalls [N]        recent native syscalls (args, ret, errno/errno2, path)\n"
                 "  locks [N]           recent pthread mutex/cond/rwlock/thread events\n"
                 "  signals [N]         recent delivered and fatal signals\n"
-                "  zos [N]             recent z/OS events (AMODE31/64, PC/SVC, file tags)\n"
+                "  zos [N]             recent z/OS events (AMODE31/64, PC/SVC, DYNALLOC)\n"
+                "  dsn [N] / rdsn [p]  MVS dataset DYNALLOC/OPEN/CLOSE timeline / reverse\n"
+                "  pdec <expr> [len]   decode IBM COMP-3 packed & EBCDIC zoned decimal (S0C7 check)\n"
                 "  rsys [pat|err]      rewind to prev matching or failing syscall\n"
                 "  rlock [addr|pat]    rewind to prev pthread lock/sync event\n"
                 "  rsig [pat]          rewind to prev delivered signal\n"
@@ -4239,6 +4345,26 @@ static Bool rw_exec_cmd ( const HChar* line )
    } else if (VG_(strcmp)(cmd, "zos") == 0) {
       ULong n = *p ? parse_val(p, NULL) : 24;
       rw_cmd_events(n, RW_EV_ZOS);
+   } else if (VG_(strcmp)(cmd, "dsn") == 0) {
+      ULong n = *p ? parse_val(p, NULL) : 24;
+      rw_cmd_dsn(n);
+   } else if (VG_(strcmp)(cmd, "rdsn") == 0) {
+      HChar pat[128];
+      UInt pi = 0;
+      while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && pi < sizeof(pat) - 1)
+         pat[pi++] = *p++;
+      pat[pi] = '\0';
+      rw_cmd_rdsn(pat);
+   } else if (VG_(strcmp)(cmd, "pdec") == 0) {
+      const HChar* q = NULL;
+      Bool ok = True;
+      SizeT ssz = 0;
+      Addr a = *p ? (Addr)parse_expr_checked(p, &q, &ok, &ssz) : last_watch_a;
+      if (!ok || !a) VG_(umsg)("pdec: invalid variable/address '%s'\n", p);
+      else {
+         SizeT len = (q && *skip_ws(q)) ? (SizeT)parse_val(q, NULL) : (ssz ? ssz : 8);
+         rw_cmd_pdec(a, len);
+      }
    } else if (VG_(strcmp)(cmd, "rsys") == 0 || VG_(strcmp)(cmd, "rlock") == 0
               || VG_(strcmp)(cmd, "rsig") == 0 || VG_(strcmp)(cmd, "rzos") == 0) {
       UInt fk = (VG_(strcmp)(cmd, "rsys") == 0) ? RW_EV_SYSCALL
@@ -5275,7 +5401,7 @@ static void rw_fini ( Int exitcode )
 static void rw_pre_clo_init ( void )
 {
    VG_(details_name)            ("Rewind");
-   VG_(details_version)         ("0.12");
+   VG_(details_version)         ("0.13");
    VG_(details_description)     ("a VEX time-travel & reverse-watchpoint debugger for z/OS");
    VG_(details_copyright_author)("Copyright (C) 2026 zopencommunity/valgrindport, GNU GPL'd.");
    VG_(details_bug_reports_to)  (VG_BUGS_TO);

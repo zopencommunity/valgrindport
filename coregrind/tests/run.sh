@@ -314,7 +314,7 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
     if [ -f "$here/rewind_v12_test.c" ]; then
       clang -m64 -g -fzos-le-char-mode=ascii -o rewind_v12_test "$here/rewind_v12_test.c" || exit 2
       rm -f rw_v12.*.rw rw_v12_off.out
-      "$BDIR/rewind-s390x-zos" --store-log=1024 --spill-dir=/tmp --compress=yes \
+      "$BDIR/rewind-s390x-zos" --store-log=1024 --spill-dir="${TMPDIR:-/tmp}" --compress=yes \
         --save="rw_v12.%p.rw" ./rewind_v12_test > rw_v12_run.out 2>&1
       V12_PPID=$(sed -n 's/.*v12 OK: parent=\([0-9]*\) sp=\([0-9]*\) fp=\([0-9]*\).*/\1/p' rw_v12_run.out | head -n 1)
       V12_FPID=$(sed -n 's/.*v12 OK: parent=\([0-9]*\) sp=\([0-9]*\) fp=\([0-9]*\).*/\3/p' rw_v12_run.out | head -n 1)
@@ -325,6 +325,19 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
       fi
       check "rewind: v0.12 disk-spilled unbounded stores + spawn/PRE_EXEC + CAA" \
         '[ -f rw_v12_off.out ] && grep -q "+spill" rw_v12_run.out && grep -q "0x777788889999aaaa" rw_v12_off.out && grep -q "0x123456789abcdef0" rw_v12_off.out && grep -q "v12_first.* = 0x0 (0)" rw_v12_off.out && grep -q "spawn.*bin/true" rw_v12_off.out && grep -q "waitpid" rw_v12_off.out && grep -q "CAA Storage" rw_v12_off.out && grep -q "Switched to child trace.*preexec.rw" rw_v12_off.out && grep -q "0x5555aaaa5555aaaa" rw_v12_off.out && grep -q "PRE_EXEC.*bin/true" rw_v12_off.out'
+    fi
+    # Rewind v0.13: MVS Dataset DYNALLOC/SVC + IBM COMP-3 packed decimal / S0C7 rewind + Zoned Decimal
+    if [ -f "$here/rewind_v13_test.c" ]; then
+      clang -m64 -g -fzos-le-char-mode=ascii -o rewind_v13_test "$here/rewind_v13_test.c" || exit 2
+      rm -f rw_v13.rw
+      "$BDIR/rewind-s390x-zos" --fast=yes --save=rw_v13.rw \
+        --commands="dsn 40; pdec g_comp3; pdec g_zoned; rw g_comp3; rw g_comp3; rw g_comp3; rw g_comp3; pdec g_comp3; q" \
+        ./rewind_v13_test > rw_v13_live.out 2>&1
+      "$RW_VIEW" -q rw_v13.rw \
+        -c "dsn 40; pdec g_comp3; pdec g_zoned; rw g_comp3; rw g_comp3; rw g_comp3; rw g_comp3; pdec g_comp3; q" \
+        > rw_v13_off.out 2>&1
+      check "rewind: v0.13 MVS dataset DYNALLOC + COMP-3/S0C7 & zoned decimal" \
+        'grep -q "v13 OK:" rw_v13_live.out && grep -q "INVALID COMP-3.*S0C7" rw_v13_live.out && grep -q "COMP-3 Packed Decimal: +123456" rw_v13_live.out && grep -q "EBCDIC Zoned Decimal.*-1234" rw_v13_live.out && grep -q "DYNALLOC" rw_v13_off.out && grep -q "RWV13" rw_v13_off.out && grep -q "INVALID COMP-3.*S0C7" rw_v13_off.out && grep -q "COMP-3 Packed Decimal: +123456" rw_v13_off.out'
     fi
   fi
 fi
@@ -344,4 +357,18 @@ EOF
   clang -m64 -g -fzos-le-char-mode=ascii -o dlsym_miss dlsym_miss.c || exit 2
   "$BDIR/none-s390x-zos" ./dlsym_miss > dlsym_miss.out 2>&1
   check "dlsym: miss (CEE3594I root unwind)" 'grep -q "dlsym=0" dlsym_miss.out && grep -q "CEE3594I" dlsym_miss.out'
+fi
+# Real zopen / IBM runtimes under Memcheck (skipped if not installed)
+if command -v openssl >/dev/null 2>&1; then
+  "$MC" "$(command -v openssl)" sha256 /etc/profile > mc_openssl.out 2>&1
+  check "memcheck: openssl sha256 clean" 'grep -q "SHA2-256(/etc/profile)=" mc_openssl.out && grep -q "ERROR SUMMARY: 0 errors" mc_openssl.out'
+fi
+if command -v sqlite3 >/dev/null 2>&1; then
+  "$MC" "$(command -v sqlite3)" :memory: "create table t(x int); insert into t values(42); select * from t;" > mc_sqlite3.out 2>&1
+  check "memcheck: sqlite3 in-memory SQL clean" 'grep -q "^42$" mc_sqlite3.out && grep -q "ERROR SUMMARY: 0 errors" mc_sqlite3.out'
+fi
+PY3_BIN=$(command -v python3 2>/dev/null || ls /usr/lpp/IBM/cyp/*/pyz/bin/python3 2>/dev/null | tail -n 1)
+if [ -n "$PY3_BIN" ] && [ -x "$PY3_BIN" ]; then
+  "$MC" "$PY3_BIN" -c "import os; os.listdir('/tmp'); print(sum(range(100)))" > mc_python3.out 2>&1
+  check "memcheck: python3 + BPX4RDD (os.listdir) clean" 'grep -q "^4950$" mc_python3.out && grep -q "ERROR SUMMARY: 0 errors" mc_python3.out'
 fi

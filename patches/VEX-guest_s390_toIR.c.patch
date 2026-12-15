@@ -1,5 +1,5 @@
 diff --git a/VEX/priv/guest_s390_toIR.c b/VEX/priv/guest_s390_toIR.c
-index 8ad8358..abf562e 100644
+index 8ad8358..bb7bdb4 100644
 --- a/VEX/priv/guest_s390_toIR.c
 +++ b/VEX/priv/guest_s390_toIR.c
 @@ -49,6 +49,7 @@
@@ -124,7 +124,52 @@ index 8ad8358..abf562e 100644
  
     irgen(r1, op2addr);
  }
-@@ -3043,6 +3055,46 @@ s390_format_SSa(void (*irgen)(UChar, IRTemp, IRTemp), ULong ovl)
+@@ -2972,8 +2984,8 @@ s390_format_S(void (*irgen)(IRTemp op2addr), ULong ovl)
+    UShort d2      = S_d2(ovl);
+    IRTemp op2addr = newTemp(Ity_I64);
+ 
+-   assign(op2addr, binop(Iop_Add64, mkU64(d2), b2 != 0 ? get_gpr_dw0(b2) :
+-          mkU64(0)));
++   assign(op2addr, s390_amode_addr(binop(Iop_Add64, mkU64(d2), b2 != 0 ? get_gpr_dw0(b2) :
++          mkU64(0))));
+ 
+    irgen(op2addr);
+ }
+@@ -2986,8 +2998,8 @@ s390_format_SI(void (*irgen)(UChar i2, IRTemp op1addr), ULong ovl)
+    UShort d1      = ovl & 0xfff;
+    IRTemp op1addr = newTemp(Ity_I64);
+ 
+-   assign(op1addr, binop(Iop_Add64, mkU64(d1), b1 != 0 ? get_gpr_dw0(b1) :
+-          mkU64(0)));
++   assign(op1addr, s390_amode_addr(binop(Iop_Add64, mkU64(d1), b1 != 0 ? get_gpr_dw0(b1) :
++          mkU64(0))));
+ 
+    irgen(i2, op1addr);
+ }
+@@ -3003,8 +3015,8 @@ s390_format_SIY(void (*irgen)(UChar i2, IRTemp op1addr), ULong ovl)
+    IRTemp d1      = newTemp(Ity_I64);
+ 
+    assign(d1, mkU64(((ULong)(Long)(Char)dh1 << 12) | ((ULong)dl1)));
+-   assign(op1addr, binop(Iop_Add64, mkexpr(d1), b1 != 0 ? get_gpr_dw0(b1) :
+-          mkU64(0)));
++   assign(op1addr, s390_amode_addr(binop(Iop_Add64, mkexpr(d1), b1 != 0 ? get_gpr_dw0(b1) :
++          mkU64(0))));
+ 
+    irgen(i2, op1addr);
+ }
+@@ -3035,14 +3047,54 @@ s390_format_SSa(void (*irgen)(UChar, IRTemp, IRTemp), ULong ovl)
+    IRTemp op1addr = newTemp(Ity_I64);
+    IRTemp op2addr = newTemp(Ity_I64);
+ 
+-   assign(op1addr, binop(Iop_Add64, mkU64(d1), b1 != 0 ? get_gpr_dw0(b1) :
+-          mkU64(0)));
+-   assign(op2addr, binop(Iop_Add64, mkU64(d2), b2 != 0 ? get_gpr_dw0(b2) :
+-          mkU64(0)));
++   assign(op1addr, s390_amode_addr(binop(Iop_Add64, mkU64(d1), b1 != 0 ? get_gpr_dw0(b1) :
++          mkU64(0))));
++   assign(op2addr, s390_amode_addr(binop(Iop_Add64, mkU64(d2), b2 != 0 ? get_gpr_dw0(b2) :
++          mkU64(0))));
+ 
     irgen(l, op1addr, op2addr);
  }
  
@@ -171,6 +216,32 @@ index 8ad8358..abf562e 100644
  static void
  s390_format_SSE(void (*irgen)(IRTemp, IRTemp), ULong ovl)
  {
+@@ -3053,10 +3105,10 @@ s390_format_SSE(void (*irgen)(IRTemp, IRTemp), ULong ovl)
+    IRTemp op1addr = newTemp(Ity_I64);
+    IRTemp op2addr = newTemp(Ity_I64);
+ 
+-   assign(op1addr, binop(Iop_Add64, mkU64(d1), b1 != 0 ? get_gpr_dw0(b1) :
+-          mkU64(0)));
+-   assign(op2addr, binop(Iop_Add64, mkU64(d2), b2 != 0 ? get_gpr_dw0(b2) :
+-          mkU64(0)));
++   assign(op1addr, s390_amode_addr(binop(Iop_Add64, mkU64(d1), b1 != 0 ? get_gpr_dw0(b1) :
++          mkU64(0))));
++   assign(op2addr, s390_amode_addr(binop(Iop_Add64, mkU64(d2), b2 != 0 ? get_gpr_dw0(b2) :
++          mkU64(0))));
+ 
+    irgen(op1addr, op2addr);
+ }
+@@ -3069,8 +3121,8 @@ s390_format_SIL(void (*irgen)(UShort i2, IRTemp op1addr), ULong ovl)
+    UShort i2      = (ovl >> 16) & 0xffff;
+    IRTemp op1addr = newTemp(Ity_I64);
+ 
+-   assign(op1addr, binop(Iop_Add64, mkU64(d1), b1 != 0 ? get_gpr_dw0(b1) :
+-          mkU64(0)));
++   assign(op1addr, s390_amode_addr(binop(Iop_Add64, mkU64(d1), b1 != 0 ? get_gpr_dw0(b1) :
++          mkU64(0))));
+ 
+    irgen(i2, op1addr);
+ }
 @@ -4674,20 +4726,29 @@ s390_irgen_NILL(UChar r1, UShort i2)
     put_gpr_hw3(r1, mkexpr(result));
  }

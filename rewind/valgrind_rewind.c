@@ -2064,6 +2064,19 @@ static void print_sys_rec ( const Trace* t, const RwFileSys* sy )
       return;
    }
    if (sy->kind == RW_EV_ZOS) {
+      if (strcmp(nm, "DYNALLOC") == 0) {
+         if (sy->ret_val != 0 || sy->err_rsn != 0) {
+            const char* s99s = rw_zos_s99err_name(sy->err_rsn);
+            printf("  #%" PRIu64 " [seq=%" PRIu64 " store=%" PRIu64 " T%u %s] DYNALLOC %s rc=%" PRId64 " s99err=0x%04x%s%s%s\n",
+                   sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag,
+                   det, sy->ret_val, sy->err_rsn & 0xFFFFU,
+                   s99s ? "(" : "", s99s ? s99s : "", s99s ? ")" : "");
+         } else {
+            printf("  #%" PRIu64 " [seq=%" PRIu64 " store=%" PRIu64 " T%u %s] DYNALLOC %s rc=0\n",
+                   sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag, det);
+         }
+         return;
+      }
       printf("  #%" PRIu64 " [seq=%" PRIu64 " store=%" PRIu64 " T%u %s] %s%s%s (arg0=0x%" PRIx64 " arg1=0x%" PRIx64 ")\n",
              sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag,
              nm, det[0] ? " " : "", det, sy->arg0, sy->arg1);
@@ -2129,6 +2142,96 @@ static void print_sys_rec ( const Trace* t, const RwFileSys* sy )
    }
    printf("  #%" PRIu64 " [seq=%" PRIu64 " store=%" PRIu64 " T%u %s] %s%s\n",
           sy->sys_seq, sy->exec_seq, sy->store_seq, sy->tid, tag, nm, extra);
+}
+
+static bool is_dsn_event ( const Trace* t, const RwFileSys* sy )
+{
+   const char* nm;
+   if (sy->kind != RW_EV_ZOS || !sy->name_str) return false;
+   nm = tstr(t, sy->name_str);
+   if (strcmp(nm, "DYNALLOC") == 0) return true;
+   if (strcmp(nm, "SVC") == 0) {
+      switch ((uint32_t)sy->arg0) {
+         case 18: case 19: case 20: case 21: case 22: case 23:
+         case 24: case 26: case 27: case 29: case 30: case 55: case 64:
+            return true;
+         default: break;
+      }
+   }
+   return false;
+}
+
+static void cmd_dsn ( const Trace* t, uint64_t count )
+{
+   uint32_t max_c = (count == 0) ? 24 : (count > 64 ? 64 : (uint32_t)count);
+   const RwFileSys* shown[64];
+   uint32_t n = 0;
+   int64_t i;
+   if (!t->hdr.n_sys) { printf("No MVS dataset events recorded.\n"); return; }
+   for (i = (int64_t)t->hdr.n_sys - 1; i >= 0 && n < max_c; i--) {
+      if (t->syss[i].exec_seq > t->cur_view_exec) continue;
+      if (!is_dsn_event(t, &t->syss[i])) continue;
+      shown[n++] = &t->syss[i];
+   }
+   printf("Recent MVS dataset events (up to seq=%" PRIu64 ", %u shown):\n", t->cur_view_exec, n);
+   for (i = (int64_t)n - 1; i >= 0; i--) print_sys_rec(t, shown[i]);
+}
+
+static void cmd_rdsn ( Trace* t, const char* pat )
+{
+   int64_t i;
+   bool want_err = (pat && (strcmp(pat, "err") == 0 || strcmp(pat, "error") == 0));
+   if (!t->hdr.n_sys) { printf("No MVS dataset events recorded.\n"); return; }
+   for (i = (int64_t)t->hdr.n_sys - 1; i >= 0; i--) {
+      const RwFileSys* sy = &t->syss[i];
+      const char* nm = sy->name_str ? tstr(t, sy->name_str) : "";
+      const char* dt = sy->detail_str ? tstr(t, sy->detail_str) : "";
+      if (sy->exec_seq >= t->cur_view_exec) continue;
+      if (!is_dsn_event(t, sy)) continue;
+      if (want_err) {
+         if (sy->ret_val == 0 && sy->err_rsn == 0) continue;
+      } else if (pat && pat[0]) {
+         if (!strstr(nm, pat) && !strstr(dt, pat)) continue;
+      }
+      goto_exec(t, sy->exec_seq);
+      printf("Rewound to MVS dataset event:\n");
+      print_sys_rec(t, sy);
+      {
+         const RwFileExec* er = get_exec(t, t->cur_view_exec);
+         if (er) { print_loc(t, er); print_source_lines(t, er->ip, 1); }
+      }
+      return;
+   }
+   printf("No earlier matching MVS dataset event before seq=%" PRIu64 ".\n", t->cur_view_exec);
+}
+
+static void cmd_pdec ( Trace* t, uint64_t addr, uint64_t len )
+{
+   uint8_t raw[16];
+   char hex[64], pbuf[48], zbuf[48];
+   uint32_t i, hp = 0, bad_off = 0;
+   char bad_kind = 'D';
+   if (len == 0) len = 8;
+   if (len > 16) len = 16;
+   for (i = 0; i < (uint32_t)len; i++) {
+      if (!vmem_read_byte(t, addr + i, &raw[i])) {
+         printf("pdec: address 0x%" PRIx64 " (+%u) not in trace memory snapshot\n", addr, i);
+         return;
+      }
+      hp += (uint32_t)snprintf(hex + hp, sizeof(hex) - hp, "%s%02x", i ? " " : "", raw[i]);
+   }
+   if (rw_zos_decode_pdec(raw, (unsigned int)len, pbuf, sizeof(pbuf), &bad_off, &bad_kind)) {
+      printf("  0x%" PRIx64 " (%uB) [%s] -> COMP-3 Packed Decimal: %s (valid)\n",
+             addr, (uint32_t)len, hex, pbuf);
+   } else {
+      printf("  0x%" PRIx64 " (%uB) [%s] -> INVALID COMP-3 at +%u (%s nibble 0x%02x -> S0C7 Data Exception!)\n",
+             addr, (uint32_t)len, hex, bad_off,
+             bad_kind == 'S' ? "bad sign" : "bad digit", (uint32_t)raw[bad_off]);
+   }
+   if (rw_zos_decode_zoned(raw, (unsigned int)len, zbuf, sizeof(zbuf))) {
+      printf("  0x%" PRIx64 " (%uB) -> EBCDIC Zoned Decimal (DISPLAY): %s\n",
+             addr, (uint32_t)len, zbuf);
+   }
 }
 
 static void cmd_events ( const Trace* t, uint64_t count, uint32_t filter_kind )
@@ -2310,9 +2413,9 @@ static void cmd_ceedump ( Trace* t, const char* path )
    for (i = 0; i < 16; i += 2) {
       uint64_t v0 = get_active_gpr(t, i);
       uint64_t v1 = get_active_gpr(t, i + 1);
-      printf("    GPR%-2u.... %08" PRIx64 "_%08" PRIx64 "   GPR%-2u.... %08" PRIx64 "_%08" PRIx64 "\n",
-             i, (v0 >> 32) & 0xFFFFFFFFULL, v0 & 0xFFFFFFFFULL,
-             i + 1, (v1 >> 32) & 0xFFFFFFFFULL, v1 & 0xFFFFFFFFULL);
+      printf("    GPR%-2u.... %08x_%08x   GPR%-2u.... %08x_%08x\n",
+             i, (uint32_t)(v0 >> 32), (uint32_t)v0,
+             i + 1, (uint32_t)(v1 >> 32), (uint32_t)v1);
    }
 
    printf("\nStorage around active registers (rewound memory state):\n");
@@ -3120,6 +3223,8 @@ static bool exec_cmd ( Trace* t, const char* line )
              "  rsys|rlock|rsig [p] rewind to prev syscall (or 'err') / lock / signal\n"
              "  events/syscalls/locks/signals/zos [N]  unified & filtered event timeline\n"
              "  rsys/rlock/rsig/rzos [pat|err]         reverse to prev matching event\n"
+             "  dsn [N] / rdsn [pat|err]               MVS dataset DYNALLOC/OPEN/CLOSE timeline\n"
+             "  pdec <expr> [len]                      IBM COMP-3 packed & EBCDIC zoned decimal\n"
              "  abend                                  z/OS S0Cx/CEE32xx analysis & blame\n"
              "  ceedump [file]                         export LE CEEDUMP at rewound state\n"
              "  dsa / ipcs / caa                       DSA chain / IPCS map / LE CAA ($r12)\n"
@@ -3379,6 +3484,24 @@ static bool exec_cmd ( Trace* t, const char* line )
       cmd_events(t, *p ? parse_val(t, p, NULL, NULL) : 24, RW_EV_SIGNAL);
    } else if (strcmp(cmd, "zos") == 0) {
       cmd_events(t, *p ? parse_val(t, p, NULL, NULL) : 24, RW_EV_ZOS);
+   } else if (strcmp(cmd, "dsn") == 0) {
+      cmd_dsn(t, *p ? parse_val(t, p, NULL, NULL) : 24);
+   } else if (strcmp(cmd, "rdsn") == 0) {
+      char pat[128]; size_t pi = 0;
+      while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && pi < sizeof(pat) - 1)
+         pat[pi++] = *p++;
+      pat[pi] = '\0';
+      cmd_rdsn(t, pat);
+   } else if (strcmp(cmd, "pdec") == 0) {
+      const char* q = NULL;
+      bool ok = true;
+      uint64_t ssz = 0;
+      uint64_t a = *p ? parse_expr(t, p, &q, &ok, &ssz) : t->last_watch_a;
+      if (!ok || !a) printf("pdec: invalid variable/address '%s'\n", p);
+      else {
+         uint64_t len = (q && *skip_ws(q)) ? parse_val(t, q, NULL, NULL) : (ssz ? ssz : 8);
+         cmd_pdec(t, a, len);
+      }
    } else if (strcmp(cmd, "rsys") == 0 || strcmp(cmd, "rlock") == 0
               || strcmp(cmd, "rsig") == 0 || strcmp(cmd, "rzos") == 0) {
       uint32_t fk = (strcmp(cmd, "rsys") == 0) ? RW_EV_SYSCALL

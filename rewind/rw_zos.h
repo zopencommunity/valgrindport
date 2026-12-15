@@ -168,4 +168,168 @@ static inline void rw_zos_abend_info(unsigned int fatalsig,
    if (desc_out)  *desc_out  = ds;
 }
 
+/* IBM z/OS MVS SVC number -> service name. */
+static inline const char* rw_zos_svc_name(unsigned int svc)
+{
+   switch (svc) {
+      case 1:   return "WAIT";
+      case 2:   return "POST";
+      case 3:   return "EXIT";
+      case 4:   return "GETMAIN";
+      case 5:   return "FREEMAIN";
+      case 6:   return "LINK";
+      case 7:   return "XCTL";
+      case 8:   return "LOAD";
+      case 9:   return "DELETE";
+      case 10:  return "REGMAIN";
+      case 11:  return "TIME";
+      case 13:  return "ABEND";
+      case 18:  return "BLDL/FIND";
+      case 19:  return "OPEN";
+      case 20:  return "CLOSE";
+      case 21:  return "STOW";
+      case 22:  return "OPENJ";
+      case 23:  return "TCLOSE";
+      case 24:  return "DEVTYPE";
+      case 26:  return "CATALOG/LOCATE";
+      case 27:  return "OBTAIN";
+      case 29:  return "SCRATCH";
+      case 30:  return "RENAME";
+      case 32:  return "ALLOC";
+      case 35:  return "WTO/WTOR";
+      case 42:  return "ATTACH";
+      case 47:  return "STIMER";
+      case 48:  return "DEQ";
+      case 51:  return "SNAP/SDUMP";
+      case 55:  return "EOV";
+      case 56:  return "ENQ";
+      case 60:  return "ESTAE";
+      case 62:  return "DETACH";
+      case 64:  return "RDJFCB";
+      case 99:  return "DYNALLOC";
+      case 109: return "ESR";
+      case 114: return "EXCPVR";
+      case 120: return "GETMAIN/FREEMAIN";
+      case 131: return "RACROUTE";
+      default:  return (const char*)0;
+   }
+}
+
+/* IBM z/OS SVC 99 (DYNALLOC) S99ERROR code -> description. */
+static inline const char* rw_zos_s99err_name(unsigned int s99err)
+{
+   switch (s99err & 0xFFFFU) {
+      case 0x020C: return "Dataset in use (exclusive)";
+      case 0x0210: return "Dataset unavailable (held by another job)";
+      case 0x0214: return "Unit not available";
+      case 0x0218: return "Volume not mounted";
+      case 0x021C: return "Incorrect unit name";
+      case 0x0220: return "Volume not available";
+      case 0x035C: return "Invalid DYNALLOC text unit parameter";
+      case 0x0410: return "DDNAME unavailable";
+      case 0x0420: return "DDNAME associated with open dataset";
+      case 0x0438: return "DDNAME not found";
+      case 0x0440: return "Dataset not currently allocated (INFO)";
+      case 0x1708: return "Dataset not found (LOCATE error)";
+      case 0x170C: return "Catalog/index error";
+      case 0x1710: return "Dataset not cataloged";
+      case 0x4704: return "Duplicate dataset name on volume (DISP=NEW)";
+      case 0x4714: return "No space available on volume (DADSM)";
+      case 0x9700: return "SMS severe error";
+      case 0x9704: return "SMS system error";
+      case 0x970C: return "SMS/RACF authorization or storage class error";
+      default:     return (const char*)0;
+   }
+}
+
+/* Decode IBM Packed Decimal (COMP-3 / BCD) bytes[0..len-1] (1..16 bytes).
+   Writes formatted value (e.g. "+123456" or "-995") into out[0..cap-1].
+   Returns 1 if valid COMP-3, or 0 if invalid (would cause S0C7 Data Exception),
+   setting *bad_off to the offending byte offset and *bad_kind to 'D' (digit)
+   or 'S' (sign). */
+static inline int rw_zos_decode_pdec(const unsigned char* bytes, unsigned int len,
+                                     char* out, unsigned int cap,
+                                     unsigned int* bad_off, char* bad_kind)
+{
+   unsigned int i, oi = 0;
+   unsigned char last, sign;
+   int neg = 0, started = 0;
+   if (!bytes || len == 0 || len > 16 || cap < 4) return 0;
+   for (i = 0; i < len - 1; i++) {
+      unsigned char hi = (bytes[i] >> 4) & 0x0FU;
+      unsigned char lo = bytes[i] & 0x0FU;
+      if (hi > 9 || lo > 9) {
+         if (bad_off)  *bad_off  = i;
+         if (bad_kind) *bad_kind = 'D';
+         return 0;
+      }
+   }
+   last = bytes[len - 1];
+   if (((last >> 4) & 0x0FU) > 9) {
+      if (bad_off)  *bad_off  = len - 1;
+      if (bad_kind) *bad_kind = 'D';
+      return 0;
+   }
+   sign = last & 0x0FU;
+   if (sign == 0x0DU || sign == 0x0BU) {
+      neg = 1;
+   } else if (sign == 0x0CU || sign == 0x0AU || sign == 0x0EU || sign == 0x0FU) {
+      neg = 0;
+   } else {
+      if (bad_off)  *bad_off  = len - 1;
+      if (bad_kind) *bad_kind = 'S';
+      return 0;
+   }
+   out[oi++] = neg ? '-' : '+';
+   for (i = 0; i < len; i++) {
+      unsigned char hi = (bytes[i] >> 4) & 0x0FU;
+      unsigned char lo = bytes[i] & 0x0FU;
+      if (hi != 0 || started) {
+         if (oi + 1 < cap) out[oi++] = (char)('0' + hi);
+         started = 1;
+      }
+      if (i + 1 < len) {
+         if (lo != 0 || started) {
+            if (oi + 1 < cap) out[oi++] = (char)('0' + lo);
+            started = 1;
+         }
+      }
+   }
+   if (!started && oi + 1 < cap) out[oi++] = '0';
+   out[oi] = '\0';
+   return 1;
+}
+
+/* Decode IBM EBCDIC Zoned Decimal (COBOL DISPLAY PIC S9(n)) bytes[0..len-1].
+   Returns 1 if valid zoned decimal, 0 otherwise. */
+static inline int rw_zos_decode_zoned(const unsigned char* bytes, unsigned int len,
+                                      char* out, unsigned int cap)
+{
+   unsigned int i, oi = 0;
+   unsigned char lz, ld;
+   int neg = 0, started = 0;
+   if (!bytes || len == 0 || len > 31 || cap < 4) return 0;
+   for (i = 0; i < len - 1; i++) {
+      if (((bytes[i] >> 4) & 0x0FU) != 0x0FU || (bytes[i] & 0x0FU) > 9)
+         return 0;
+   }
+   lz = (bytes[len - 1] >> 4) & 0x0FU;
+   ld = bytes[len - 1] & 0x0FU;
+   if (ld > 9) return 0;
+   if (lz == 0x0DU || lz == 0x0BU) neg = 1;
+   else if (lz == 0x0CU || lz == 0x0FU || lz == 0x0AU || lz == 0x0EU) neg = 0;
+   else return 0;
+   out[oi++] = neg ? '-' : '+';
+   for (i = 0; i < len; i++) {
+      unsigned char d = bytes[i] & 0x0FU;
+      if (d != 0 || started) {
+         if (oi + 1 < cap) out[oi++] = (char)('0' + d);
+         started = 1;
+      }
+   }
+   if (!started && oi + 1 < cap) out[oi++] = '0';
+   out[oi] = '\0';
+   return 1;
+}
+
 #endif /* RW_ZOS_H */

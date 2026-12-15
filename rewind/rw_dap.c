@@ -595,7 +595,8 @@ int rw_run_dap ( const char* initial_trace_path )
          char path[512] = "";
          if (args) {
             if (!json_get_str(args, "trace", path, sizeof(path)))
-               (void)json_get_str(args, "program", path, sizeof(path));
+               if (!json_get_str(args, "dump", path, sizeof(path)))
+                  (void)json_get_str(args, "program", path, sizeof(path));
          }
          if (path[0]) {
             if (ds.loaded) rw_trace_free(&ds.t);
@@ -603,7 +604,7 @@ int rw_run_dap ( const char* initial_trace_path )
          }
          if (!ds.loaded) {
             dap_send_response((int)rseq, cmd, false, NULL,
-               "Failed to load .rw trace (set 'trace' or 'program' in launch.json)");
+               "Failed to load .rw trace or CEEDUMP/IPCS dump (set 'trace' or 'dump' in launch.json)");
          } else {
             dap_send_response((int)rseq, cmd, true, NULL, NULL);
          }
@@ -1028,6 +1029,8 @@ int rw_run_dap ( const char* initial_trace_path )
             } else {
                char* out;
                char cmdbuf[300];
+               uint64_t prev_seq = ds.t.cur_view_exec;
+               uint64_t prev_store = ds.t.mem_store_seq;
                if (is_cexpr || expr[0] == '$' || expr[0] == '&' || expr[0] == '*')
                   snprintf(cmdbuf, sizeof(cmdbuf), "p %s", expr);
                else
@@ -1037,6 +1040,11 @@ int rw_run_dap ( const char* initial_trace_path )
                jb_str(&body, out ? out : "");
                jb_raw(&body, ",\"variablesReference\":0}");
                free(out);
+               dap_send_response((int)rseq, cmd, true, body.buf, NULL);
+               if (ds.t.cur_view_exec != prev_seq || ds.t.mem_store_seq != prev_store)
+                  dap_emit_stopped(&ds, "step");
+               jb_free(&body);
+               continue;
             }
             dap_send_response((int)rseq, cmd, true, body.buf, NULL);
          } else {

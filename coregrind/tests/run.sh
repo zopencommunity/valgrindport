@@ -334,10 +334,19 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
         --commands="dsn 40; pdec g_comp3; pdec g_zoned; rw g_comp3; rw g_comp3; rw g_comp3; rw g_comp3; pdec g_comp3; q" \
         ./rewind_v13_test > rw_v13_live.out 2>&1
       "$RW_VIEW" -q rw_v13.rw \
-        -c "dsn 40; pdec g_comp3; pdec g_zoned; rw g_comp3; rw g_comp3; rw g_comp3; rw g_comp3; pdec g_comp3; q" \
+        -c "dsn 40; rdsn 1708; pdec g_comp3; pdec g_zoned; rw g_comp3; rw g_comp3; rw g_comp3; rw g_comp3; pdec g_comp3; q" \
         > rw_v13_off.out 2>&1
-      check "rewind: v0.13 MVS dataset DYNALLOC + COMP-3/S0C7 & zoned decimal" \
-        'grep -q "v13 OK:" rw_v13_live.out && grep -q "INVALID COMP-3.*S0C7" rw_v13_live.out && grep -q "COMP-3 Packed Decimal: +123456" rw_v13_live.out && grep -q "EBCDIC Zoned Decimal.*-1234" rw_v13_live.out && grep -q "DYNALLOC" rw_v13_off.out && grep -q "RWV13" rw_v13_off.out && grep -q "INVALID COMP-3.*S0C7" rw_v13_off.out && grep -q "COMP-3 Packed Decimal: +123456" rw_v13_off.out'
+      check "rewind: v0.13 MVS dataset DYNALLOC + rdsn 1708 + COMP-3/S0C7" \
+        'grep -q "v13 OK:" rw_v13_live.out && grep -q "INVALID COMP-3.*S0C7" rw_v13_live.out && grep -q "COMP-3 Packed Decimal: +123456" rw_v13_live.out && grep -q "EBCDIC Zoned Decimal.*-1234" rw_v13_live.out && grep -q "DYNALLOC" rw_v13_off.out && grep -q "s99err=0x1708" rw_v13_off.out && grep -q "INVALID COMP-3.*S0C7" rw_v13_off.out && grep -q "COMP-3 Packed Decimal: +123456" rw_v13_off.out'
+    fi
+    # Rewind v0.14: real hardware AP S0C7 Data Exception Auto-S0C7 blame (live + offline)
+    if [ -f "$here/rewind_v14_test.c" ]; then
+      clang -m64 -g -fzos-le-char-mode=ascii -o rewind_v14_test "$here/rewind_v14_test.c" || exit 2
+      rm -f rw_v14.rw
+      "$BDIR/rewind-s390x-zos" --save=rw_v14.rw ./rewind_v14_test > rw_v14_live.out 2>&1
+      "$RW_VIEW" rw_v14.rw -c "abend; q" > rw_v14_off.out 2>&1
+      check "rewind: v0.14 hardware AP S0C7 Auto-S0C7 blame (live + offline)" \
+        'grep -q "v14 before S0C7: acc=0001250c" rw_v14_live.out && grep -q "Auto-S0C7: faulting decimal insn AP" rw_v14_live.out && grep -q "clobber_packed_field" rw_v14_live.out && grep -q "Auto-S0C7: faulting decimal insn AP" rw_v14_off.out && grep -q "clobber_packed_field" rw_v14_off.out'
     fi
   fi
 fi

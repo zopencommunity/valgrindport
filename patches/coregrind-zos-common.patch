@@ -6508,10 +6508,10 @@ index 0000000..54fdf70
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..006fdaf
+index 0000000..d966332
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,3224 @@
+@@ -0,0 +1,3247 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -9653,6 +9653,7 @@ index 0000000..006fdaf
 +{
 +   VexGuestS390XState* g = G(tid);
 +   const UChar* svc = (const UChar*)g->guest_IA - 2;
++   ULong r0_in = g->guest_r0;
 +   ULong r1_in = g->guest_r1;
 +   UInt  snum  = (UInt)svc[1];
 +   vg_assert(svc[0] == 0x0A);
@@ -9661,8 +9662,10 @@ index 0000000..006fdaf
 +      if (snum == 99) {
 +         zos_emit_svc99_event( tid, r1_in, (Long)g->guest_r15 );
 +      } else {
-+         HChar sdet[40];
++         HChar sdet[64];
++         HChar mem[12];
 +         const HChar* sn = NULL;
++         mem[0] = '\0';
 +         switch (snum) {
 +            case 18:  sn = "BLDL/FIND"; break;
 +            case 19:  sn = "OPEN";      break;
@@ -9685,8 +9688,28 @@ index 0000000..006fdaf
 +            case 120: sn = "GETMAIN";   break;
 +            default:  break;
 +         }
-+         if (sn) VG_(snprintf)(sdet, sizeof(sdet), "SVC #%u(%s)", snum, sn);
-+         else    VG_(snprintf)(sdet, sizeof(sdet), "SVC #%u", snum);
++         if (snum == 18 || snum == 21) {
++            Addr p = (Addr)(r0_in & 0x7FFFFFFFUL);
++            if (p >= 0x1000UL && VG_(zos_readable)(p, 12)) {
++               Addr mptr = p;
++               if (snum == 18) {
++                  /* BLDL list starts with halfwords FF (count>=1) and LL (>=12),
++                     followed by 8-byte EBCDIC member name at +4; FIND passes
++                     8-byte EBCDIC member name directly in R0. */
++                  UShort ff = *(const UShort*)p;
++                  UShort ll = *(const UShort*)(p + 2);
++                  if (ff >= 1 && ff <= 1024 && ll >= 12 && ll <= 256)
++                     mptr = p + 4;
++               }
++               zos_ebcdic_trim_copy(mptr, 8, mem, sizeof(mem));
++               if (mem[0] && !((mem[0] >= 'A' && mem[0] <= 'Z')
++                               || mem[0] == '@' || mem[0] == '#' || mem[0] == '$'))
++                  mem[0] = '\0';
++            }
++         }
++         if (sn && mem[0]) VG_(snprintf)(sdet, sizeof(sdet), "SVC #%u(%s) MEM=%s", snum, sn, mem);
++         else if (sn)      VG_(snprintf)(sdet, sizeof(sdet), "SVC #%u(%s)", snum, sn);
++         else              VG_(snprintf)(sdet, sizeof(sdet), "SVC #%u", snum);
 +         zos_event_cb( tid, ZOS_EV_ZOS, "SVC", (ULong)snum, r1_in,
 +                       (Long)g->guest_r15, 0, 0U, sdet );
 +      }

@@ -1544,8 +1544,51 @@ static void rw_cmd_blame ( ULong target )
 }
 
 /* Automatic crash-time culprit finder:
+   Pass 0 (SIGFPE / S0C7): decode faulting s390x packed-decimal insn, validate
+     COMP-3 operands, and blame the exact store that corrupted the bad nibble.
    Pass 1: unreadable pointer-like GPRs (>= 0x1000) â primary SIGSEGV cause.
    Pass 2: GPRs pointing into recently freed heap blocks (Use-After-Free). */
+static Bool rw_auto_blame_s0c7_op ( const HChar* mnem, const HChar* which,
+                                    Addr addr, UInt len )
+{
+   UChar raw[16];
+   HChar hex[64], pbuf[48];
+   UInt i, hp = 0, bad_off = 0;
+   HChar bad_kind = 'D';
+   ULong lo = min_store_seq(), s;
+   const StoreRec* bad_hit = NULL;
+   const StoreRec* any_hit = NULL;
+   if (!addr || len == 0 || len > 16 || !VG_(zos_readable)(addr, len)) return False;
+   VG_(memcpy)(raw, (const void*)addr, len);
+   if (rw_zos_decode_pdec(raw, len, pbuf, sizeof(pbuf), &bad_off, &bad_kind))
+      return False; /* valid COMP-3 */
+   for (i = 0; i < len && hp + 4 < sizeof(hex); i++)
+      hp += (UInt)VG_(snprintf)(hex + hp, sizeof(hex) - hp, "%s%02x",
+                                i ? " " : "", (UInt)raw[i]);
+   VG_(umsg)("Auto-S0C7: faulting decimal insn %s (%s @ 0x%lx, %uB) [%s] -> "
+             "INVALID COMP-3 at +%u (bad %s nibble 0x%02x -> S0C7 Data Exception!)\n",
+             mnem, which, addr, len, hex, bad_off,
+             bad_kind == 'S' ? "sign" : "digit", (UInt)raw[bad_off]);
+   for (s = g_store_seq; s > lo; s--) {
+      const StoreRec* sr = get_store(s);
+      if (!sr) continue;
+      if (ranges_overlap(sr->addr, sr->sz, addr + bad_off, 1)) {
+         bad_hit = sr;
+         break;
+      }
+      if (!any_hit && ranges_overlap(sr->addr, sr->sz, addr, len))
+         any_hit = sr;
+   }
+   if (bad_hit || any_hit) {
+      const StoreRec* hit = bad_hit ? bad_hit : any_hit;
+      VG_(umsg)("  Corrupting write to %s (+%u @ 0x%lx):\n",
+                which, bad_off, addr + bad_off);
+      rw_print_store_rec(1, hit);
+      rw_print_source_lines(hit->ip, 1);
+   }
+   return True;
+}
+
 static void rw_auto_blame ( void )
 {
    ULong seen[16];
@@ -1554,6 +1597,29 @@ static void rw_auto_blame ( void )
    ULong lo = min_store_seq();
 
    if (!has_stop_regs) return;
+
+   /* S0C7 Data Exception auto-blame on SIGFPE (signal 8) */
+   if (rw_last_fatalsig == 8 && stop_regs.guest_IA >= 0x1000UL) {
+      Addr cands[2] = { stop_regs.guest_IA, stop_regs.guest_IA - 6 };
+      UInt ci;
+      Bool hit = False;
+      unsigned long long gprs[16];
+      for (r = 0; r < 16; r++) gprs[r] = (unsigned long long)get_stop_gpr(r);
+      for (ci = 0; ci < 2; ci++) {
+         UChar insn[6];
+         RwZosDecInsn di;
+         if (!VG_(zos_readable)(cands[ci], 6)) continue;
+         VG_(memcpy)(insn, (const void*)cands[ci], 6);
+         if (rw_zos_decode_ss_decimal(insn, gprs, &di)) {
+            if (di.op2_is_pdec && rw_auto_blame_s0c7_op(di.mnem, "op2", (Addr)di.op2_addr, di.op2_len))
+               hit = True;
+            if (di.op1_is_pdec && rw_auto_blame_s0c7_op(di.mnem, "op1", (Addr)di.op1_addr, di.op1_len))
+               hit = True;
+            break;
+         }
+      }
+      if (hit) return;
+   }
 
    for (pass = 0; pass < 2 && blamed < 3; pass++) {
       for (r = 0; r < 16 && blamed < 3; r++) {
@@ -2665,7 +2731,13 @@ static void rw_cmd_rdsn ( const HChar* pat )
       if (want_err) {
          if (sy->ret_val == 0 && sy->err_rsn == 0) continue;
       } else if (pat && pat[0]) {
-         if (!VG_(strstr)(sy->name, pat) && !VG_(strstr)(sy->detail, pat)) continue;
+         const HChar* hp = pat;
+         HChar err_hex[16];
+         if (hp[0] == '0' && (hp[1] == 'x' || hp[1] == 'X')) hp += 2;
+         VG_(snprintf)(err_hex, sizeof(err_hex), "%04x", (UInt)(sy->err_rsn & 0xFFFFU));
+         if (!VG_(strstr)(sy->name, pat) && !VG_(strstr)(sy->detail, pat)
+             && !(sy->err_rsn && VG_(strcasecmp)(err_hex, hp) == 0))
+            continue;
       }
       rw_goto_exec(sy->exec_seq);
       VG_(umsg)("Rewound to MVS dataset event:\n");
@@ -3409,6 +3481,30 @@ static void rw_save_trace ( const HChar* path )
             Addr la = (Addr)((Long)stop_sp + v->sp_off);
             rw_save_chase_ptrs(mem_set, &n_mems, la, v->sz,
                                v->type_idx, 0, &ptr_budget);
+         }
+      }
+   }
+
+   /* Snapshot faulting instruction bytes (e.g. S0C7 decimal insn & operands) */
+   if (has_stop_regs && stop_regs.guest_IA >= 0x1000UL) {
+      rw_save_add_range(mem_set, &n_mems, stop_regs.guest_IA - 8, 24);
+      if (rw_last_fatalsig == 8) {
+         Addr cands[2] = { stop_regs.guest_IA, stop_regs.guest_IA - 6 };
+         UInt ci, rr;
+         unsigned long long gprs[16];
+         for (rr = 0; rr < 16; rr++) gprs[rr] = (unsigned long long)get_stop_gpr(rr);
+         for (ci = 0; ci < 2; ci++) {
+            UChar insn[6];
+            RwZosDecInsn di;
+            if (!VG_(zos_readable)(cands[ci], 6)) continue;
+            VG_(memcpy)(insn, (const void*)cands[ci], 6);
+            if (rw_zos_decode_ss_decimal(insn, gprs, &di)) {
+               if (di.op1_addr && di.op1_len)
+                  rw_save_add_range(mem_set, &n_mems, (Addr)di.op1_addr, di.op1_len);
+               if (di.op2_addr && di.op2_len)
+                  rw_save_add_range(mem_set, &n_mems, (Addr)di.op2_addr, di.op2_len);
+               break;
+            }
          }
       }
    }
@@ -4853,7 +4949,7 @@ static void rw_enter_session ( Int fatalsig, Long exit_rc, ThreadId stop_tid,
          rw_print_source_lines(er->ip, 2);
          rw_print_bt_at(er->ip, er->sp, er->lr, er->tid);
       }
-      if (fatalsig == VKI_SIGSEGV || fatalsig == VKI_SIGBUS)
+      if (fatalsig == VKI_SIGSEGV || fatalsig == VKI_SIGBUS || fatalsig == VKI_SIGFPE)
          rw_auto_blame();
       if (clo_dump_last > 0)
          rw_cmd_hist(clo_dump_last);
@@ -5401,7 +5497,7 @@ static void rw_fini ( Int exitcode )
 static void rw_pre_clo_init ( void )
 {
    VG_(details_name)            ("Rewind");
-   VG_(details_version)         ("0.13");
+   VG_(details_version)         ("0.14");
    VG_(details_description)     ("a VEX time-travel & reverse-watchpoint debugger for z/OS");
    VG_(details_copyright_author)("Copyright (C) 2026 zopencommunity/valgrindport, GNU GPL'd.");
    VG_(details_bug_reports_to)  (VG_BUGS_TO);

@@ -90,3 +90,12 @@ Connect from `gdb` / `gdb-multiarch`:
 (gdb) reverse-stepi
 (gdb) monitor blame 0xdeadbeef
 ```
+
+## Mainframe Batch JCL, VS Code `.vsix`, and AI MCP Server (v0.14)
+
+- **Auto-`S0C7` Packed-Decimal Blame:** On hardware `SIGFPE`/`S0C7` Data Exceptions (`AP`/`SP`/`MP`/`DP`/`CP`/`ZAP`/`SRP`/`ED`/`CVB`), Rewind automatically decodes the faulting `COMP-3` operand, pinpoints the bad digit/sign nibble (e.g. EBCDIC space `0x40`), and blames the exact upstream store & source line.
+- **MVS Datasets & PDS/PDSE:** `dsn [N]` and `rdsn [pat|err|1708]` decode `SVC 99` (`DYNALLOC` `DSN`/`DD`/`DISP`/`S99ERROR`) and `SVC 18`/`21` (`BLDL/FIND`/`STOW` `MEM=<name>`).
+- **z/OS Batch JCL (`valgrind.jcl`):** Ready-to-submit `//VALGRIND EXEC PGM=BPXBATCH` template for Memcheck and Rewind flight-recorder runs.
+- **VS Code `.vsix` (`vscode/build-vsix.py`):** Zero-dependency packager (`python3 rewind/vscode/build-vsix.py`) supporting `.rw` traces and static `CEEDUMP`/IPCS dumps with live timeline-updating Debug Console commands.
+- **AI Agent MCP Server (`mcp_server.py`):** Zero-dependency stdio MCP server exposing `rewind_info`, `rewind_exec`, `rewind_blame_var`, and `rewind_dump_analyze` (`VALGRIND_REWIND_BIN=/path/to/valgrind-rewind python3 rewind/mcp_server.py`).
+

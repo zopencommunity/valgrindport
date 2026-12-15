@@ -1,9 +1,10 @@
 {
   "name": "valgrind-rewind",
   "displayName": "Valgrind Rewind (z/OS Time-Travel Debugger)",
-  "description": "Time-travel and reverse-watchpoint debugging for Valgrind Rewind (.rw) traces captured on z/OS (local or over SSH).",
-  "version": "0.9.0",
+  "description": "Time-travel, reverse-watchpoint, MVS dataset (DYNALLOC/SVC), COMP-3/S0C7, and CEEDUMP/IPCS debugging for Valgrind Rewind (.rw) traces captured on z/OS (local or over SSH).",
+  "version": "0.14.0",
   "publisher": "zopencommunity",
+  "license": "GPL-2.0-or-later",
   "engines": {
     "vscode": "^1.75.0"
   },
@@ -18,16 +19,17 @@
     "debuggers": [
       {
         "type": "valgrind-rewind",
-        "label": "Valgrind Rewind (.rw trace)",
+        "label": "Valgrind Rewind (.rw trace / CEEDUMP / IPCS)",
         "configurationAttributes": {
           "launch": {
-            "required": [
-              "trace"
-            ],
             "properties": {
               "trace": {
                 "type": "string",
                 "description": "Path to a .rw trace file captured with valgrind --tool=rewind --save=..."
+              },
+              "dump": {
+                "type": "string",
+                "description": "Optional path to a static z/OS IBM LE CEEDUMP or IPCS 4160B FBS TDUMP/SYSMDUMP file."
               },
               "viewerPath": {
                 "type": "string",
@@ -52,8 +54,14 @@
           {
             "type": "valgrind-rewind",
             "request": "launch",
-            "name": "Replay Valgrind Rewind Trace",
+            "name": "Replay Valgrind Rewind Trace (.rw)",
             "trace": "${workspaceFolder}/crash.rw"
+          },
+          {
+            "type": "valgrind-rewind",
+            "request": "launch",
+            "name": "Inspect z/OS CEEDUMP or IPCS Dump",
+            "dump": "${workspaceFolder}/CEEDUMP"
           }
         ]
       }

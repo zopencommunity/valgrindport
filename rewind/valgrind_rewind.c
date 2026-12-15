@@ -1945,11 +1945,79 @@ static void cmd_blame ( Trace* t, uint64_t target )
    blame_value(t, target, t->mem_store_seq);
 }
 
+static bool auto_blame_s0c7_op ( Trace* t, const char* mnem, const char* which,
+                                 uint64_t addr, uint32_t len )
+{
+   uint8_t raw[16];
+   char hex[64], pbuf[48];
+   uint32_t i, hp = 0, bad_off = 0;
+   char bad_kind = 'D';
+   uint64_t lo = min_store_seq(t), s;
+   const RwFileStore* bad_hit = NULL;
+   const RwFileStore* any_hit = NULL;
+   if (!addr || len == 0 || len > 16) return false;
+   for (i = 0; i < len; i++) {
+      if (!vmem_read_byte(t, addr + i, &raw[i])) return false;
+   }
+   if (rw_zos_decode_pdec(raw, len, pbuf, sizeof(pbuf), &bad_off, &bad_kind))
+      return false;
+   for (i = 0; i < len && hp + 4 < sizeof(hex); i++)
+      hp += (uint32_t)snprintf(hex + hp, sizeof(hex) - hp, "%s%02x",
+                               i ? " " : "", (unsigned)raw[i]);
+   printf("Auto-S0C7: faulting decimal insn %s (%s @ 0x%" PRIx64 ", %uB) [%s] -> "
+          "INVALID COMP-3 at +%u (bad %s nibble 0x%02x -> S0C7 Data Exception!)\n",
+          mnem, which, addr, len, hex, bad_off,
+          bad_kind == 'S' ? "sign" : "digit", (unsigned)raw[bad_off]);
+   for (s = t->hdr.g_store_seq; s > lo; s--) {
+      const RwFileStore* sr = get_store(t, s);
+      if (!sr) continue;
+      if (ranges_overlap(sr->addr, sr->sz, addr + bad_off, 1)) {
+         bad_hit = sr;
+         break;
+      }
+      if (!any_hit && ranges_overlap(sr->addr, sr->sz, addr, len))
+         any_hit = sr;
+   }
+   if (bad_hit || any_hit) {
+      const RwFileStore* hit = bad_hit ? bad_hit : any_hit;
+      printf("  Corrupting write to %s (+%u @ 0x%" PRIx64 "):\n",
+             which, bad_off, addr + bad_off);
+      print_store_rec(t, 1, hit);
+      print_source_lines(t, hit->ip, 1);
+   }
+   return true;
+}
+
 static void auto_blame ( Trace* t )
 {
    uint64_t seen[16];
    uint32_t n_seen = 0, pass, r, blamed = 0;
    uint64_t lo = min_store_seq(t);
+
+   /* S0C7 Data Exception auto-blame on SIGFPE (signal 8) */
+   if (t->hdr.fatalsig == 8 && t->hdr.stop_ia >= 0x1000ULL) {
+      uint64_t cands[2] = { t->hdr.stop_ia, t->hdr.stop_ia - 6 };
+      uint32_t ci;
+      bool hit = false;
+      unsigned long long gprs[16];
+      for (r = 0; r < 16; r++) gprs[r] = (unsigned long long)t->hdr.stop_gpr[r];
+      for (ci = 0; ci < 2; ci++) {
+         uint8_t insn[6];
+         bool ok = true;
+         RwZosDecInsn di;
+         for (r = 0; r < 6; r++) {
+            if (!vmem_read_byte(t, cands[ci] + r, &insn[r])) { ok = false; break; }
+         }
+         if (ok && rw_zos_decode_ss_decimal(insn, gprs, &di)) {
+            if (di.op2_is_pdec && auto_blame_s0c7_op(t, di.mnem, "op2", (uint64_t)di.op2_addr, di.op2_len))
+               hit = true;
+            if (di.op1_is_pdec && auto_blame_s0c7_op(t, di.mnem, "op1", (uint64_t)di.op1_addr, di.op1_len))
+               hit = true;
+            break;
+         }
+      }
+      if (hit) return;
+   }
 
    for (pass = 0; pass < 2 && blamed < 3; pass++) {
       for (r = 0; r < 16 && blamed < 3; r++) {
@@ -2191,7 +2259,17 @@ static void cmd_rdsn ( Trace* t, const char* pat )
       if (want_err) {
          if (sy->ret_val == 0 && sy->err_rsn == 0) continue;
       } else if (pat && pat[0]) {
-         if (!strstr(nm, pat) && !strstr(dt, pat)) continue;
+         const char* hp = pat;
+         char err_hex[16], hp_lo[16];
+         size_t k;
+         if (hp[0] == '0' && (hp[1] == 'x' || hp[1] == 'X')) hp += 2;
+         for (k = 0; k + 1 < sizeof(hp_lo) && hp[k]; k++)
+            hp_lo[k] = (hp[k] >= 'A' && hp[k] <= 'F') ? (char)(hp[k] - 'A' + 'a') : hp[k];
+         hp_lo[k] = '\0';
+         snprintf(err_hex, sizeof(err_hex), "%04x", (unsigned)(sy->err_rsn & 0xFFFFU));
+         if (!strstr(nm, pat) && !strstr(dt, pat)
+             && !(sy->err_rsn && strcmp(err_hex, hp_lo) == 0))
+            continue;
       }
       goto_exec(t, sy->exec_seq);
       printf("Rewound to MVS dataset event:\n");
@@ -3826,7 +3904,7 @@ int main ( int argc, char** argv )
          print_loc(&t, er);
          print_source_lines(&t, er->ip, 2);
       }
-      if (t.hdr.fatalsig == 11 || t.hdr.fatalsig == 7)
+      if (t.hdr.fatalsig == 11 || t.hdr.fatalsig == 7 || t.hdr.fatalsig == 8)
          auto_blame(&t);
    }
 

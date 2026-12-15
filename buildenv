@@ -31,15 +31,17 @@ zopen_vg_make()
 zopen_vg_install()
 {
   d="${ZOPEN_INSTALL_DIR}"
-  mkdir -p "$d/bin" "$d/libexec/valgrind" &&
+  mkdir -p "$d/bin" "$d/libexec/valgrind" "$d/include/valgrind" "$d/share/valgrind" &&
     cp ../zvex/zvex ../zvex/le.supp ../zvex/zoslib.supp "$d/libexec/valgrind/" &&
     cp cgbuild/memcheck-s390x-zos cgbuild/none-s390x-zos cgbuild/massif-s390x-zos cgbuild/cachegrind-s390x-zos cgbuild/callgrind-s390x-zos cgbuild/dhat-s390x-zos cgbuild/helgrind-s390x-zos cgbuild/drd-s390x-zos cgbuild/rewind-s390x-zos "$d/libexec/valgrind/" &&
     cp dhat/dh_view.html dhat/dh_view.js dhat/dh_view.css "$d/libexec/valgrind/" &&
     cat ../zvex/le.supp ../zvex/zoslib.supp > "$d/libexec/valgrind/default.supp" &&
     cp ../zvex/valgrind "$d/bin/valgrind" &&
+    cp ../rewind/rewind.h ../rewind/rw_zos.h ../rewind/rw_lz.h "$d/include/valgrind/" &&
+    cp ../rewind/mcp_server.py ../rewind/valgrind.jcl "$d/share/valgrind/" &&
     ( [ ! -x cgbuild/valgrind-rewind ] || (cp cgbuild/valgrind-rewind "$d/bin/valgrind-rewind" && chmod +x "$d/bin/valgrind-rewind") ) &&
-    chtag -tc 819 "$d/bin/valgrind" "$d/libexec/valgrind/le.supp" "$d/libexec/valgrind/zoslib.supp" "$d/libexec/valgrind/default.supp" "$d/libexec/valgrind/dh_view.html" "$d/libexec/valgrind/dh_view.js" "$d/libexec/valgrind/dh_view.css" &&
-    chmod +x "$d/bin/valgrind" || return 1
+    chtag -tc 819 "$d/bin/valgrind" "$d/libexec/valgrind/le.supp" "$d/libexec/valgrind/zoslib.supp" "$d/libexec/valgrind/default.supp" "$d/libexec/valgrind/dh_view.html" "$d/libexec/valgrind/dh_view.js" "$d/libexec/valgrind/dh_view.css" "$d/include/valgrind/rewind.h" "$d/include/valgrind/rw_zos.h" "$d/include/valgrind/rw_lz.h" "$d/share/valgrind/mcp_server.py" "$d/share/valgrind/valgrind.jcl" &&
+    chmod +x "$d/bin/valgrind" "$d/share/valgrind/mcp_server.py" || return 1
   for s in massif/ms_print cachegrind/cg_annotate cachegrind/cg_diff cachegrind/cg_merge callgrind/callgrind_annotate callgrind/callgrind_control; do
     if [ -f "$s" ]; then
       b=$(basename "$s")
@@ -75,7 +77,7 @@ zopen_check_results()
   echo "actualFailures:$bad"
   echo "totalTests:$((ok + bad))"
   echo "expectedFailures:0"
-  echo "expectedTotalTests:71"
+  echo "expectedTotalTests:84"
 }
 
 zopen_append_to_env()

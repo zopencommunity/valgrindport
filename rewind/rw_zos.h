@@ -332,4 +332,71 @@ static inline int rw_zos_decode_zoned(const unsigned char* bytes, unsigned int l
    return 1;
 }
 
+/* Decoded s390x packed-decimal instruction (for S0C7 Data Exception auto-blame). */
+typedef struct {
+   const char* mnem;
+   unsigned long long op1_addr;
+   unsigned int op1_len;
+   int op1_is_pdec;   /* 1 if op1 is read as COMP-3 */
+   unsigned long long op2_addr;
+   unsigned int op2_len;
+   int op2_is_pdec;   /* 1 if op2 is read as COMP-3 */
+} RwZosDecInsn;
+
+/* Decode a 6-byte s390x packed-decimal instruction (AP/SP/MP/DP/CP/ZAP/SRP/ED/CVB).
+   Returns 1 if recognized, 0 otherwise. */
+static inline int rw_zos_decode_ss_decimal(const unsigned char* insn,
+                                           const unsigned long long* gpr,
+                                           RwZosDecInsn* out)
+{
+   unsigned char op;
+   if (!insn || !gpr || !out) return 0;
+   op = insn[0];
+   out->mnem = (const char*)0;
+   out->op1_addr = 0; out->op1_len = 0; out->op1_is_pdec = 0;
+   out->op2_addr = 0; out->op2_len = 0; out->op2_is_pdec = 0;
+   if (op == 0x4F) { /* CVB R1,D2(X2,B2) (4 bytes, 8B COMP-3 source) */
+      unsigned int x2 = insn[1] & 0x0FU;
+      unsigned int b2 = (insn[2] >> 4) & 0x0FU;
+      unsigned int d2 = ((unsigned int)(insn[2] & 0x0FU) << 8) | (unsigned int)insn[3];
+      out->mnem = "CVB";
+      out->op2_addr = (b2 ? gpr[b2] : 0ULL) + (x2 ? gpr[x2] : 0ULL) + (unsigned long long)d2;
+      out->op2_len  = 8;
+      out->op2_is_pdec = 1;
+      return 1;
+   }
+   if (op == 0xFA || op == 0xFB || op == 0xFC || op == 0xFD
+       || op == 0xF9 || op == 0xF8 || op == 0xF0 || op == 0xDE) {
+      unsigned int l  = (unsigned int)insn[1];
+      unsigned int b1 = (insn[2] >> 4) & 0x0FU;
+      unsigned int d1 = ((unsigned int)(insn[2] & 0x0FU) << 8) | (unsigned int)insn[3];
+      unsigned int b2 = (insn[4] >> 4) & 0x0FU;
+      unsigned int d2 = ((unsigned int)(insn[4] & 0x0FU) << 8) | (unsigned int)insn[5];
+      out->op1_addr = (b1 ? gpr[b1] : 0ULL) + (unsigned long long)d1;
+      out->op2_addr = (b2 ? gpr[b2] : 0ULL) + (unsigned long long)d2;
+      if (op == 0xDE) {
+         out->mnem = "ED";
+         out->op1_len = l + 1;
+         out->op1_is_pdec = 0;
+         out->op2_len = 8; /* source length depends on pattern; inspect up to 8B */
+         out->op2_is_pdec = 1;
+         return 1;
+      }
+      out->op1_len = ((l >> 4) & 0x0FU) + 1;
+      out->op2_len = (l & 0x0FU) + 1;
+      switch (op) {
+         case 0xFA: out->mnem = "AP";  out->op1_is_pdec = 1; out->op2_is_pdec = 1; break;
+         case 0xFB: out->mnem = "SP";  out->op1_is_pdec = 1; out->op2_is_pdec = 1; break;
+         case 0xFC: out->mnem = "MP";  out->op1_is_pdec = 1; out->op2_is_pdec = 1; break;
+         case 0xFD: out->mnem = "DP";  out->op1_is_pdec = 1; out->op2_is_pdec = 1; break;
+         case 0xF9: out->mnem = "CP";  out->op1_is_pdec = 1; out->op2_is_pdec = 1; break;
+         case 0xF8: out->mnem = "ZAP"; out->op1_is_pdec = 0; out->op2_is_pdec = 1; break;
+         case 0xF0: out->mnem = "SRP"; out->op1_is_pdec = 1; out->op2_is_pdec = 0; break;
+         default:   return 0;
+      }
+      return 1;
+   }
+   return 0;
+}
+
 #endif /* RW_ZOS_H */

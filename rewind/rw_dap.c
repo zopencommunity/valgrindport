@@ -1031,6 +1031,9 @@ int rw_run_dap ( const char* initial_trace_path )
                char cmdbuf[300];
                uint64_t prev_seq = ds.t.cur_view_exec;
                uint64_t prev_store = ds.t.mem_store_seq;
+               uint32_t prev_frame = ds.t.cur_frame;
+               uint64_t prev_stop_ia = ds.t.hdr.stop_ia;
+               uint32_t prev_n_exec = ds.t.hdr.n_exec;
                if (is_cexpr || expr[0] == '$' || expr[0] == '&' || expr[0] == '*')
                   snprintf(cmdbuf, sizeof(cmdbuf), "p %s", expr);
                else
@@ -1041,7 +1044,9 @@ int rw_run_dap ( const char* initial_trace_path )
                jb_raw(&body, ",\"variablesReference\":0}");
                free(out);
                dap_send_response((int)rseq, cmd, true, body.buf, NULL);
-               if (ds.t.cur_view_exec != prev_seq || ds.t.mem_store_seq != prev_store)
+               if (ds.t.cur_view_exec != prev_seq || ds.t.mem_store_seq != prev_store
+                   || ds.t.cur_frame != prev_frame || ds.t.hdr.stop_ia != prev_stop_ia
+                   || ds.t.hdr.n_exec != prev_n_exec)
                   dap_emit_stopped(&ds, "step");
                jb_free(&body);
                continue;

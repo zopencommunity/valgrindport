@@ -2366,10 +2366,10 @@ index de0991c..3c78dc5 100644
  
 diff --git a/coregrind/m_initimg/initimg-zos.c b/coregrind/m_initimg/initimg-zos.c
 new file mode 100644
-index 0000000..b79d6a2
+index 0000000..c56e38a
 --- /dev/null
 +++ b/coregrind/m_initimg/initimg-zos.c
-@@ -0,0 +1,530 @@
+@@ -0,0 +1,543 @@
 +/*--------------------------------------------------------------------*/
 +/*--- Startup: create initial process image on z/OS                ---*/
 +/*---                                                 initimg-zos.c ---*/
@@ -2672,16 +2672,29 @@ index 0000000..b79d6a2
 +            const HChar* cur = getenv("LIBPATH");
 +            HChar add[2100];
 +            SizeT alen = 0;
++            Bool has_lib = False, has_exe = False;
 +            VG_(memcpy)( exedir, base, dlen );
 +            exedir[dlen] = '\0';
 +            VG_(snprintf)( libdir, sizeof(libdir), "%s/../lib", exedir );
++            if (cur) {
++               const HChar* p = cur;
++               SizeT ll = VG_(strlen)(libdir), el = VG_(strlen)(exedir);
++               while (*p) {
++                  const HChar* q = p;
++                  while (*q && *q != ':') q++;
++                  if ((SizeT)(q - p) == ll && VG_(memcmp)(p, libdir, ll) == 0)
++                     has_lib = True;
++                  if ((SizeT)(q - p) == el && VG_(memcmp)(p, exedir, el) == 0)
++                     has_exe = True;
++                  p = *q ? q + 1 : q;
++               }
++            }
 +            add[0] = '\0';
-+            if (access(libdir, R_OK | X_OK) == 0
-+                && (!cur || !VG_(strstr)(cur, libdir))) {
++            if (access(libdir, R_OK | X_OK) == 0 && !has_lib) {
 +               alen += VG_(snprintf)( add + alen, sizeof(add) - alen,
 +                                      "%s:", libdir );
 +            }
-+            if (!cur || !VG_(strstr)(cur, exedir)) {
++            if (!has_exe) {
 +               alen += VG_(snprintf)( add + alen, sizeof(add) - alen,
 +                                      "%s:", exedir );
 +            }
@@ -4056,7 +4069,7 @@ index 0c43731..b54afc7 100644
        // added in rsponse to BZ 327943
        add_hardwired_spec("ld64.so.1", "index",
 diff --git a/coregrind/m_replacemalloc/replacemalloc_core.c b/coregrind/m_replacemalloc/replacemalloc_core.c
-index 2bef110..c438e58 100644
+index 2bef110..a5a5706 100644
 --- a/coregrind/m_replacemalloc/replacemalloc_core.c
 +++ b/coregrind/m_replacemalloc/replacemalloc_core.c
 @@ -34,6 +34,7 @@
@@ -4098,7 +4111,7 @@ index 2bef110..c438e58 100644
        }
     }
     else if VG_XACT_CLO(arg, "--xtree-memory=none",
-@@ -98,6 +104,56 @@ SizeT VG_(malloc_effective_client_redzone_size)(void)
+@@ -98,6 +104,58 @@ SizeT VG_(malloc_effective_client_redzone_size)(void)
  /*--- Useful functions                                     ---*/
  /*------------------------------------------------------------*/
  
@@ -4116,6 +4129,7 @@ index 2bef110..c438e58 100644
 +      VG_(core_panic)("z/OS: an allocation aligned past 16 bytes");
 +   p = VG_(zos_le_malloc)( nbytes + rz );
 +   if (p) {
++      VG_(zos_cli_alloc_note)( p );
 +      /* Poison LE's 16-byte "HANQ" chunk header directly before p as a
 +         leading redzone (catches 1..16 B heap underflows; LE's own
 +         malloc/free/pthread_* run natively and bypass Memcheck), and
@@ -4141,6 +4155,7 @@ index 2bef110..c438e58 100644
 +      SizeT total = n + ((Addr)p - start);
 +      VG_TRACK( new_mem_startup, start, total, True, True, False, 0 );
 +   }
++   VG_(zos_cli_freed_note)( p );
 +   VG_(zos_le_free)( p );
 +}
 +
@@ -4155,7 +4170,7 @@ index 2bef110..c438e58 100644
  void* VG_(cli_malloc) ( SizeT align, SizeT nbytes )
  {
     // 'align' should be valid (ie. big enough and a power of two) by now.
-@@ -126,6 +182,7 @@ SizeT VG_(cli_malloc_usable_size) ( void* p )
+@@ -126,6 +184,7 @@ SizeT VG_(cli_malloc_usable_size) ( void* p )
  {
     return VG_(arena_malloc_usable_size)(VG_AR_CLIENT, p);
  }
@@ -4164,7 +4179,7 @@ index 2bef110..c438e58 100644
  Bool VG_(addr_is_in_block)( Addr a, Addr start, SizeT size, SizeT rz_szB )
  {
 diff --git a/coregrind/m_scheduler/scheduler.c b/coregrind/m_scheduler/scheduler.c
-index 88f0c58..7ad8bfd 100644
+index 88f0c58..0b132eb 100644
 --- a/coregrind/m_scheduler/scheduler.c
 +++ b/coregrind/m_scheduler/scheduler.c
 @@ -516,7 +516,7 @@ void VG_(vg_yield)(void)
@@ -4185,7 +4200,18 @@ index 88f0c58..7ad8bfd 100644
     /* no other fields to clear */
  #  elif defined(VGO_freebsd)
     /* no other fields to clear */
-@@ -1135,6 +1135,12 @@ static void handle_tt_miss ( ThreadId tid )
+@@ -960,6 +960,10 @@ void run_thread_for_a_while ( /*OUT*/HWord* two_words,
+    /* Clear return area. */
+    two_words[0] = two_words[1] = 0;
+ 
++#  if defined(VGP_s390x_zos)
++   VG_(zos_set_transtab_amode31)( VG_(zos_in_amode31)(tid) );
++#  endif
++
+    /* Figure out where we're starting from. */
+    if (use_alt_host_addr) {
+       /* unusual case -- no-redir translation */
+@@ -1135,6 +1139,12 @@ static void handle_tt_miss ( ThreadId tid )
     Bool found;
     Addr ip = VG_(get_IP)(tid);
  
@@ -4198,7 +4224,7 @@ index 88f0c58..7ad8bfd 100644
     /* Trivial event.  Miss in the fast-cache.  Do a full
        lookup for it. */
     found = VG_(search_transtab)( NULL, NULL, NULL,
-@@ -1165,6 +1171,11 @@ void handle_chain_me ( ThreadId tid, void* place_to_chain, Bool toFastEP )
+@@ -1165,6 +1175,11 @@ void handle_chain_me ( ThreadId tid, void* place_to_chain, Bool toFastEP )
     SECno to_sNo         = INV_SNO;
     TTEno to_tteNo       = INV_TTE;
  
@@ -4210,7 +4236,7 @@ index 88f0c58..7ad8bfd 100644
     found = VG_(search_transtab)( NULL, &to_sNo, &to_tteNo,
                                   ip, False/*dont_upd_fast_cache*/ );
     if (!found) {
-@@ -1585,6 +1596,10 @@ VgSchedReturnCode VG_(scheduler) ( ThreadId tid )
+@@ -1585,6 +1600,10 @@ VgSchedReturnCode VG_(scheduler) ( ThreadId tid )
        case VEX_TRC_JMP_SYS_INT210:  /* x86-solaris */
        /* amd64-linux, ppc32-linux, amd64-darwin, amd64-solaris */
        case VEX_TRC_JMP_SYS_SYSCALL:
@@ -4221,7 +4247,7 @@ index 88f0c58..7ad8bfd 100644
  	 handle_syscall(tid, trc[0]);
           if (VG_(clo_sanity_level) >= 3)
  	    VG_(sanity_check_general)(True); /* sanity-check every syscall */
-@@ -1696,6 +1711,12 @@ VgSchedReturnCode VG_(scheduler) ( ThreadId tid )
+@@ -1696,6 +1715,12 @@ VgSchedReturnCode VG_(scheduler) ( ThreadId tid )
        case VEX_TRC_JMP_NODECODE: {
           Addr addr = VG_(get_IP)(tid);
  
@@ -4234,7 +4260,7 @@ index 88f0c58..7ad8bfd 100644
           if (VG_(clo_sigill_diag)) {
              VG_(umsg)(
                 "valgrind: Unrecognised instruction at address %#lx.\n", addr);
-@@ -2167,10 +2188,10 @@ void do_client_request ( ThreadId tid )
+@@ -2167,10 +2192,10 @@ void do_client_request ( ThreadId tid )
  	 info->tl___builtin_vec_delete = VG_(tdict).tool___builtin_vec_delete;
  	 info->tl___builtin_vec_delete_aligned = VG_(tdict).tool___builtin_vec_delete_aligned;
  	 info->tl_malloc_usable_size   = VG_(tdict).tool_malloc_usable_size;
@@ -4247,7 +4273,7 @@ index 88f0c58..7ad8bfd 100644
  	 info->mallinfo2               = VG_(mallinfo2);
  #endif
  	 info->clo_trace_malloc        = VG_(clo_trace_malloc);
-@@ -2461,6 +2482,8 @@ void VG_(sanity_check_general) ( Bool force_expensive )
+@@ -2461,6 +2486,8 @@ void VG_(sanity_check_general) ( Bool force_expensive )
           stack 
              = (VgStack*)
                VG_(get_ThreadState)(tid)->os_state.valgrind_stack_base;
@@ -4443,7 +4469,7 @@ index 0000000..733726d
 +
 +#endif /* defined(VGP_s390x_zos) */
 diff --git a/coregrind/m_signals.c b/coregrind/m_signals.c
-index 17069df..c50e85b 100644
+index 17069df..4c94c02 100644
 --- a/coregrind/m_signals.c
 +++ b/coregrind/m_signals.c
 @@ -565,6 +565,28 @@ VgHashTable *ht_sigchld_ignore = NULL;
@@ -4493,7 +4519,7 @@ index 17069df..c50e85b 100644
  #  define _MY_SIGRETURN(name) \
     ".text\n" \
     ".globl my_sigreturn\n" \
-@@ -1122,11 +1144,27 @@ extern void my_sigreturn(void);
+@@ -1122,11 +1144,33 @@ extern void my_sigreturn(void);
  #endif
  
  #define MY_SIGRETURN(name)  _MY_SIGRETURN(name)
@@ -4509,6 +4535,12 @@ index 17069df..c50e85b 100644
  
  
 +#if defined(VGO_zos)
++static ZosSigInterceptFn zos_sig_intercept_cb = NULL;
++void VG_(zos_set_sig_intercept_cb) ( ZosSigInterceptFn cb )
++{
++   zos_sig_intercept_cb = cb;
++}
++
 +/* z/OS signals mapped into 40..49 that accept sigaction(sig, NULL, &old)
 +   and SIG_DFL, but reject installing a custom handler with EINVAL
 +   (SIGTHSTOP=34, SIGTHCONT=35, SIGTRACE=37, SIGDUMP=39, and sig 40). */
@@ -4521,7 +4553,7 @@ index 17069df..c50e85b 100644
  static void handle_SCSS_change ( Bool force_update )
  {
     Int  res, sig;
-@@ -1146,6 +1184,10 @@ static void handle_SCSS_change ( Bool force_update )
+@@ -1146,6 +1190,10 @@ static void handle_SCSS_change ( Bool force_update )
           it. */
        if (sig == VKI_SIGKILL || sig == VKI_SIGSTOP)
           continue;
@@ -4532,7 +4564,7 @@ index 17069df..c50e85b 100644
  
        if (!force_update) {
           if ((skss_old.skss_per_sig[sig].skss_handler
-@@ -1321,6 +1363,14 @@ SysRes VG_(do_sys_sigaction) ( Int signo,
+@@ -1321,6 +1369,14 @@ SysRes VG_(do_sys_sigaction) ( Int signo,
     if ( (signo == VKI_SIGKILL || signo == VKI_SIGSTOP) && new_act )
        goto bad_sigkill_or_sigstop;
  
@@ -4547,7 +4579,7 @@ index 17069df..c50e85b 100644
     /* If the client supplied non-NULL old_act, copy the relevant SCSS
        entry into it. */
     if (old_act) {
-@@ -1731,7 +1781,7 @@ void VG_(kill_self)(Int sigNo)
+@@ -1731,7 +1787,7 @@ void VG_(kill_self)(Int sigNo)
  // pass in some other details that can help when si_code is unreliable.
  static Bool is_signal_from_kernel(ThreadId tid, int signum, int si_code)
  {
@@ -4556,7 +4588,7 @@ index 17069df..c50e85b 100644
     // On Linux, SI_USER is zero, negative values are from the user, positive
     // values are from the kernel.  There are SI_FROMUSER and SI_FROMKERNEL
     // macros but we don't use them here because other platforms don't have
-@@ -1866,7 +1916,7 @@ static void default_action(const vki_siginfo_t *info, ThreadId tid)
+@@ -1866,7 +1922,7 @@ static void default_action(const vki_siginfo_t *info, ThreadId tid)
     if (!terminate)
        return;			/* nothing to do */
  
@@ -4565,7 +4597,7 @@ index 17069df..c50e85b 100644
     if (terminate && (tst->ptrace & VKI_PT_PTRACED)
         && (sigNo != VKI_SIGKILL)) {
        VG_(kill)(VG_(getpid)(), VKI_SIGSTOP);
-@@ -2006,7 +2056,7 @@ static void default_action(const vki_siginfo_t *info, ThreadId tid)
+@@ -2006,7 +2062,7 @@ static void default_action(const vki_siginfo_t *info, ThreadId tid)
           likely cause a segfault. */
        if (VG_(is_valid_tid)(tid)) {
           Word first_ip_delta = 0;
@@ -4574,7 +4606,7 @@ index 17069df..c50e85b 100644
           /* Make sure that the address stored in the stack pointer is 
              located in a mapped page. That is not necessarily so. E.g.
              consider the scenario where the stack pointer was decreased
-@@ -2113,7 +2163,7 @@ static void deliver_signal ( ThreadId tid, const vki_siginfo_t *info,
+@@ -2113,7 +2169,7 @@ static void deliver_signal ( ThreadId tid, const vki_siginfo_t *info,
     void			*handler_fn;
     ThreadState		*tst = VG_(get_ThreadState)(tid);
  
@@ -4583,7 +4615,20 @@ index 17069df..c50e85b 100644
     /* If this signal is SIGCHLD and it came from a process which valgrind
        created for some internal use, then it should not be delivered to
        the client.  */
-@@ -2458,7 +2508,7 @@ static vki_siginfo_t *next_queued(ThreadId tid, const vki_sigset_t *set)
+@@ -2160,6 +2216,12 @@ static void deliver_signal ( ThreadId tid, const vki_siginfo_t *info,
+ 
+    vg_assert(handler_fn != VKI_SIG_IGN);
+ 
++#  if defined(VGO_zos)
++   if (zos_sig_intercept_cb
++       && zos_sig_intercept_cb(tid, sigNo, handler_fn == VKI_SIG_DFL))
++      return;
++#  endif
++
+    if (handler_fn == VKI_SIG_DFL) {
+       default_action(info, tid);
+    } else {
+@@ -2458,7 +2520,7 @@ static vki_siginfo_t *next_queued(ThreadId tid, const vki_sigset_t *set)
  
  static int sanitize_si_code(int si_code)
  {
@@ -4592,7 +4637,7 @@ index 17069df..c50e85b 100644
     /* The linux kernel uses the top 16 bits of si_code for it's own
        use and only exports the bottom 16 bits to user space - at least
        that is the theory, but it turns out that there are some kernels
-@@ -2801,7 +2851,7 @@ void sync_signalhandler_from_user ( ThreadId tid,
+@@ -2801,7 +2863,7 @@ void sync_signalhandler_from_user ( ThreadId tid,
        if (VG_(clo_trace_signals))
           VG_(dmsg)("Routing user-sent sync signal %d via queue\n", sigNo);
  
@@ -4601,7 +4646,7 @@ index 17069df..c50e85b 100644
        /* On Linux, first we have to do a sanity check of the siginfo. */
        if (info->VKI_SIGINFO_si_pid == 0) {
           /* There's a per-user limit of pending siginfo signals.  If
-@@ -2838,7 +2888,7 @@ void sync_signalhandler_from_user ( ThreadId tid,
+@@ -2838,7 +2900,7 @@ void sync_signalhandler_from_user ( ThreadId tid,
  #     endif
  
        qtid = 0;         /* shared pending by default */
@@ -4610,7 +4655,7 @@ index 17069df..c50e85b 100644
        if (info->si_code == VKI_SI_TKILL)
           qtid = tid;    /* directed to us specifically */
  #     endif
-@@ -3239,7 +3289,11 @@ void VG_(sigstartup_actions) ( void )
+@@ -3239,7 +3301,11 @@ void VG_(sigstartup_actions) ( void )
        /* Try setting it back to see if this signal is really
  	 available */
        if (vKI_SIGRTMIN > 0 /* it actually exists on this platform */
@@ -4837,10 +4882,10 @@ index b9cf0e6..9b136fb 100644
        involving checking syscall arguments. So when processing a syscall just
 diff --git a/coregrind/m_syscall-zos.c b/coregrind/m_syscall-zos.c
 new file mode 100644
-index 0000000..e32720a
+index 0000000..7a9694d
 --- /dev/null
 +++ b/coregrind/m_syscall-zos.c
-@@ -0,0 +1,1245 @@
+@@ -0,0 +1,1281 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The core's system calls on z/OS: Linux's, done with LE's.    ---*/
 +/*---                                                 m_syscall-zos.c ---*/
@@ -5758,7 +5803,8 @@ index 0000000..e32720a
 +   if (a >= 0x80000000UL) {
 +      const ULong* h = (const ULong*)(a - 16);
 +      if (!VG_(zos_readable)((Addr)h, 16)) return 0;
-+      if (!h[0] || h[0] > (ULong)h || h[1] < 32 || h[1] >= (1UL << 40)) return 0;
++      if (!h[0] || (h[0] & 7) || h[0] >= (ULong)h
++          || h[1] < 32 || (h[1] & 7) || h[1] >= (1UL << 40)) return 0;
 +      if (!VG_(zos_readable)((Addr)h[0], 4)
 +          || *(const UInt*)(Addr)h[0] != 0xC8C1D5D8U) /* EBCDIC "HANQ" */
 +         return 0;
@@ -5769,7 +5815,8 @@ index 0000000..e32720a
 +      UInt tag;
 +      if (!VG_(zos_readable)((Addr)h, 8)) return 0;
 +      anc = (Addr)(h[0] & 0x7FFFFFFFU);
-+      if (!anc || anc > (Addr)h || h[1] < 16 || h[1] >= 0x40000000U) return 0;
++      if (!anc || (anc & 7) || anc >= (Addr)h
++          || h[1] < 16 || (h[1] & 7) || h[1] >= 0x40000000U) return 0;
 +      if (!VG_(zos_readable)(anc, 4)) return 0;
 +      tag = *(const UInt*)anc;
 +      /* EBCDIC "HANQ" (64-bit/HEAP31) or "HANC" (31-bit LE heap anchor) */
@@ -5778,6 +5825,40 @@ index 0000000..e32720a
 +      return (SizeT)(h[1] - 8);
 +   }
 +   return 0;
++}
++
++/* Recent VG_(cli_free) address ring: catches double-free / realloc-after-free
++   even after a block is evicted from Memcheck's quarantine (and in Helgrind/DRD
++   which have no quarantine), preventing silent delegation to VG_(zos_le_free). */
++#define ZOS_CLI_FREED_RING 4096
++static Addr zos_cli_freed[ZOS_CLI_FREED_RING];
++static UInt zos_cli_freed_pos = 0;
++
++void VG_(zos_cli_alloc_note) ( void* p )
++{
++   Addr a = (Addr)p;
++   UInt i;
++   if (!a) return;
++   for (i = 0; i < ZOS_CLI_FREED_RING; i++)
++      if (zos_cli_freed[i] == a) zos_cli_freed[i] = 0;
++}
++
++void VG_(zos_cli_freed_note) ( void* p )
++{
++   Addr a = (Addr)p;
++   if (!a) return;
++   zos_cli_freed[zos_cli_freed_pos] = a;
++   zos_cli_freed_pos = (zos_cli_freed_pos + 1) & (ZOS_CLI_FREED_RING - 1);
++}
++
++Bool VG_(zos_is_recent_cli_free) ( void* p )
++{
++   Addr a = (Addr)p;
++   UInt i;
++   if (!a) return False;
++   for (i = 0; i < ZOS_CLI_FREED_RING; i++)
++      if (zos_cli_freed[i] == a) return True;
++   return False;
 +}
 +
 +/* Lock-free monotonic lwpid table (1..ZOS_MAX_TIDS) mapping each live
@@ -6476,10 +6557,10 @@ index 3342ff3..4fc84f2 100644
     in_setup_to_restart
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos-pthr.c b/coregrind/m_syswrap/syswrap-s390x-zos-pthr.c
 new file mode 100644
-index 0000000..fdb8f05
+index 0000000..df3d03c
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos-pthr.c
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,34 @@
 +/*--------------------------------------------------------------------*/
 +/*--- LE's base pthread functions, for the core on z/OS.           ---*/
 +/*---                                     syswrap-s390x-zos-pthr.c ---*/
@@ -6495,7 +6576,7 @@ index 0000000..fdb8f05
 +#define _OPEN_THREADS 3
 +#include <pthread.h>
 +
-+void* const vgModuleLocal_zos_pthread_base[19] = {
++void* const vgModuleLocal_zos_pthread_base[20] = {
 +   (void*)pthread_mutex_lock,      (void*)pthread_mutex_unlock,
 +   (void*)pthread_mutex_trylock,
 +   (void*)pthread_cond_wait,       (void*)pthread_cond_timedwait,
@@ -6507,6 +6588,7 @@ index 0000000..fdb8f05
 +   (void*)pthread_rwlock_unlock,
 +   (void*)pthread_mutex_init,      (void*)pthread_mutex_destroy,
 +   (void*)pthread_cond_init,       (void*)pthread_cond_destroy,
++   (void*)pthread_detach,
 +};
 +
 +void* const vgModuleLocal_zos_pthread_setspecific_base = (void*)pthread_setspecific;
@@ -6515,10 +6597,10 @@ index 0000000..fdb8f05
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..f3abc37
+index 0000000..8287a1c
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,3264 @@
+@@ -0,0 +1,3293 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -6716,7 +6798,7 @@ index 0000000..f3abc37
 +       S_BROADCAST, S_JOIN,
 +       S_RW_INIT, S_RW_DESTROY, S_RW_RDLOCK, S_RW_TRYRDLOCK,
 +       S_RW_WRLOCK, S_RW_TRYWRLOCK, S_RW_UNLOCK,
-+       S_MTX_INIT, S_MTX_DESTROY, S_CND_INIT, S_CND_DESTROY, S_N };
++       S_MTX_INIT, S_MTX_DESTROY, S_CND_INIT, S_CND_DESTROY, S_DETACH, S_N };
 +extern void* const vgModuleLocal_zos_pthread_base[S_N];   /* (-pthr.c) */
 +extern void* const vgModuleLocal_zos_pthread_setspecific_base; /* (-pthr.c) */
 +extern void* const vgModuleLocal_zos_pthread_create_base;      /* (-pthr.c) */
@@ -7050,6 +7132,7 @@ index 0000000..f3abc37
 +   "pthread_rwlock_unlock",
 +   "pthread_mutex_init",      "pthread_mutex_destroy",
 +   "pthread_cond_init",       "pthread_cond_destroy",
++   "pthread_detach",
 +};
 +
 +static UWord hg_creq ( ThreadId tid, UWord req,
@@ -7168,13 +7251,19 @@ index 0000000..f3abc37
 +   VexGuestS390XState* g = G(tid);
 +   ThreadState* tst = VG_(get_ThreadState)(tid);
 +   Int which = -1, i;
++   Bool is_base_sync = False;
 +   Long rc = 0;
 +   ULong a1 = g->guest_r1, a2 = g->guest_r2, a3 = g->guest_r3;
 +
-+   for (i = 0; i < S_N && which < 0; i++)
-+      if ((ip == ent_sync[0][i] && r5 == env_sync[0][i])
-+          || (ip == ent_sync[1][i] && r5 == env_sync[1][i]))
++   for (i = 0; i < S_N && which < 0; i++) {
++      if (ip == ent_sync[1][i] && r5 == env_sync[1][i]) {
 +         which = i;
++         is_base_sync = False;
++      } else if (ip == ent_sync[0][i] && r5 == env_sync[0][i]) {
++         which = i;
++         is_base_sync = True;
++      }
++   }
 +   if (which >= 0) {
 +      UWord hg_mb_rec = 0;
 +      UWord hg_mtx_valid = 0;
@@ -7369,6 +7458,22 @@ index 0000000..f3abc37
 +         case S_CND_DESTROY:
 +            rc = pthread_cond_destroy( (pthread_cond_t*)a1 );
 +            break;
++         case S_DETACH: {
++            pthread_t t;
++            if (is_base_sync) {
++               /* z/OS non-UNIX03 pthread_detach(pthread_t *thread) takes a pointer */
++               if (a1 && VG_(zos_readable)( a1, sizeof(t) )) {
++                  VG_(memcpy)( &t, (const void*)a1, sizeof(t) );
++                  rc = pthread_detach( t );
++               } else {
++                  rc = VKI_EINVAL;
++               }
++            } else {
++               VG_(memcpy)( &t, &a1, sizeof(t) );
++               rc = pthread_detach( t );
++            }
++            break;
++         }
 +      }
 +      VG_(acquire_BigLock)( tid, "pthread sync" );
 +      if (is_helgrind()) {
@@ -7536,7 +7641,12 @@ index 0000000..f3abc37
 +         VG_TRACK( post_mem_write, Vg_CoreSysCall, tid, a1, sizeof(pthread_cond_t) );
 +      if (zos_event_cb)
 +         zos_event_cb( tid, ZOS_EV_LOCK, sync_names[which], a1, a2, rc, (Int)rc, 0U, NULL );
-+      g->guest_r3 = (ULong)rc;
++      if (is_base_sync && rc != 0) {
++         errno = (int)rc;
++         g->guest_r3 = (ULong)-1;
++      } else {
++         g->guest_r3 = (ULong)rc;
++      }
 +      regs_written( tid, OFF(guest_r3), 8 );
 +      g->guest_IA = g->guest_r7 + 2;
 +      return True;
@@ -8250,7 +8360,8 @@ index 0000000..f3abc37
 +                               (void*)pthread_rwlock_wrlock,   (void*)pthread_rwlock_trywrlock,
 +                               (void*)pthread_rwlock_unlock,
 +                               (void*)pthread_mutex_init,      (void*)pthread_mutex_destroy,
-+                               (void*)pthread_cond_init,       (void*)pthread_cond_destroy };
++                               (void*)pthread_cond_init,       (void*)pthread_cond_destroy,
++                               (void*)pthread_detach };
 +     void* pc = (void*)pthread_create;
 +     void* pe = (void*)pthread_exit;
 +     Int k;
@@ -9982,7 +10093,7 @@ index 1362cd1..b7587eb 100644
  DEF0(track_stop_client_code,      ThreadId, ULong)
  
 diff --git a/coregrind/m_translate.c b/coregrind/m_translate.c
-index 4f1c287..b5146b8 100644
+index 4f1c287..2357d60 100644
 --- a/coregrind/m_translate.c
 +++ b/coregrind/m_translate.c
 @@ -45,6 +45,10 @@
@@ -10088,18 +10199,19 @@ index 4f1c287..b5146b8 100644
  
  #  if defined(VGP_amd64_linux)
     vex_abiinfo.guest_amd64_assume_fs_is_const = True;
-@@ -1754,6 +1813,10 @@ Bool VG_(translate) ( ThreadId tid,
+@@ -1754,6 +1813,11 @@ Bool VG_(translate) ( ThreadId tid,
     vex_abiinfo.guest__use_fallback_LLSC = True;
  #  endif
  
 +#  if defined(VGP_s390x_zos)
 +   vex_abiinfo.guest_s390x_amode31 = VG_(zos_in_amode31)(tid);
++   VG_(zos_set_transtab_amode31)( vex_abiinfo.guest_s390x_amode31 );
 +#  endif
 +
     /* Set up closure args. */
     closure.tid    = tid;
     closure.nraddr = nraddr;
-@@ -1800,7 +1863,16 @@ Bool VG_(translate) ( ThreadId tid,
+@@ -1800,7 +1864,16 @@ Bool VG_(translate) ( ThreadId tid,
     vta.needs_self_check  = needs_self_check;
     vta.preamble_function = preamble_fn;
     vta.traceflags        = verbosity;
@@ -10116,6 +10228,66 @@ index 4f1c287..b5146b8 100644
     vta.addProfInc        = VG_(clo_profyle_sbs) && kind != T_NoRedir;
  
     /* Set up the dispatch continuation-point info.  If this is a
+diff --git a/coregrind/m_transtab.c b/coregrind/m_transtab.c
+index 2ed62e0..0f53a76 100644
+--- a/coregrind/m_transtab.c
++++ b/coregrind/m_transtab.c
+@@ -192,6 +192,10 @@ typedef
+          may not be a lie, depending on whether or not we're doing
+          redirection. */
+       Addr entry;
++#if defined(VGP_s390x_zos)
++      /* Addressing mode (AMODE-31 vs AMODE-64) baked into this translation. */
++      Bool amode31;
++#endif
+ 
+       /* Address range summary info: these are pointers back to
+          eclass[] entries in the containing Sector.  Those entries in
+@@ -490,6 +494,21 @@ typedef
+ /* Make sure we're not used before initialisation. */
+ static Bool init_done = False;
+ 
++#if defined(VGP_s390x_zos)
++/* Current thread's AMODE-31 state for translation lookup/insertion.
++   Changes invalidate VG_(tt_fast) so AMODE-31 and AMODE-64 translations
++   for the same guest address coexist cleanly without aliasing. */
++static Bool zos_cur_amode31 = False;
++static void invalidateFastCache ( void );
++void VG_(zos_set_transtab_amode31) ( Bool a31 )
++{
++   if (a31 != zos_cur_amode31) {
++      zos_cur_amode31 = a31;
++      invalidateFastCache();
++   }
++}
++#endif
++
+ 
+ /*------------------ STATS DECLS ------------------*/
+ 
+@@ -1845,6 +1864,9 @@ void VG_(add_to_transtab)( const VexGuestExtents* vge,
+              (code_len == 0 ? 1 : (code_len / 4));
+ 
+    sectors[y].ttC[tteix].entry  = entry;
++#if defined(VGP_s390x_zos)
++   sectors[y].ttC[tteix].amode31 = zos_cur_amode31;
++#endif
+    TTEntryH__from_VexGuestExtents( &sectors[y].ttH[tteix], vge );
+    sectors[y].ttH[tteix].status = InUse;
+ 
+@@ -1940,7 +1962,11 @@ Bool VG_(search_transtab) ( /*OUT*/Addr*  res_hcode,
+          n_lookup_probes++;
+          tti = sectors[sno].htt[k];
+          if (tti < N_TTES_PER_SECTOR
+-             && sectors[sno].ttC[tti].entry == guest_addr) {
++             && sectors[sno].ttC[tti].entry == guest_addr
++#if defined(VGP_s390x_zos)
++             && sectors[sno].ttC[tti].amode31 == zos_cur_amode31
++#endif
++             ) {
+             /* found it */
+             if (upd_cache)
+                setFastCacheEntry( 
 diff --git a/coregrind/m_ume/elf.c b/coregrind/m_ume/elf.c
 index 3213874..638d421 100644
 --- a/coregrind/m_ume/elf.c
@@ -10519,10 +10691,10 @@ index cd4969b..f4fade1 100644
  #endif
     Bool	clo_trace_malloc;
 diff --git a/coregrind/pub_core_signals.h b/coregrind/pub_core_signals.h
-index a272404..bda4c17 100644
+index a272404..b628035 100644
 --- a/coregrind/pub_core_signals.h
 +++ b/coregrind/pub_core_signals.h
-@@ -85,6 +85,15 @@ extern Bool VG_(extend_stack)(ThreadId tid, Addr addr);
+@@ -85,6 +85,17 @@ extern Bool VG_(extend_stack)(ThreadId tid, Addr addr);
     before using that signal to kill the process. */
  extern void VG_(set_default_handler)(Int sig);
  
@@ -10533,16 +10705,18 @@ index a272404..bda4c17 100644
 +extern void VG_(zos_sigset_from_zos) ( const void* z, vki_sigset_t* l );
 +extern void VG_(zos_siginfo_to_zos)  ( const vki_siginfo_t* l, void* z );
 +extern Addr VG_(zos_sigreturn_addr)  ( void );
++typedef Bool (*ZosSigInterceptFn)( ThreadId tid, Int sigNo, Bool is_dfl );
++extern void VG_(zos_set_sig_intercept_cb) ( ZosSigInterceptFn cb );
 +#endif
 +
  #endif   // __PUB_CORE_SIGNALS_H
  
  /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_syscall.h b/coregrind/pub_core_syscall.h
-index f8a5c3a..40e7372 100644
+index f8a5c3a..9d5034b 100644
 --- a/coregrind/pub_core_syscall.h
 +++ b/coregrind/pub_core_syscall.h
-@@ -126,6 +126,27 @@ extern SysRes VG_(mk_SysRes_SuccessEx)   ( UWord val, UWord valEx );
+@@ -126,6 +126,30 @@ extern SysRes VG_(mk_SysRes_SuccessEx)   ( UWord val, UWord valEx );
  
  extern const HChar* VG_(strerror) ( UWord errnum );
  
@@ -10557,6 +10731,9 @@ index f8a5c3a..40e7372 100644
 +extern void* VG_(zos_le_realloc)  ( void* p, SizeT n );
 +extern void  VG_(zos_le_free)    ( void* p );
 +extern SizeT VG_(zos_le_size)    ( void* p );
++extern void  VG_(zos_cli_alloc_note)    ( void* p );
++extern void  VG_(zos_cli_freed_note)    ( void* p );
++extern Bool  VG_(zos_is_recent_cli_free)( void* p );
 +/* Can the core read [a, a+n)? (memory it has not seen) */
 +extern Bool VG_(zos_readable) ( Addr a, SizeT n );
 +/* Can the core read AND write [a, a+n)? (pipe round-trip check) */
@@ -10661,6 +10838,21 @@ index 67875ff..5bb31f3 100644
  extern Addr VG_(s390x_linux_SUBST_FOR_sigreturn);
  extern Addr VG_(s390x_linux_SUBST_FOR_rt_sigreturn);
  // Note: Long for the 2nd parameter because according to z-series ABI,
+diff --git a/coregrind/pub_core_transtab.h b/coregrind/pub_core_transtab.h
+index f151df9..4a31641 100644
+--- a/coregrind/pub_core_transtab.h
++++ b/coregrind/pub_core_transtab.h
+@@ -228,6 +228,10 @@ extern ULong VG_(get_SB_profile) ( SBProfEntry tops[], UInt n_tops );
+ //  Exported variables
+ extern Bool  VG_(ok_to_discard_translations);
+ 
++#if defined(VGP_s390x_zos)
++extern void  VG_(zos_set_transtab_amode31) ( Bool a31 );
++#endif
++
+ #endif   // __PUB_CORE_TRANSTAB_H
+ 
+ /*--------------------------------------------------------------------*/
 diff --git a/coregrind/pub_core_ume.h b/coregrind/pub_core_ume.h
 index 45626eb..db62a08 100644
 --- a/coregrind/pub_core_ume.h
@@ -10998,7 +11190,7 @@ index 4c97dd3..af3e311 100644
  #else
     VG_(printf)("\nWARNING: DRD has not yet been tested on this operating system.\n\n");
 diff --git a/drd/drd_malloc_wrappers.c b/drd/drd_malloc_wrappers.c
-index 682ba08..853b9a7 100644
+index 682ba08..affc396 100644
 --- a/drd/drd_malloc_wrappers.c
 +++ b/drd/drd_malloc_wrappers.c
 @@ -23,6 +23,10 @@
@@ -11034,7 +11226,7 @@ index 682ba08..853b9a7 100644
     tl_assert(p);
     success = DRD_(freelike_block)(tid, (Addr)p, True);
 +#if defined(VGO_zos)
-+   if (!success && VG_(zos_le_size)(p)) {
++   if (!success && !VG_(zos_is_recent_cli_free)(p) && VG_(zos_le_size)(p)) {
 +      VG_(zos_le_free)(p);
 +      return;
 +   }
@@ -11050,7 +11242,7 @@ index 682ba08..853b9a7 100644
     if (mc == NULL)
     {
 +#if defined(VGO_zos)
-+      if (VG_(zos_le_size)(p_old))
++      if (!VG_(zos_is_recent_cli_free)(p_old) && VG_(zos_le_size)(p_old))
 +         return VG_(zos_le_realloc)(p_old, new_size);
 +      return NULL;
 +#else
@@ -11089,7 +11281,7 @@ index 682ba08..853b9a7 100644
  }
  
 diff --git a/helgrind/hg_main.c b/helgrind/hg_main.c
-index 5aed987..52c343b 100644
+index 5aed987..1ef6e49 100644
 --- a/helgrind/hg_main.c
 +++ b/helgrind/hg_main.c
 @@ -35,6 +35,10 @@
@@ -11129,7 +11321,7 @@ index 5aed987..52c343b 100644
 +   if (!md) {
 +#if defined(VGO_zos)
 +      /* z/OS: a block LE handed out itself (e.g. strdup): LE's to free. */
-+      if (p && VG_(zos_le_size)(p))
++      if (p && !VG_(zos_is_recent_cli_free)(p) && VG_(zos_le_size)(p))
 +         VG_(zos_le_free)(p);
 +#endif
        return; /* apparently freeing a bogus address.  Oh well. */
@@ -11144,7 +11336,7 @@ index 5aed987..52c343b 100644
 -   if (!md)
 +   if (!md) {
 +#if defined(VGO_zos)
-+      if (VG_(zos_le_size)(payloadV))
++      if (!VG_(zos_is_recent_cli_free)(payloadV) && VG_(zos_le_size)(payloadV))
 +         return VG_(zos_le_realloc)(payloadV, new_size);
 +#endif
        return NULL; /* apparently realloc-ing a bogus address.  Oh well. */
@@ -11792,7 +11984,7 @@ index 8e5a22d..446eda5 100644
  
     if (MC_(clo_mc_level) >= 2) {
 diff --git a/memcheck/mc_malloc_wrappers.c b/memcheck/mc_malloc_wrappers.c
-index 737837d..a5c0b01 100644
+index 737837d..277a5c6 100644
 --- a/memcheck/mc_malloc_wrappers.c
 +++ b/memcheck/mc_malloc_wrappers.c
 @@ -28,6 +28,10 @@
@@ -11851,7 +12043,32 @@ index 737837d..a5c0b01 100644
     MC_(make_mem_noaccess)( mc->data-rzB, mc->szB + 2*rzB );
  
     /* Record where freed */
-@@ -524,6 +549,16 @@ void MC_(handle_free) ( ThreadId tid, Addr p, UInt rzB, MC_AllocKind kind )
+@@ -516,6 +541,24 @@ void record_freemismatch_error (ThreadId tid, MC_Chunk* mc)
+       tl_assert(0);
+ }
+ 
++#if defined(VGO_zos)
++/* Check whether 'a' falls strictly inside any live Memcheck allocation
++   (used only on the rare free/realloc miss path so an interior pointer
++   whose payload happens to look like an LE header is never delegated to
++   VG_(zos_le_free)). */
++static Bool mc_addr_in_live_malloc_list ( Addr a )
++{
++   MC_Chunk* mc;
++   VG_(HT_ResetIter)( MC_(malloc_list) );
++   while ((mc = VG_(HT_Next)( MC_(malloc_list) )) != NULL) {
++      if (VG_(addr_is_in_block)( a, mc->data, mc->szB,
++                                 MC_(Malloc_Redzone_SzB) ))
++         return True;
++   }
++   return False;
++}
++#endif
++
+ void MC_(handle_free) ( ThreadId tid, Addr p, UInt rzB, MC_AllocKind kind )
+ {
+    MC_Chunk* mc;
+@@ -524,6 +567,19 @@ void MC_(handle_free) ( ThreadId tid, Addr p, UInt rzB, MC_AllocKind kind )
  
     mc = VG_(HT_remove) ( MC_(malloc_list), (UWord)p );
     if (mc == NULL) {
@@ -11860,7 +12077,10 @@ index 737837d..a5c0b01 100644
 +         LE's to free. (The client's blocks are LE's heap's too, so never
 +         delegate a pointer quarantined in Memcheck's freed list â that is
 +         a double free.) */
-+      if (p && !MC_(get_freed_block_bracketting)(p) && VG_(zos_le_size)((void*)p)) {
++      if (p && !MC_(get_freed_block_bracketting)(p)
++          && !mc_addr_in_live_malloc_list(p)
++          && !VG_(zos_is_recent_cli_free)((void*)p)
++          && VG_(zos_le_size)((void*)p)) {
 +         VG_(zos_le_free)( (void*)p );
 +         return;
 +      }
@@ -11868,19 +12088,21 @@ index 737837d..a5c0b01 100644
        MC_(record_free_error) ( tid, p );
     } else {
        /* check if it is a matching free() / delete / delete [] */
-@@ -603,6 +638,11 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
+@@ -603,6 +659,13 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
     /* Remove the old block */
     old_mc = VG_(HT_remove) ( MC_(malloc_list), (UWord)p_old );
     if (old_mc == NULL) {
 +#     if defined(VGO_zos)
 +      if (!MC_(get_freed_block_bracketting)((Addr)p_old)
++          && !mc_addr_in_live_malloc_list((Addr)p_old)
++          && !VG_(zos_is_recent_cli_free)(p_old)
 +          && VG_(zos_le_size)(p_old))   /* (LE's own block: LE's realloc) */
 +         return VG_(zos_le_realloc)( p_old, new_szB );
 +#     endif
        MC_(record_free_error) ( tid, (Addr)p_old );
        /* We return to the program regardless. */
        return NULL;
-@@ -632,6 +672,13 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
+@@ -632,6 +695,13 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
  
        // Allocate a new chunk.
        // Re-allocation does not conserve alignment.
@@ -11894,7 +12116,7 @@ index 737837d..a5c0b01 100644
        new_mc = create_MC_Chunk( tid, a_new, new_szB, 0U, MC_AllocMalloc );
  
        // Now insert the new mc (with a new 'data' field) into malloc_list.
-@@ -640,8 +687,12 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
+@@ -640,8 +710,12 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
        /* Retained part is copied, red zones set as normal */
  
        /* Redzone at the front */
@@ -11907,7 +12129,7 @@ index 737837d..a5c0b01 100644
  
        /* payload */
        if (old_szB >= new_szB) {
-@@ -824,9 +875,12 @@ void MC_(create_mempool)(Addr pool, UInt rzB, Bool is_zeroed,
+@@ -824,9 +898,12 @@ void MC_(create_mempool)(Addr pool, UInt rzB, Bool is_zeroed,
        management is working correctly, anything pointer returned by
        VG_(malloc) should be noaccess as far as the client is
        concerned. */

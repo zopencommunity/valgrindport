@@ -254,7 +254,11 @@ static inline int rw_zos_decode_pdec(const unsigned char* bytes, unsigned int le
    unsigned int i, oi = 0;
    unsigned char last, sign;
    int neg = 0, started = 0;
-   if (!bytes || len == 0 || len > 16 || cap < 4) return 0;
+   if (!bytes || len == 0 || len > 16 || cap < 4) {
+      if (bad_off)  *bad_off  = 0;
+      if (bad_kind) *bad_kind = 'L';
+      return 0;
+   }
    for (i = 0; i < len - 1; i++) {
       unsigned char hi = (bytes[i] >> 4) & 0x0FU;
       unsigned char lo = bytes[i] & 0x0FU;
@@ -343,14 +347,23 @@ typedef struct {
    int op2_is_pdec;   /* 1 if op2 is read as COMP-3 */
 } RwZosDecInsn;
 
-/* Decode a 6-byte s390x packed-decimal instruction (AP/SP/MP/DP/CP/ZAP/SRP/ED/CVB).
+/* Helper: apply s390x AMODE-31 masking when amode31 != 0. */
+static inline unsigned long long rw_zos_amode_addr(unsigned long long a, int amode31)
+{
+   return amode31 ? (a & 0x7FFFFFFFULL) : a;
+}
+
+/* Decode an s390x decimal instruction (AP/SP/MP/DP/CP/ZAP/SRP/ED/EDMK/PACK/UNPK/MVO/CVB/CVBY/CVBG).
+   'insn_len' is the number of readable bytes at 'insn' (4 or 6).
    Returns 1 if recognized, 0 otherwise. */
 static inline int rw_zos_decode_ss_decimal(const unsigned char* insn,
+                                           unsigned int insn_len,
                                            const unsigned long long* gpr,
+                                           int amode31,
                                            RwZosDecInsn* out)
 {
    unsigned char op;
-   if (!insn || !gpr || !out) return 0;
+   if (!insn || insn_len < 4 || !gpr || !out) return 0;
    op = insn[0];
    out->mnem = (const char*)0;
    out->op1_addr = 0; out->op1_len = 0; out->op1_is_pdec = 0;
@@ -359,23 +372,44 @@ static inline int rw_zos_decode_ss_decimal(const unsigned char* insn,
       unsigned int x2 = insn[1] & 0x0FU;
       unsigned int b2 = (insn[2] >> 4) & 0x0FU;
       unsigned int d2 = ((unsigned int)(insn[2] & 0x0FU) << 8) | (unsigned int)insn[3];
+      unsigned long long base = b2 ? rw_zos_amode_addr(gpr[b2], amode31) : 0ULL;
+      unsigned long long idx  = x2 ? rw_zos_amode_addr(gpr[x2], amode31) : 0ULL;
       out->mnem = "CVB";
-      out->op2_addr = (b2 ? gpr[b2] : 0ULL) + (x2 ? gpr[x2] : 0ULL) + (unsigned long long)d2;
+      out->op2_addr = rw_zos_amode_addr(base + idx + (unsigned long long)d2, amode31);
       out->op2_len  = 8;
       out->op2_is_pdec = 1;
       return 1;
    }
+   if (insn_len < 6) return 0;
+   if (op == 0xE3 && (insn[5] == 0x06 || insn[5] == 0x0E)) {
+      /* CVBY (0xE3..06, 8B) / CVBG (0xE3..0E, 16B) RXY-a: 20-bit signed disp */
+      unsigned int x2  = insn[1] & 0x0FU;
+      unsigned int b2  = (insn[2] >> 4) & 0x0FU;
+      unsigned int dl2 = ((unsigned int)(insn[2] & 0x0FU) << 8) | (unsigned int)insn[3];
+      int          dh2 = (int)(signed char)insn[4];
+      long long    d2  = ((long long)dh2 << 12) | (long long)dl2;
+      unsigned long long base = b2 ? rw_zos_amode_addr(gpr[b2], amode31) : 0ULL;
+      unsigned long long idx  = x2 ? rw_zos_amode_addr(gpr[x2], amode31) : 0ULL;
+      out->mnem = (insn[5] == 0x0E) ? "CVBG" : "CVBY";
+      out->op2_addr = rw_zos_amode_addr((unsigned long long)((long long)(base + idx) + d2), amode31);
+      out->op2_len  = (insn[5] == 0x0E) ? 16 : 8;
+      out->op2_is_pdec = 1;
+      return 1;
+   }
    if (op == 0xFA || op == 0xFB || op == 0xFC || op == 0xFD
-       || op == 0xF9 || op == 0xF8 || op == 0xF0 || op == 0xDE) {
+       || op == 0xF9 || op == 0xF8 || op == 0xF0 || op == 0xDE || op == 0xDF
+       || op == 0xF1 || op == 0xF2 || op == 0xF3) {
       unsigned int l  = (unsigned int)insn[1];
       unsigned int b1 = (insn[2] >> 4) & 0x0FU;
       unsigned int d1 = ((unsigned int)(insn[2] & 0x0FU) << 8) | (unsigned int)insn[3];
       unsigned int b2 = (insn[4] >> 4) & 0x0FU;
       unsigned int d2 = ((unsigned int)(insn[4] & 0x0FU) << 8) | (unsigned int)insn[5];
-      out->op1_addr = (b1 ? gpr[b1] : 0ULL) + (unsigned long long)d1;
-      out->op2_addr = (b2 ? gpr[b2] : 0ULL) + (unsigned long long)d2;
-      if (op == 0xDE) {
-         out->mnem = "ED";
+      unsigned long long base1 = b1 ? rw_zos_amode_addr(gpr[b1], amode31) : 0ULL;
+      unsigned long long base2 = b2 ? rw_zos_amode_addr(gpr[b2], amode31) : 0ULL;
+      out->op1_addr = rw_zos_amode_addr(base1 + (unsigned long long)d1, amode31);
+      out->op2_addr = rw_zos_amode_addr(base2 + (unsigned long long)d2, amode31);
+      if (op == 0xDE || op == 0xDF) {
+         out->mnem = (op == 0xDF) ? "EDMK" : "ED";
          out->op1_len = l + 1;
          out->op1_is_pdec = 0;
          out->op2_len = 8; /* source length depends on pattern; inspect up to 8B */
@@ -385,13 +419,16 @@ static inline int rw_zos_decode_ss_decimal(const unsigned char* insn,
       out->op1_len = ((l >> 4) & 0x0FU) + 1;
       out->op2_len = (l & 0x0FU) + 1;
       switch (op) {
-         case 0xFA: out->mnem = "AP";  out->op1_is_pdec = 1; out->op2_is_pdec = 1; break;
-         case 0xFB: out->mnem = "SP";  out->op1_is_pdec = 1; out->op2_is_pdec = 1; break;
-         case 0xFC: out->mnem = "MP";  out->op1_is_pdec = 1; out->op2_is_pdec = 1; break;
-         case 0xFD: out->mnem = "DP";  out->op1_is_pdec = 1; out->op2_is_pdec = 1; break;
-         case 0xF9: out->mnem = "CP";  out->op1_is_pdec = 1; out->op2_is_pdec = 1; break;
-         case 0xF8: out->mnem = "ZAP"; out->op1_is_pdec = 0; out->op2_is_pdec = 1; break;
-         case 0xF0: out->mnem = "SRP"; out->op1_is_pdec = 1; out->op2_is_pdec = 0; break;
+         case 0xFA: out->mnem = "AP";   out->op1_is_pdec = 1; out->op2_is_pdec = 1; break;
+         case 0xFB: out->mnem = "SP";   out->op1_is_pdec = 1; out->op2_is_pdec = 1; break;
+         case 0xFC: out->mnem = "MP";   out->op1_is_pdec = 1; out->op2_is_pdec = 1; break;
+         case 0xFD: out->mnem = "DP";   out->op1_is_pdec = 1; out->op2_is_pdec = 1; break;
+         case 0xF9: out->mnem = "CP";   out->op1_is_pdec = 1; out->op2_is_pdec = 1; break;
+         case 0xF8: out->mnem = "ZAP";  out->op1_is_pdec = 0; out->op2_is_pdec = 1; break;
+         case 0xF0: out->mnem = "SRP";  out->op1_is_pdec = 1; out->op2_is_pdec = 0; break;
+         case 0xF1: out->mnem = "MVO";  out->op1_is_pdec = 0; out->op2_is_pdec = 0; break;
+         case 0xF2: out->mnem = "PACK"; out->op1_is_pdec = 0; out->op2_is_pdec = 0; break;
+         case 0xF3: out->mnem = "UNPK"; out->op1_is_pdec = 0; out->op2_is_pdec = 1; break;
          default:   return 0;
       }
       return 1;
@@ -399,7 +436,28 @@ static inline int rw_zos_decode_ss_decimal(const unsigned char* insn,
    return 0;
 }
 
-/* IBM z/OS VSAM RPL Return Code (RPLRTNCD / high byte of RPLFDBWD) -> name. */
+/* Parse an unprefixed 8-hex-digit IBM RPLFDBWD (e.g. "00080010").
+   Returns 1 if exact 8 hex digits followed by end/whitespace, 0 otherwise. */
+static inline int rw_zos_parse_hex8(const char* s, unsigned int* out)
+{
+   unsigned int v = 0, i;
+   if (!s) return 0;
+   for (i = 0; i < 8; i++) {
+      unsigned char c = (unsigned char)s[i];
+      unsigned int d;
+      if (c >= '0' && c <= '9') d = (unsigned int)(c - '0');
+      else if (c >= 'a' && c <= 'f') d = (unsigned int)(c - 'a' + 10);
+      else if (c >= 'A' && c <= 'F') d = (unsigned int)(c - 'A' + 10);
+      else return 0;
+      v = (v << 4) | d;
+   }
+   if (s[8] != '\0' && s[8] != ' ' && s[8] != '\t' && s[8] != '\n' && s[8] != '\r')
+      return 0;
+   if (out) *out = v;
+   return 1;
+}
+
+/* IBM z/OS VSAM RPL Return Code (RPLRTNCD = byte 1 of RPLFDBWD, IFGRPL+0x0D) -> name. */
 static inline const char* rw_zos_vsam_rc_name(unsigned int rc)
 {
    switch (rc & 0xFFU) {

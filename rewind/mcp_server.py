@@ -7,6 +7,8 @@ and static IBM LE CEEDUMP / IPCS 4160B FBS dump analysis to AI coding agents.
 Environment:
   VALGRIND_REWIND_BIN  Path to valgrind-rewind binary (default: valgrind-rewind)
 """
+from __future__ import annotations
+
 import json
 import os
 import shutil
@@ -97,17 +99,42 @@ def run_viewer(path: str, commands: str, is_dump: bool = False, quiet: bool = Fa
         return f"Error running {VIEWER}: {exc}"
 
 
+def _sanitize_commands(cmds: str) -> tuple[str, str | None]:
+    """Block file-writing commands (save <path>, ceedump <path>) from MCP callers."""
+    if len(cmds) > 4096:
+        return "", "Error: commands string exceeds 4096 characters"
+    for part in cmds.split(";"):
+        toks = part.strip().split()
+        if not toks:
+            continue
+        verb = toks[0].lower()
+        if verb == "save":
+            return "", "Error: 'save' command is disabled in MCP read-only mode"
+        if verb == "ceedump" and len(toks) > 1:
+            return "", "Error: 'ceedump <file>' file output is disabled in MCP read-only mode (use 'ceedump' without a path)"
+    return cmds, None
+
+
 def handle_tool(name: str, args: dict) -> str:
+    if not isinstance(args, dict):
+        return "Error: tool arguments must be a JSON object"
     path = str(args.get("path", ""))
     is_dump = bool(args.get("is_dump", False))
     if name == "rewind_info":
         return run_viewer(path, "abend; bt; dsn 16; syscalls 16", is_dump=is_dump, quiet=False)
     if name == "rewind_exec":
-        cmds = str(args.get("commands", ""))
+        cmds, err = _sanitize_commands(str(args.get("commands", "")))
+        if err:
+            return err
         return run_viewer(path, cmds, is_dump=is_dump, quiet=True)
     if name == "rewind_blame_var":
         expr = str(args.get("expr", "")).strip()
-        steps = max(1, min(8, int(args.get("steps", 1))))
+        if not expr:
+            return "Error: 'expr' is required"
+        try:
+            steps = max(1, min(8, int(args.get("steps", 1))))
+        except (TypeError, ValueError):
+            return "Error: 'steps' must be an integer between 1 and 8"
         rw_seq = "; ".join([f"rw {expr}"] * steps)
         cmds = f"p {expr}; pdec {expr}; who {expr}; {rw_seq}; bt; pdec {expr}"
         return run_viewer(path, cmds, is_dump=False, quiet=True)
@@ -128,11 +155,23 @@ def main() -> int:
             continue
         try:
             req = json.loads(line)
-        except Exception:
+        except Exception as exc:
+            send({
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"}
+            })
+            continue
+        if not isinstance(req, dict):
+            send({
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request"}
+            })
             continue
         mid = req.get("id")
         method = req.get("method", "")
-        params = req.get("params") or {}
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
         if method == "initialize":
             send({
                 "jsonrpc": "2.0",
@@ -140,7 +179,7 @@ def main() -> int:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "valgrind-rewind-mcp", "version": "0.14.0"}
+                    "serverInfo": {"name": "valgrind-rewind-mcp", "version": "0.15.0"}
                 }
             })
         elif method.startswith("notifications/"):
@@ -148,9 +187,14 @@ def main() -> int:
         elif method == "tools/list":
             send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
         elif method == "tools/call":
-            tname = params.get("name", "")
-            targs = params.get("arguments") or {}
-            out = handle_tool(tname, targs)
+            tname = str(params.get("name", ""))
+            targs = params.get("arguments")
+            if targs is None:
+                targs = {}
+            try:
+                out = handle_tool(tname, targs)
+            except Exception as exc:
+                out = f"Error executing tool '{tname}': {exc}"
             send({
                 "jsonrpc": "2.0",
                 "id": mid,

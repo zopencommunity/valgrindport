@@ -1996,19 +1996,21 @@ static void auto_blame ( Trace* t )
 
    /* S0C7 Data Exception auto-blame on SIGFPE (signal 8) */
    if (t->hdr.fatalsig == 8 && t->hdr.stop_ia >= 0x1000ULL) {
-      uint64_t cands[2] = { t->hdr.stop_ia, t->hdr.stop_ia - 6 };
+      uint64_t cands[3] = { t->hdr.stop_ia, t->hdr.stop_ia - 6, t->hdr.stop_ia - 4 };
       uint32_t ci;
       bool hit = false;
+      int  a31 = (t->hdr.stop_ia < 0x80000000ULL && (t->hdr.stop_gpr[14] & 0x80000000ULL)) ? 1 : 0;
       unsigned long long gprs[16];
       for (r = 0; r < 16; r++) gprs[r] = (unsigned long long)t->hdr.stop_gpr[r];
-      for (ci = 0; ci < 2; ci++) {
+      for (ci = 0; ci < 3; ci++) {
          uint8_t insn[6];
-         bool ok = true;
+         uint32_t ilen = 0;
          RwZosDecInsn di;
          for (r = 0; r < 6; r++) {
-            if (!vmem_read_byte(t, cands[ci] + r, &insn[r])) { ok = false; break; }
+            if (!vmem_read_byte(t, cands[ci] + r, &insn[r])) break;
+            ilen++;
          }
-         if (ok && rw_zos_decode_ss_decimal(insn, gprs, &di)) {
+         if (ilen >= 4 && rw_zos_decode_ss_decimal(insn, ilen, gprs, a31, &di)) {
             if (di.op2_is_pdec && auto_blame_s0c7_op(t, di.mnem, "op2", (uint64_t)di.op2_addr, di.op2_len))
                hit = true;
             if (di.op1_is_pdec && auto_blame_s0c7_op(t, di.mnem, "op1", (uint64_t)di.op1_addr, di.op1_len))
@@ -3267,22 +3269,47 @@ static uint64_t parse_expr ( Trace* t, const char* s, const char** endp,
 static void cmd_vsam ( Trace* t, const char* arg )
 {
    const char* p = skip_ws(arg ? arg : "");
-   uint32_t rc = 0, fdbk = 0, word = 0, comp = 0;
+   uint32_t funcd = 0, rc = 0, fdbk = 0, word = 0, comp = 0;
    const char* rcn;
    const char* fbn;
    if (!*p) {
-      printf("Usage: vsam <0xRPLFDBWD | rc fdbk | acb <code> | &var>\n");
+      printf("Usage: vsam <0xRPLFDBWD | 8hex | rc fdbk | acb <code> | @addr | &var>\n");
       return;
    }
    if ((p[0] == 'a' || p[0] == 'A') && (p[1] == 'c' || p[1] == 'C')
        && (p[2] == 'b' || p[2] == 'B') && (p[3] == ' ' || p[3] == '\t')) {
-      uint32_t err = (uint32_t)parse_val(t, skip_ws(p + 3), NULL, NULL) & 0xFFU;
-      const char* an = rw_zos_vsam_acberflg_name(err);
+      bool ok = false;
+      const char* ap = skip_ws(p + 3);
+      uint32_t err = (uint32_t)parse_val(t, ap, NULL, &ok) & 0xFFU;
+      const char* an;
+      if (!ok) {
+         printf("vsam: invalid ACBERFLG value '%s'\n", ap);
+         return;
+      }
+      an = rw_zos_vsam_acberflg_name(err);
       printf("  VSAM ACBERFLG 0x%02x (%u): %s\n",
              err, err, an ? an : "unknown OPEN/CLOSE ACB error code");
       return;
    }
-   if (*p == '&' || is_id_start(*p)) {
+   if (*p == '@') {
+      bool ok = false;
+      uint64_t a = parse_val(t, skip_ws(p + 1), NULL, &ok);
+      uint8_t raw[4];
+      int i;
+      if (!ok || !a) {
+         printf("vsam: invalid RPLFDBWD address '%s'\n", p);
+         return;
+      }
+      for (i = 0; i < 4; i++) {
+         if (!vmem_read_byte(t, a + (uint64_t)i, &raw[i])) {
+            printf("vsam: address 0x%" PRIx64 " (+%d) not in trace memory snapshot\n", a, i);
+            return;
+         }
+      }
+      word = ((uint32_t)raw[0] << 24) | ((uint32_t)raw[1] << 16)
+           | ((uint32_t)raw[2] << 8)  | (uint32_t)raw[3];
+      printf("  RPLFDBWD @ 0x%" PRIx64 " = 0x%08x\n", a, word);
+   } else if (*p == '&' || (is_id_start(*p) && !rw_zos_parse_hex8(p, NULL))) {
       bool ok = true;
       uint64_t ssz = 0;
       uint64_t a = parse_expr(t, p, NULL, &ok, &ssz);
@@ -3302,37 +3329,54 @@ static void cmd_vsam ( Trace* t, const char* arg )
            | ((uint32_t)raw[2] << 8)  | (uint32_t)raw[3];
       printf("  RPLFDBWD @ 0x%" PRIx64 " = 0x%08x\n", a, word);
    } else {
-      const char* q = NULL;
-      uint64_t v1 = parse_val(t, p, &q, NULL);
-      const char* r = q ? skip_ws(q) : "";
-      if (*r) {
-         uint64_t v2 = parse_val(t, r, NULL, NULL);
-         rc   = (uint32_t)(v1 & 0xFFU);
-         fdbk = (uint32_t)(v2 & 0xFFU);
-         word = (rc << 24) | fdbk;
-      } else if (v1 > 0xFFFFFFFFULL) {
-         uint8_t raw[4];
-         int i;
-         for (i = 0; i < 4; i++) {
-            if (!vmem_read_byte(t, v1 + (uint64_t)i, &raw[i])) {
-               printf("vsam: address 0x%" PRIx64 " (+%d) not in trace memory snapshot\n", v1, i);
+      unsigned int h8 = 0;
+      if (rw_zos_parse_hex8(p, &h8)) {
+         word = (uint32_t)h8;
+      } else {
+         bool ok1 = false;
+         const char* q = NULL;
+         uint64_t v1 = parse_val(t, p, &q, &ok1);
+         const char* r = q ? skip_ws(q) : "";
+         if (!ok1) {
+            printf("vsam: invalid RPLFDBWD value '%s'\n", p);
+            return;
+         }
+         if (*r) {
+            bool ok2 = false;
+            uint64_t v2 = parse_val(t, r, NULL, &ok2);
+            if (!ok2) {
+               printf("vsam: invalid RPLERRCD value '%s'\n", r);
                return;
             }
+            rc   = (uint32_t)(v1 & 0xFFU);
+            fdbk = (uint32_t)(v2 & 0xFFU);
+            word = (rc << 16) | fdbk;
+         } else if (v1 > 0xFFFFFFFFULL) {
+            uint8_t raw[4];
+            int i;
+            for (i = 0; i < 4; i++) {
+               if (!vmem_read_byte(t, v1 + (uint64_t)i, &raw[i])) {
+                  printf("vsam: address 0x%" PRIx64 " (+%d) not in trace memory snapshot\n", v1, i);
+                  return;
+               }
+            }
+            word = ((uint32_t)raw[0] << 24) | ((uint32_t)raw[1] << 16)
+                 | ((uint32_t)raw[2] << 8)  | (uint32_t)raw[3];
+            printf("  RPLFDBWD @ 0x%" PRIx64 " = 0x%08x\n", v1, word);
+         } else {
+            word = (uint32_t)v1;
          }
-         word = ((uint32_t)raw[0] << 24) | ((uint32_t)raw[1] << 16)
-              | ((uint32_t)raw[2] << 8)  | (uint32_t)raw[3];
-         printf("  RPLFDBWD @ 0x%" PRIx64 " = 0x%08x\n", v1, word);
-      } else {
-         word = (uint32_t)v1;
       }
    }
-   rc   = (word >> 24) & 0xFFU;
-   comp = (word >> 16) & 0xFFU;
-   fdbk = word & 0xFFU;
-   rcn  = rw_zos_vsam_rc_name(rc);
-   fbn  = rw_zos_vsam_fdbk_name(rc, fdbk);
-   printf("  VSAM RPLFDBWD 0x%08x: RPLRTNCD=0x%02x (%u: %s), comp=0x%02x, RPLERRCD=0x%02x (%u: %s)\n",
-          word, rc, rc, rcn ? rcn : "unknown", comp,
+   /* IBM IFGRPL RPLFDBWD (+0x0C): Byte 0=RPLFUNCD, Byte 1=RPLRTNCD, Byte 2=RPLCMPON, Byte 3=RPLERRCD */
+   funcd = (word >> 24) & 0xFFU;
+   rc    = (word >> 16) & 0xFFU;
+   comp  = (word >> 8)  & 0xFFU;
+   fdbk  = word & 0xFFU;
+   rcn   = rw_zos_vsam_rc_name(rc);
+   fbn   = rw_zos_vsam_fdbk_name(rc, fdbk);
+   printf("  VSAM RPLFDBWD 0x%08x: func=0x%02x, RPLRTNCD=0x%02x (%u: %s), comp=0x%02x, RPLERRCD=0x%02x (%u: %s)\n",
+          word, funcd, rc, rc, rcn ? rcn : "unknown", comp,
           fdbk, fdbk, fbn ? fbn : "unknown reason code");
 }
 

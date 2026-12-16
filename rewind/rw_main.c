@@ -236,11 +236,11 @@ static Addr*        t_ip        = NULL;
 static Addr*        t_sp        = NULL;
 static Addr*        t_lr        = NULL;
 
-/* Staging state for 16-byte / guarded / CAS pre+post store logging */
+/* Staging state for 1..32-byte (16B store / guarded / CAS / native decimal) pre+post store logging */
 static Addr         pending_addr = 0;
 static SizeT        pending_sz   = 0;
 static Addr         pending_ip   = 0;
-static ULong        pending_old[2];
+static UChar        pending_old_bytes[32];
 
 /* Per-thread staging state for native syscalls (pre_mem_write -> post_mem_write) */
 #define SYS_STAGE_MAX 65536
@@ -583,32 +583,40 @@ static void VG_REGPARM(3) rw_log_mem_pre ( Addr addr, SizeT sz, Addr ip )
    pending_addr = 0;
    pending_sz   = 0;
    pending_ip   = ip;
-   if (sz == 16) {
-      if (read_writable_mem_val(addr, 8, &pending_old[0])
-          && read_writable_mem_val(addr + 8, 8, &pending_old[1])) {
-         pending_addr = addr;
-         pending_sz   = 16;
-      }
-   } else if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
-      if (read_writable_mem_val(addr, sz, &pending_old[0])) {
-         pending_addr = addr;
-         pending_sz   = sz;
-      }
+   if (sz >= 1 && sz <= sizeof(pending_old_bytes) && addr
+       && VG_(zos_readable)(addr, sz)) {
+      VG_(memcpy)(pending_old_bytes, (const void*)addr, sz);
+      pending_addr = addr;
+      pending_sz   = sz;
    }
 }
 
 static void rw_log_mem_post ( void )
 {
-   ULong nv0 = 0, nv1 = 0;
-   if (!rw_recording || !pending_addr) return;
-   if (pending_sz == 16) {
-      if (read_mem_val(pending_addr, 8, &nv0) && nv0 != pending_old[0])
-         rw_append_store(pending_addr, pending_old[0], nv0, 8, pending_ip, 0, NULL);
-      if (read_mem_val(pending_addr + 8, 8, &nv1) && nv1 != pending_old[1])
-         rw_append_store(pending_addr + 8, pending_old[1], nv1, 8, pending_ip, 0, NULL);
-   } else if (read_mem_val(pending_addr, pending_sz, &nv0)
-              && nv0 != pending_old[0]) {
-      rw_append_store(pending_addr, pending_old[0], nv0, pending_sz, pending_ip, 0, NULL);
+   UChar nv_bytes[32];
+   SizeT off = 0;
+   if (!rw_recording || !pending_addr || pending_sz == 0
+       || pending_sz > sizeof(nv_bytes)) {
+      pending_addr = 0;
+      pending_sz   = 0;
+      pending_ip   = 0;
+      return;
+   }
+   if (VG_(zos_readable)(pending_addr, pending_sz)) {
+      VG_(memcpy)(nv_bytes, (const void*)pending_addr, pending_sz);
+      while (off < pending_sz) {
+         SizeT rem = pending_sz - off;
+         SizeT chunk = (rem >= 8) ? 8 : (rem >= 4) ? 4 : (rem >= 2) ? 2 : 1;
+         ULong ov = 0, nv = 0;
+         SizeT k;
+         for (k = 0; k < chunk; k++) {
+            ov = (ov << 8) | (ULong)pending_old_bytes[off + k];
+            nv = (nv << 8) | (ULong)nv_bytes[off + k];
+         }
+         if (ov != nv)
+            rw_append_store(pending_addr + off, ov, nv, chunk, pending_ip, 0, NULL);
+         off += chunk;
+      }
    }
    pending_addr = 0;
    pending_sz   = 0;
@@ -621,8 +629,14 @@ static void rw_pre_mem_write ( CorePart part, ThreadId tid, const HChar* s,
 {
    SysStage* st;
    (void)part;
-   if (!rw_recording || !store_ring || !sys_stage || !a || !len) return;
    if (tid < 1 || tid >= VG_N_THREADS) return;
+   if (!rw_recording || !store_ring || !sys_stage || !a || !len) {
+      if (sys_stage) {
+         sys_stage[tid].addr = 0;
+         sys_stage[tid].len  = 0;
+      }
+      return;
+   }
    if (len > SYS_STAGE_MAX) len = SYS_STAGE_MAX;
    st = &sys_stage[tid];
    if (VG_(zos_readable)(a, len)) {
@@ -697,7 +711,7 @@ static void rw_on_zos_event ( ThreadId tid, UInt kind, const HChar* name,
    }
 }
 
-static void rw_on_signal ( ThreadId tid, Int sigNo, Bool alt_stack )
+static void rw_handle_control_signal ( ThreadId tid, Int sigNo, Bool consumed_dfl )
 {
    const HChar* sn = VG_(signame)(sigNo);
    if (clo_record_sig > 0 && sigNo == clo_record_sig) {
@@ -711,20 +725,52 @@ static void rw_on_signal ( ThreadId tid, Int sigNo, Bool alt_stack )
                       next_rec ? "standby recording ARMED"
                                : "standby recording PAUSED", 0);
       rw_recording = next_rec;
-      VG_(umsg)("Rewind standby: recording %s via %s (toggle #%u; exec=%llu, stores=%llu)\n",
+      if (!rw_recording && sys_stage) {
+         UInt ti;
+         for (ti = 0; ti < VG_N_THREADS; ti++) {
+            sys_stage[ti].addr = 0;
+            sys_stage[ti].len  = 0;
+         }
+      }
+      VG_(umsg)("Rewind standby: recording %s via %s%s (toggle #%u; exec=%llu, stores=%llu)\n",
                 rw_recording ? "ARMED" : "PAUSED",
-                sn ? sn : "signal", rw_rec_toggles,
-                g_exec_seq, g_store_seq);
-      if (!rw_recording && clo_save_file && clo_snapshot_sig != clo_record_sig) {
+                sn ? sn : "signal",
+                consumed_dfl ? " [SIG_DFL intercepted]" : "",
+                rw_rec_toggles, g_exec_seq, g_store_seq);
+      if (!rw_recording && clo_save_file) {
          rw_take_live_snapshot(tid, NULL, "standby-pause");
       }
+      return;
    }
-   rw_record_event(tid, RW_EV_SIGNAL, sn ? sn : "SIG",
-                   (ULong)(UInt)sigNo, alt_stack ? 1ULL : 0ULL, 0, 0, 0,
-                   "delivered", 0);
    if (clo_snapshot_sig > 0 && sigNo == clo_snapshot_sig) {
       rw_take_live_snapshot(tid, NULL, sn ? sn : "snapshot-signal");
    }
+}
+
+/* Intercept --record-on-signal / --snapshot-sig before default_action() so
+   daemons that did not install a SIGUSR1/SIGUSR2 handler stay alive. */
+static Bool rw_on_signal_intercept ( ThreadId tid, Int sigNo, Bool is_dfl )
+{
+   if (!is_dfl) return False; /* guest installed a handler: rw_on_signal will run */
+   if ((clo_record_sig > 0 && sigNo == clo_record_sig)
+       || (clo_snapshot_sig > 0 && sigNo == clo_snapshot_sig)) {
+      const HChar* sn = VG_(signame)(sigNo);
+      rw_handle_control_signal(tid, sigNo, True);
+      rw_record_event(tid, RW_EV_SIGNAL, sn ? sn : "SIG",
+                      (ULong)(UInt)sigNo, 0ULL, 0, 0, 0,
+                      "intercepted (SIG_DFL)", 0);
+      return True;
+   }
+   return False;
+}
+
+static void rw_on_signal ( ThreadId tid, Int sigNo, Bool alt_stack )
+{
+   const HChar* sn = VG_(signame)(sigNo);
+   rw_handle_control_signal(tid, sigNo, False);
+   rw_record_event(tid, RW_EV_SIGNAL, sn ? sn : "SIG",
+                   (ULong)(UInt)sigNo, alt_stack ? 1ULL : 0ULL, 0, 0, 0,
+                   "delivered", 0);
 }
 
 static void rw_post_mem_write ( CorePart part, ThreadId tid, Addr a, SizeT len )
@@ -1621,17 +1667,21 @@ static void rw_auto_blame ( void )
 
    /* S0C7 Data Exception auto-blame on SIGFPE (signal 8) */
    if (rw_last_fatalsig == 8 && stop_regs.guest_IA >= 0x1000UL) {
-      Addr cands[2] = { stop_regs.guest_IA, stop_regs.guest_IA - 6 };
+      Addr cands[3] = { stop_regs.guest_IA, stop_regs.guest_IA - 6, stop_regs.guest_IA - 4 };
       UInt ci;
       Bool hit = False;
+      Int  a31 = VG_(zos_in_amode31)(stop_regs_tid) ? 1 : 0;
       unsigned long long gprs[16];
       for (r = 0; r < 16; r++) gprs[r] = (unsigned long long)get_stop_gpr(r);
-      for (ci = 0; ci < 2; ci++) {
+      for (ci = 0; ci < 3; ci++) {
          UChar insn[6];
+         UInt  ilen = 0;
          RwZosDecInsn di;
-         if (!VG_(zos_readable)(cands[ci], 6)) continue;
-         VG_(memcpy)(insn, (const void*)cands[ci], 6);
-         if (rw_zos_decode_ss_decimal(insn, gprs, &di)) {
+         if (VG_(zos_readable)(cands[ci], 6))      ilen = 6;
+         else if (VG_(zos_readable)(cands[ci], 4)) ilen = 4;
+         else continue;
+         VG_(memcpy)(insn, (const void*)cands[ci], ilen);
+         if (rw_zos_decode_ss_decimal(insn, ilen, gprs, a31, &di)) {
             if (di.op2_is_pdec && rw_auto_blame_s0c7_op(di.mnem, "op2", (Addr)di.op2_addr, di.op2_len))
                hit = True;
             if (di.op1_is_pdec && rw_auto_blame_s0c7_op(di.mnem, "op1", (Addr)di.op1_addr, di.op1_len))
@@ -3510,16 +3560,20 @@ static void rw_save_trace ( const HChar* path )
    if (has_stop_regs && stop_regs.guest_IA >= 0x1000UL) {
       rw_save_add_range(mem_set, &n_mems, stop_regs.guest_IA - 8, 24);
       if (rw_last_fatalsig == 8) {
-         Addr cands[2] = { stop_regs.guest_IA, stop_regs.guest_IA - 6 };
+         Addr cands[3] = { stop_regs.guest_IA, stop_regs.guest_IA - 6, stop_regs.guest_IA - 4 };
          UInt ci, rr;
+         Int  a31 = VG_(zos_in_amode31)(stop_regs_tid) ? 1 : 0;
          unsigned long long gprs[16];
          for (rr = 0; rr < 16; rr++) gprs[rr] = (unsigned long long)get_stop_gpr(rr);
-         for (ci = 0; ci < 2; ci++) {
+         for (ci = 0; ci < 3; ci++) {
             UChar insn[6];
+            UInt  ilen = 0;
             RwZosDecInsn di;
-            if (!VG_(zos_readable)(cands[ci], 6)) continue;
-            VG_(memcpy)(insn, (const void*)cands[ci], 6);
-            if (rw_zos_decode_ss_decimal(insn, gprs, &di)) {
+            if (VG_(zos_readable)(cands[ci], 6))      ilen = 6;
+            else if (VG_(zos_readable)(cands[ci], 4)) ilen = 4;
+            else continue;
+            VG_(memcpy)(insn, (const void*)cands[ci], ilen);
+            if (rw_zos_decode_ss_decimal(insn, ilen, gprs, a31, &di)) {
                if (di.op1_addr && di.op1_len)
                   rw_save_add_range(mem_set, &n_mems, (Addr)di.op1_addr, di.op1_len);
                if (di.op2_addr && di.op2_len)
@@ -4261,22 +4315,41 @@ static ULong parse_val ( const HChar* s, const HChar** endp )
 static void rw_cmd_vsam ( const HChar* arg )
 {
    const HChar* p = skip_ws(arg ? arg : "");
-   UInt rc = 0, fdbk = 0, word = 0, comp = 0;
+   UInt funcd = 0, rc = 0, fdbk = 0, word = 0, comp = 0;
    const HChar* rcn;
    const HChar* fbn;
    if (!*p) {
-      VG_(umsg)("Usage: vsam <0xRPLFDBWD | rc fdbk | acb <code> | &var>\n");
+      VG_(umsg)("Usage: vsam <0xRPLFDBWD | 8hex | rc fdbk | acb <code> | @addr | &var>\n");
       return;
    }
    if ((p[0] == 'a' || p[0] == 'A') && (p[1] == 'c' || p[1] == 'C')
        && (p[2] == 'b' || p[2] == 'B') && (p[3] == ' ' || p[3] == '\t')) {
-      UInt err = (UInt)parse_val(skip_ws(p + 3), NULL) & 0xFFU;
-      const HChar* an = rw_zos_vsam_acberflg_name(err);
+      Bool ok = False;
+      const HChar* ap = skip_ws(p + 3);
+      UInt err = (UInt)parse_val_checked(ap, NULL, &ok) & 0xFFU;
+      const HChar* an;
+      if (!ok) {
+         VG_(umsg)("vsam: invalid ACBERFLG value '%s'\n", ap);
+         return;
+      }
+      an = rw_zos_vsam_acberflg_name(err);
       VG_(umsg)("  VSAM ACBERFLG 0x%02x (%u): %s\n",
                 err, err, an ? an : "unknown OPEN/CLOSE ACB error code");
       return;
    }
-   if (*p == '&' || rw_is_ident_start(*p)) {
+   if (*p == '@') {
+      Bool ok = False;
+      Addr a = (Addr)parse_val_checked(skip_ws(p + 1), NULL, &ok);
+      UChar raw[4];
+      if (!ok || !a || !VG_(zos_readable)(a, 4)) {
+         VG_(umsg)("vsam: unreadable RPLFDBWD address '%s'\n", p);
+         return;
+      }
+      VG_(memcpy)(raw, (const void*)a, 4);
+      word = ((UInt)raw[0] << 24) | ((UInt)raw[1] << 16)
+           | ((UInt)raw[2] << 8)  | (UInt)raw[3];
+      VG_(umsg)("  RPLFDBWD @ 0x%lx = 0x%08x\n", a, word);
+   } else if (*p == '&' || (rw_is_ident_start(*p) && !rw_zos_parse_hex8(p, NULL))) {
       Bool ok = True;
       SizeT ssz = 0;
       Addr a = (Addr)parse_expr_checked(p, NULL, &ok, &ssz);
@@ -4290,31 +4363,48 @@ static void rw_cmd_vsam ( const HChar* arg )
            | ((UInt)raw[2] << 8)  | (UInt)raw[3];
       VG_(umsg)("  RPLFDBWD @ 0x%lx = 0x%08x\n", a, word);
    } else {
-      const HChar* q = NULL;
-      ULong v1 = parse_val(p, &q);
-      const HChar* r = q ? skip_ws(q) : "";
-      if (*r) {
-         ULong v2 = parse_val(r, NULL);
-         rc   = (UInt)(v1 & 0xFFU);
-         fdbk = (UInt)(v2 & 0xFFU);
-         word = (rc << 24) | fdbk;
-      } else if (v1 > 0xFFFFFFFFULL && VG_(zos_readable)((Addr)v1, 4)) {
-         UChar raw[4];
-         VG_(memcpy)(raw, (const void*)(Addr)v1, 4);
-         word = ((UInt)raw[0] << 24) | ((UInt)raw[1] << 16)
-              | ((UInt)raw[2] << 8)  | (UInt)raw[3];
-         VG_(umsg)("  RPLFDBWD @ 0x%llx = 0x%08x\n", v1, word);
+      unsigned int h8 = 0;
+      if (rw_zos_parse_hex8(p, &h8)) {
+         word = (UInt)h8;
       } else {
-         word = (UInt)v1;
+         Bool ok1 = False;
+         const HChar* q = NULL;
+         ULong v1 = parse_val_checked(p, &q, &ok1);
+         const HChar* r = q ? skip_ws(q) : "";
+         if (!ok1) {
+            VG_(umsg)("vsam: invalid RPLFDBWD value '%s'\n", p);
+            return;
+         }
+         if (*r) {
+            Bool ok2 = False;
+            ULong v2 = parse_val_checked(r, NULL, &ok2);
+            if (!ok2) {
+               VG_(umsg)("vsam: invalid RPLERRCD value '%s'\n", r);
+               return;
+            }
+            rc   = (UInt)(v1 & 0xFFU);
+            fdbk = (UInt)(v2 & 0xFFU);
+            word = (rc << 16) | fdbk;
+         } else if (v1 > 0xFFFFFFFFULL && VG_(zos_readable)((Addr)v1, 4)) {
+            UChar raw[4];
+            VG_(memcpy)(raw, (const void*)(Addr)v1, 4);
+            word = ((UInt)raw[0] << 24) | ((UInt)raw[1] << 16)
+                 | ((UInt)raw[2] << 8)  | (UInt)raw[3];
+            VG_(umsg)("  RPLFDBWD @ 0x%llx = 0x%08x\n", v1, word);
+         } else {
+            word = (UInt)v1;
+         }
       }
    }
-   rc   = (word >> 24) & 0xFFU;
-   comp = (word >> 16) & 0xFFU;
-   fdbk = word & 0xFFU;
-   rcn  = rw_zos_vsam_rc_name(rc);
-   fbn  = rw_zos_vsam_fdbk_name(rc, fdbk);
-   VG_(umsg)("  VSAM RPLFDBWD 0x%08x: RPLRTNCD=0x%02x (%u: %s), comp=0x%02x, RPLERRCD=0x%02x (%u: %s)\n",
-             word, rc, rc, rcn ? rcn : "unknown", comp,
+   /* IBM IFGRPL RPLFDBWD (+0x0C): Byte 0=RPLFUNCD, Byte 1=RPLRTNCD, Byte 2=RPLCMPON, Byte 3=RPLERRCD */
+   funcd = (word >> 24) & 0xFFU;
+   rc    = (word >> 16) & 0xFFU;
+   comp  = (word >> 8)  & 0xFFU;
+   fdbk  = word & 0xFFU;
+   rcn   = rw_zos_vsam_rc_name(rc);
+   fbn   = rw_zos_vsam_fdbk_name(rc, fdbk);
+   VG_(umsg)("  VSAM RPLFDBWD 0x%08x: func=0x%02x, RPLRTNCD=0x%02x (%u: %s), comp=0x%02x, RPLERRCD=0x%02x (%u: %s)\n",
+             word, funcd, rc, rc, rcn ? rcn : "unknown", comp,
              fdbk, fdbk, fbn ? fbn : "unknown reason code");
 }
 
@@ -5362,6 +5452,39 @@ static IRSB* rw_instrument ( VgCallbackClosure* closure,
             break;
          }
 
+         case Ist_Dirty: {
+            /* Log writes performed by VEX dirty helpers (notably z/OS native
+               decimal instructions AP/SP/MP/DP/ZAP/PACK/UNPK/MVO/SRP/ED/PKA)
+               so COBOL packed-decimal mutations are recorded in the undo log. */
+            IRDirty* d = st->Ist.Dirty.details;
+            if (d->mAddr && d->mSize > 0 && d->mSize <= 32
+                && (d->mFx == Ifx_Write || d->mFx == Ifx_Modify)) {
+               if (!splr_synced) {
+                  emit_sync_splr(sbOut);
+                  splr_synced = True;
+               }
+               IRDirty* dpre = unsafeIRDirty_0_N(
+                  3, "rw_log_mem_pre",
+                  VG_(fnptr_to_fnentry)(&rw_log_mem_pre),
+                  mkIRExprVec_3(d->mAddr, mkIRExpr_HWord((SizeT)d->mSize),
+                                mkIRExpr_HWord(cur_sb_cia)));
+               IRDirty* dpost = unsafeIRDirty_0_N(
+                  0, "rw_log_mem_post",
+                  VG_(fnptr_to_fnentry)(&rw_log_mem_post),
+                  mkIRExprVec_0());
+               if (d->guard) {
+                  dpre->guard  = d->guard;
+                  dpost->guard = d->guard;
+               }
+               addStmtToIRSB(sbOut, IRStmt_Dirty(dpre));
+               addStmtToIRSB(sbOut, st);
+               addStmtToIRSB(sbOut, IRStmt_Dirty(dpost));
+            } else {
+               addStmtToIRSB(sbOut, st);
+            }
+            break;
+         }
+
          default:
             addStmtToIRSB(sbOut, st);
             break;
@@ -5419,23 +5542,27 @@ static Bool rw_process_cmd_line_option ( const HChar* arg )
    }
    else if VG_STR_CLO (arg, "--snapshot-sig",    optval) {
       if (optval) {
+         Int sv = 0;
          if (VG_(strcmp)(optval, "USR1") == 0 || VG_(strcmp)(optval, "SIGUSR1") == 0)
-            clo_snapshot_sig = VKI_SIGUSR1;
+            sv = VKI_SIGUSR1;
          else if (VG_(strcmp)(optval, "USR2") == 0 || VG_(strcmp)(optval, "SIGUSR2") == 0)
-            clo_snapshot_sig = VKI_SIGUSR2;
+            sv = VKI_SIGUSR2;
          else
-            clo_snapshot_sig = (Int)parse_val(optval, NULL);
+            sv = (Int)parse_val(optval, NULL);
+         if (sv > 0 && sv <= 64) clo_snapshot_sig = sv;
       }
    }
    else if (VG_STR_CLO (arg, "--record-sig", optval)
             || VG_STR_CLO (arg, "--record-on-signal", optval)) {
       if (optval) {
+         Int sv = 0;
          if (VG_(strcmp)(optval, "USR1") == 0 || VG_(strcmp)(optval, "SIGUSR1") == 0)
-            clo_record_sig = VKI_SIGUSR1;
+            sv = VKI_SIGUSR1;
          else if (VG_(strcmp)(optval, "USR2") == 0 || VG_(strcmp)(optval, "SIGUSR2") == 0)
-            clo_record_sig = VKI_SIGUSR2;
+            sv = VKI_SIGUSR2;
          else
-            clo_record_sig = (Int)parse_val(optval, NULL);
+            sv = (Int)parse_val(optval, NULL);
+         if (sv > 0 && sv <= 64) clo_record_sig = sv;
       }
    }
    else if VG_STR_CLO (arg, "--stop-at",         clo_stop_at) {
@@ -5547,6 +5674,7 @@ static void rw_post_clo_init ( void )
    VG_(track_new_mem_mmap)       (rw_new_mem_mmap);
    VG_(track_zos_native_post)    (rw_zos_native_post);
    VG_(track_pre_deliver_signal) (rw_on_signal);
+   VG_(zos_set_sig_intercept_cb) (rw_on_signal_intercept);
    VG_(zos_set_event_cb)         (rw_on_zos_event);
    VG_(atfork)                   (NULL, NULL, rw_atfork_child);
    if (sys_ring) {

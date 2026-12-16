@@ -10,14 +10,16 @@
 //*   valgrind-rewind --dap job.<pid>.rw    (VS Code)
 //*   python3 mcp_server.py                 (AI debugging agent)
 //*--------------------------------------------------------------------
-//MEMCHECK EXEC PGM=BPXBATCH,REGION=0M,
-//         PARM='SH . $ZOPEN_HOME/etc/zopen-config;
-//         valgrind --leak-check=full --track-origins=yes
-//         /path/to/my_batch_app arg1'
+//MEMCHECK EXEC PGM=BPXBATCH,REGION=0M
 //STDENV   DD *
 ZOPEN_HOME=/home/user/zopen
 TMPDIR=/home/user/tmp
 _BPXK_AUTOCVT=ON
+/*
+//STDPARM  DD *
+SH . $ZOPEN_HOME/etc/zopen-config;
+valgrind --leak-check=full --track-origins=yes
+  /path/to/my_batch_app arg1
 /*
 //STDOUT   DD SYSOUT=*
 //STDERR   DD SYSOUT=*

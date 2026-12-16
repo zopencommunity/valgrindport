@@ -4,9 +4,10 @@
       - SIGUSR1 arms recording: active_phase() writes g_active=222 -> 333
       - Second SIGUSR1 pauses recording & writes standby-pause snapshot
       - post_phase() writes g_post=444 (after pause)
-   2. VSAM RPLFDBWD (0x08000010 = Record not found, 0x08000008 = Duplicate key,
-      0x0C000004 = Read I/O error on data component) + ACBERFLG (0xA8) decoding
-      both from literal hex and from live/rewound memory (&g_rplfdbwd). */
+   2. VSAM RPLFDBWD (IBM IFGRPL+0x0C: byte0=RPLFUNCD, byte1=RPLRTNCD,
+      byte2=RPLCMPON, byte3=RPLERRCD; e.g. 0x00080010 = Record not found,
+      0x00080008 = Duplicate key, 0x000C0004 = Read I/O error on data component)
+      + ACBERFLG (0xA8) decoding both from literal hex and from live/rewound memory. */
 #define _XOPEN_SOURCE 600
 #include <signal.h>
 #include <stdint.h>
@@ -16,7 +17,7 @@
 volatile uint64_t g_idle     = 0;
 volatile uint64_t g_active   = 0;
 volatile uint64_t g_post     = 0;
-volatile uint32_t g_rplfdbwd = 0x08000010U; /* RPLRTNCD=0x08, RPLERRCD=0x10 (No record found) */
+volatile uint32_t g_rplfdbwd = 0x00080010U; /* RPLFUNCD=0x00, RPLRTNCD=0x08, RPLCMPON=0x00, RPLERRCD=0x10 (No record found) */
 static volatile sig_atomic_t g_usr1_cnt = 0;
 
 static void on_usr1(int sig)
@@ -35,7 +36,7 @@ __attribute__((noinline))
 static void active_phase(void)
 {
    g_active = 222;
-   g_rplfdbwd = 0x08000008U; /* Duplicate key */
+   g_rplfdbwd = 0x00080008U; /* Duplicate key */
    g_active = 333;
 }
 
@@ -45,13 +46,16 @@ static void post_phase(void)
    g_post = 444;
 }
 
-int main(void)
+int main(int argc, char** argv)
 {
-   struct sigaction sa;
-   memset(&sa, 0, sizeof(sa));
-   sa.sa_handler = on_usr1;
-   sigemptyset(&sa.sa_mask);
-   sigaction(SIGUSR1, &sa, NULL);
+   int no_handler = (argc > 1 && strcmp(argv[1], "--no-handler") == 0);
+   if (!no_handler) {
+      struct sigaction sa;
+      memset(&sa, 0, sizeof(sa));
+      sa.sa_handler = on_usr1;
+      sigemptyset(&sa.sa_mask);
+      sigaction(SIGUSR1, &sa, NULL);
+   }
 
    /* Phase 1: standby (recording paused) */
    idle_phase();

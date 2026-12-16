@@ -353,14 +353,20 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
       clang -m64 -g -fzos-le-char-mode=ascii -o rewind_v15_test "$here/rewind_v15_test.c" || exit 2
       rm -f rw_v15.rw rw_v15.rw.snap*.rw
       "$BDIR/rewind-s390x-zos" --record-on-signal=USR1 --save=rw_v15.rw \
-        --commands="zos 20; vsam &g_rplfdbwd; vsam 0x0c000004; vsam acb 0xa8; rw g_active; p g_active; rw g_idle; q" \
+        --commands="zos 20; vsam &g_rplfdbwd; vsam 0x000c0004; vsam 00080010; vsam acb 0xa8; vsam acb xyz; rw g_active; p g_active; rw g_idle; q" \
         ./rewind_v15_test > rw_v15_live.out 2>&1
       V15_SNAP=$(ls rw_v15.rw.snap*.rw 2>/dev/null | head -n 1)
       "$RW_VIEW" -q rw_v15.rw \
-        -c "zos 20; vsam &g_rplfdbwd; vsam 8 16; vsam acb 0x80; rw g_rplfdbwd; vsam &g_rplfdbwd; q" \
+        -c "zos 20; vsam &g_rplfdbwd; vsam 8 16; vsam 00080010; vsam acb 0x80; vsam acb xyz; rw g_rplfdbwd; vsam &g_rplfdbwd; q" \
         > rw_v15_off.out 2>&1
       check "rewind: v0.15 daemon standby (--record-on-signal) + VSAM RPLFDBWD" \
-        'grep -q "v15 OK: idle=111 active=333 post=444 usr1=2 rpl=0x08000008" rw_v15_live.out && grep -q "recording ARMED via SIGUSR1" rw_v15_live.out && grep -q "recording PAUSED via SIGUSR1" rw_v15_live.out && grep -q "Duplicate key" rw_v15_live.out && grep -q "Read I/O error on data component" rw_v15_live.out && grep -q "SHAREOPTIONS conflict" rw_v15_live.out && grep -q "g_active.* = 0xde (222)" rw_v15_live.out && grep -q "No earlier matching write" rw_v15_live.out && [ -n "$V15_SNAP" ] && grep -q "Duplicate key" rw_v15_off.out && grep -q "No record found" rw_v15_off.out && grep -q "DD statement missing" rw_v15_off.out'
+        'grep -q "v15 OK: idle=111 active=333 post=444 usr1=2 rpl=0x00080008" rw_v15_live.out && grep -q "recording ARMED via SIGUSR1" rw_v15_live.out && grep -q "recording PAUSED via SIGUSR1" rw_v15_live.out && grep -q "Duplicate key" rw_v15_live.out && grep -q "Read I/O error on data component" rw_v15_live.out && grep -q "SHAREOPTIONS conflict" rw_v15_live.out && grep -q "invalid ACBERFLG" rw_v15_live.out && grep -q "g_active.* = 0xde (222)" rw_v15_live.out && grep -q "No earlier matching write" rw_v15_live.out && [ -n "$V15_SNAP" ] && grep -q "Duplicate key" rw_v15_off.out && grep -q "No record found" rw_v15_off.out && grep -q "DD statement missing" rw_v15_off.out && grep -q "invalid ACBERFLG" rw_v15_off.out'
+      # Standby mode when guest leaves SIGUSR1 at SIG_DFL (must NOT kill the daemon!)
+      "$BDIR/rewind-s390x-zos" --record-on-signal=USR1 \
+        --commands="rw g_active; p g_active; q" \
+        ./rewind_v15_test --no-handler > rw_v15_dfl.out 2>&1
+      check "rewind: v0.15 standby SIG_DFL daemon stays alive on SIGUSR1" \
+        'grep -q "v15 OK: idle=111 active=333 post=444 usr1=0 rpl=0x00080008" rw_v15_dfl.out && grep -q "SIG_DFL intercepted" rw_v15_dfl.out && grep -q "g_active.* = 0xde (222)" rw_v15_dfl.out'
     fi
   fi
 fi
@@ -417,7 +423,7 @@ if [ -n "$NODE_BIN" ] && [ -x "$NODE_BIN" ] && [ -x "$BDIR/none-s390x-zos" ]; th
   "$BDIR/none-s390x-zos" "$NODE_BIN" -e 'console.log(6*7)' > none_node.out 2>&1
   check "none: node v24 (V8 JS engine + auto-LIBPATH + __get_stack_start)" 'grep -q "^42$" none_node.out'
 fi
-# Quarantined double-free detection (regression for zos_le_size vs freed_list)
+# Quarantined + interior-pointer + evicted double-free detection
 cat > mc_dblfree.c <<'EOF'
 #include <stdlib.h>
 int main(void) {
@@ -431,6 +437,70 @@ clang -m64 -g -O0 -fzos-le-char-mode=ascii -o mc_dblfree mc_dblfree.c || exit 2
 "$MC" ./mc_dblfree > mc_dblfree.out 2>&1
 check "memcheck: quarantined double-free detection" \
   'grep -q "Invalid free()" mc_dblfree.out && grep -q "block of size 177 free" mc_dblfree.out && grep -q "ERROR SUMMARY: 1 errors" mc_dblfree.out'
+cat > mc_intfree.c <<'EOF'
+#include <stdlib.h>
+#include <stdint.h>
+int main(void) {
+   char* p = (char*)malloc(128);
+   /* Even if payload at p[0..15] mirrors an LE chunk header, free(p+16) must report Invalid free() */
+   free(p + 16);
+   free(p);
+   return 0;
+}
+EOF
+clang -m64 -g -O0 -fzos-le-char-mode=ascii -o mc_intfree mc_intfree.c || exit 2
+"$MC" ./mc_intfree > mc_intfree.out 2>&1
+check "memcheck: interior pointer free(p+16) detection" \
+  'grep -q "Invalid free()" mc_intfree.out && grep -q "ERROR SUMMARY: 1 errors" mc_intfree.out'
+# AMODE-31/64 mixed translation-cache safety (same code & helper across both modes)
+cat > amode_mix.c <<'EOF'
+#define _ALL_SOURCE
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+int main(void) {
+   uint64_t* hi = (uint64_t*)malloc(16);
+   uint64_t* lo = (uint64_t*)__malloc31(16);
+   hi[0] = 100; hi[1] = 200;
+   lo[0] = 10;  lo[1] = 32;
+   uint64_t a = 0, b = 0, c = 0;
+   uint64_t dirty_lo = ((uint64_t)0x12345678ULL << 32) | ((uint64_t)(uintptr_t)lo & 0x7FFFFFFFULL);
+   /* Call the EXACT SAME guest code address (lg 2,0(,1); ag 2,8(,1); br 14) in
+      AMODE-64 (above-the-bar hi), then AMODE-31 (dirty_lo), then AMODE-64 again! */
+   __asm__ __volatile__(
+      "   basr  3,0\n"
+      "   brc   15,*+18\n"
+      "   lg    2,0(,1)\n"
+      "   ag    2,8(,1)\n"
+      "   br    14\n"
+      "   aghi  3,4\n"
+      "   lgr   1,%3\n"
+      "   basr  14,3\n"
+      "   lgr   %0,2\n"
+      "   lgr   1,%4\n"
+      "   sam31\n"
+      "   basr  14,3\n"
+      "   sam64\n"
+      "   lgr   %1,2\n"
+      "   lgr   1,%3\n"
+      "   basr  14,3\n"
+      "   lgr   %2,2\n"
+      : "=&r"(a), "=&r"(b), "=&r"(c)
+      : "r"(hi), "r"(dirty_lo)
+      : "1", "2", "3", "14", "cc", "memory"
+   );
+   printf("amode_mix a=%llu b=%llu c=%llu hi_above_2g=%d\n",
+          (unsigned long long)a, (unsigned long long)b, (unsigned long long)c,
+          ((uintptr_t)hi >= 0x80000000ULL) ? 1 : 0);
+   free(hi);
+   free(lo);
+   return (a == 300 && b == 42 && c == 300) ? 0 : 1;
+}
+EOF
+clang -m64 -O0 -fzos-le-char-mode=ascii -o amode_mix amode_mix.c || exit 2
+"$MC" ./amode_mix > mc_amode_mix.out 2>&1
+check "memcheck: AMODE-31/64 mixed transtab & high-half isolation" \
+  'grep -q "amode_mix a=300 b=42 c=300" mc_amode_mix.out && grep -q "ERROR SUMMARY: 0 errors" mc_amode_mix.out'
 # Non-_UNIX03_THREADS base pthread_create (@@PT@C) under Helgrind
 if [ -x "$BDIR/helgrind-s390x-zos" ]; then
   cat > hg_base_pthr.c <<'EOF'
@@ -488,9 +558,11 @@ typedef struct {
    RO31_cb cb; RO31_str mod; RO31_str fn; RO31_args2 args;
    uint8_t lk_in[4]; uint8_t lk_out[4];
 } RO31_pack;
+volatile uint32_t* g_cob_out = NULL;
 int main(void) {
    RO31_pack *p = (RO31_pack*)__malloc31(sizeof(RO31_pack));
    memset(p, 0, sizeof(*p));
+   g_cob_out = (volatile uint32_t*)p->lk_out;
    p->cb.version = 1; p->cb.length = sizeof(RO31_pack); p->cb.flags = 0xE0000000U;
    p->cb.off_module = (uint32_t)((char*)&p->mod  - (char*)p);
    p->cb.off_func   = (uint32_t)((char*)&p->fn   - (char*)p);
@@ -505,15 +577,25 @@ int main(void) {
    p->args.arg1_ptr = (uint32_t)(uintptr_t)p->lk_in;
    p->args.arg2_ptr = (uint32_t)(uintptr_t)p->lk_out | 0x80000000U;
    (*CEL4RO31)(p);
-   printf("COBOL CEL4RO31 rc=%u out=%02x%02x%02x%02x\n",
-          p->cb.retcode, p->lk_out[0], p->lk_out[1], p->lk_out[2], p->lk_out[3]);
-   free(p);
-   return p->cb.retcode == 0 ? 0 : 1;
+   {
+      uint32_t cob_rc = p->cb.retcode;
+      printf("COBOL CEL4RO31 rc=%u out=%02x%02x%02x%02x\n",
+             cob_rc, p->lk_out[0], p->lk_out[1], p->lk_out[2], p->lk_out[3]);
+      free(p);
+      return cob_rc == 0 ? 0 : 1;
+   }
 }
 EOF
     clang -m64 -g -fzos-le-char-mode=ascii -o call_cob call_cob.c || exit 2
     LIBPATH="$T:${LIBPATH:-/usr/lib:/lib}" "$MC" ./call_cob > mc_cobol.out 2>&1
     check "memcheck: Enterprise COBOL 6.1 COMP-3 DLL via CEL4RO31 clean" \
       'grep -q "COBOL CEL4RO31 rc=0 out=0001250c" mc_cobol.out && grep -q "ERROR SUMMARY: 0 errors" mc_cobol.out'
+    if [ -x "$BDIR/rewind-s390x-zos" ]; then
+      LIBPATH="$T:${LIBPATH:-/usr/lib:/lib}" "$BDIR/rewind-s390x-zos" \
+        --commands="who *g_cob_out; rw *g_cob_out; pdec *g_cob_out 4; f 1; pdec *g_cob_out 4; q" \
+        ./call_cob > rw_cobol.out 2>&1
+      check "rewind: Enterprise COBOL 6.1 COMP-3 AP reversible in undo ring" \
+        'grep -q "COBOL CEL4RO31 rc=0 out=0001250c" rw_cobol.out && grep -q "0xc -> 0x1250c" rw_cobol.out && grep -q "COMP-3.*+0" rw_cobol.out && grep -q "COMP-3.*+1250" rw_cobol.out'
+    fi
   fi
 fi

@@ -2,7 +2,7 @@
   "name": "valgrind-rewind",
   "displayName": "Valgrind Rewind (z/OS Time-Travel Debugger)",
   "description": "Time-travel, reverse-watchpoint, MVS dataset (DYNALLOC/SVC), COMP-3/S0C7, and CEEDUMP/IPCS debugging for Valgrind Rewind (.rw) traces captured on z/OS (local or over SSH).",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "publisher": "zopencommunity",
   "license": "GPL-2.0-or-later",
   "engines": {

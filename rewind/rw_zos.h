@@ -1,7 +1,9 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*--------------------------------------------------------------------*/
 /*--- z/OS mainframe diagnostic helpers                 rw_zos.h   ---*/
 /*--- Shared by rewind/rw_main.c (freestanding) and                ---*/
 /*--- standalone rewind/valgrind_rewind.c.                         ---*/
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*--------------------------------------------------------------------*/
 
 #ifndef RW_ZOS_H

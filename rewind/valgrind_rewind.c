@@ -278,6 +278,9 @@ static bool trace_load ( Trace* t, const char* path )
    if (t->hdr.magic != RW_FILE_MAGIC_0 || t->hdr.version != RW_FILE_VERSION) {
       fprintf(stderr, "valgrind-rewind: unsupported magic/version (0x%x v%u)\n",
               t->hdr.magic, t->hdr.version);
+      if (t->hdr.magic == 0xEFBBBF5AU || (t->hdr.magic & 0xFFFFU) == 0x0D0AU
+          || ((t->hdr.magic >> 16) == 0x5A52U))
+         fprintf(stderr, "  Hint: .rw traces are binary â transfer with scp/sftp or FTP BINARY (not ASCII text mode).\n");
       src_close(&src);
       return false;
    }
@@ -989,6 +992,7 @@ static bool trace_load_ceedump ( Trace* t, uint8_t* raw, size_t fsize, const cha
       free(mb.chunks);
       free(syms);
       fprintf(stderr, "valgrind-rewind: '%s' is not a .rw trace, LE CEEDUMP, or IPCS dump\n", path);
+      fprintf(stderr, "  Hint: .rw traces are binary â if copied from z/OS, transfer with scp/sftp or FTP BINARY.\n");
       return false;
    }
 
@@ -1800,6 +1804,12 @@ static void cmd_rwatch_cond ( Trace* t, uint64_t addr, uint64_t sz,
       }
    }
    printf("No earlier matching write to 0x%" PRIx64 " (%" PRIu64 "B) in undo log.\n", addr, sz);
+   if (t->hdr.g_store_seq == 0)
+      printf("  Note: static dump loaded â time-travel history is unavailable (use regs/bt/x/pdec/dsa/caa/ipcs).\n");
+   else if (min_store_seq(t) > 1)
+      printf("  Note: store ring wrapped â earliest retained store is #%" PRIu64 " "
+             "(record with --fast=yes, --store-log=, or --spill-dir=<dir>).\n",
+             min_store_seq(t));
 }
 
 static void cmd_fwatch_cond ( Trace* t, uint64_t addr, uint64_t sz,
@@ -3589,8 +3599,9 @@ static bool exec_cmd ( Trace* t, const char* line )
                     : (ssz ? ssz : (*p ? 16 : t->last_watch_sz));
          cmd_x(t, a, n);
       }
-   } else if (strcmp(cmd, "rw") == 0 || strcmp(cmd, "fw") == 0) {
-      bool is_fwd = (strcmp(cmd, "fw") == 0);
+   } else if (strcmp(cmd, "rw") == 0 || strcmp(cmd, "fw") == 0
+              || strcmp(cmd, "rwatch") == 0 || strcmp(cmd, "fwatch") == 0) {
+      bool is_fwd = (strcmp(cmd, "fw") == 0 || strcmp(cmd, "fwatch") == 0);
       const char* q = NULL;
       bool ok = true, has_cond = false, cond_eq = true;
       uint64_t cond_val = 0, ssz = 0, sz;
@@ -3615,7 +3626,7 @@ static bool exec_cmd ( Trace* t, const char* line )
          if (is_fwd) cmd_fwatch_cond(t, a, sz ? sz : 8, has_cond, cond_eq, cond_val);
          else        cmd_rwatch_cond(t, a, sz ? sz : 8, has_cond, cond_eq, cond_val);
       }
-   } else if (strcmp(cmd, "who") == 0) {
+   } else if (strcmp(cmd, "who") == 0 || strcmp(cmd, "writes") == 0) {
       const char* q = NULL;
       bool ok = true;
       uint64_t ssz = 0;
@@ -3632,7 +3643,7 @@ static bool exec_cmd ( Trace* t, const char* line )
       uint64_t v = parse_val(t, p, NULL, &ok);
       if (!ok) printf("find: invalid value '%s'\n", p);
       else cmd_find(t, v);
-   } else if (strcmp(cmd, "blame") == 0) {
+   } else if (strcmp(cmd, "blame") == 0 || strcmp(cmd, "origin") == 0) {
       bool ok = true;
       uint64_t ssz = 0;
       uint64_t v = *p ? parse_expr(t, p, NULL, &ok, &ssz) : t->last_watch_a;
@@ -3679,9 +3690,9 @@ static bool exec_cmd ( Trace* t, const char* line )
       cmd_events(t, *p ? parse_val(t, p, NULL, NULL) : 24, RW_EV_SIGNAL);
    } else if (strcmp(cmd, "zos") == 0) {
       cmd_events(t, *p ? parse_val(t, p, NULL, NULL) : 24, RW_EV_ZOS);
-   } else if (strcmp(cmd, "dsn") == 0) {
+   } else if (strcmp(cmd, "dsn") == 0 || strcmp(cmd, "dynalloc") == 0) {
       cmd_dsn(t, *p ? parse_val(t, p, NULL, NULL) : 24);
-   } else if (strcmp(cmd, "rdsn") == 0) {
+   } else if (strcmp(cmd, "rdsn") == 0 || strcmp(cmd, "rdynalloc") == 0) {
       char pat[128]; size_t pi = 0;
       while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && pi < sizeof(pat) - 1)
          pat[pi++] = *p++;
@@ -3960,6 +3971,7 @@ int main ( int argc, char** argv )
    bool quiet = false;
    bool dap_mode = false;
    bool gdb_mode = false;
+   bool doctor_mode = false;
    int  gdb_port = 1234;
    Trace t;
    int i;
@@ -3969,6 +3981,8 @@ int main ( int argc, char** argv )
          cmds = argv[++i];
       } else if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) {
          quiet = true;
+      } else if (strcmp(argv[i], "--doctor") == 0) {
+         doctor_mode = true;
       } else if (strcmp(argv[i], "--dap") == 0) {
          dap_mode = true;
       } else if (strcmp(argv[i], "--gdb") == 0) {
@@ -3979,12 +3993,24 @@ int main ( int argc, char** argv )
       } else if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
          trace_path = argv[++i];
       } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-         printf("Usage: valgrind-rewind [OPTIONS] <trace.rw | CEEDUMP | IPCS.dump>\n"
+         printf("Usage: valgrind-rewind [OPTIONS] <trace.rw | CEEDUMP | IPCS.dump>\n\n"
+                "Modes & Options:\n"
+                "  --doctor                 verify trace/dump integrity, counts, wrap status & DWARF\n"
                 "  --dump <file>            open a static z/OS CEEDUMP or IPCS 4160B dump\n"
-                "  -c, --commands <c1; c2>  run scripted rewind commands\n"
+                "  -c, --commands <c1; c2>  run scripted rewind commands (e.g. \"abend; bt; q\")\n"
                 "  -q, --quiet              suppress initial crash/exit summary\n"
                 "  --dap                    run VS Code Debug Adapter Protocol over stdio\n"
-                "  --gdb[=PORT]             run GDB RSP reverse-debugging server [1234]\n");
+                "  --gdb[=PORT]             run GDB RSP reverse-debugging server [1234]\n\n"
+                "Key REPL Commands (aliases in parens):\n"
+                "  Navigation:  b/back [N], f/forward [N], bl/fl, rn, rfin, goto <seq>, gf <fn>, bt, up, down\n"
+                "  Watchpoints: rw/rwatch <expr>, fw/fwatch <expr>, who/writes <expr>, blame/origin <expr>\n"
+                "  Data/Mem:    p <expr>, x <addr> [len], pdec <addr|var> [len], locals, vars, regs, diff\n"
+                "  z/OS & MVS:  abend, dynalloc/dsn [N], rdynalloc/rdsn [pat], vsam <0xRPLFDBWD|acb N>,\n"
+                "               zos [N], caa, dsa, ipcs, ceedump [file], procs, child <pid>\n\n"
+                "Examples:\n"
+                "  valgrind-rewind --doctor crash.rw\n"
+                "  valgrind-rewind -q crash.rw -c \"abend; bt; dynalloc 20; pdec g_comp3; q\"\n"
+                "  valgrind-rewind --dump CEEDUMP\n");
          return 0;
       } else if (!trace_path) {
          trace_path = argv[i];
@@ -4000,15 +4026,45 @@ int main ( int argc, char** argv )
       return rw_run_gdb(trace_path, gdb_port);
    }
    if (!trace_path) {
-      fprintf(stderr, "Usage: valgrind-rewind [-q] [-c \"cmd1; c2; ...\"] [--dap] [--gdb[=PORT]] <trace.rw>\n");
+      fprintf(stderr, "Usage: valgrind-rewind [--doctor] [-q] [-c \"cmd1; cmd2\"] [--dump <file>] [--dap] [--gdb[=PORT]] <trace.rw>\n"
+                      "Run 'valgrind-rewind --help' for full command list and examples.\n");
       return 2;
    }
    if (!trace_load(&t, trace_path)) return 1;
+
+   if (doctor_mode) {
+      uint64_t lo_s = min_store_seq(&t), lo_e = min_exec_seq(&t);
+      printf("valgrind-rewind --doctor: %s\n", trace_path);
+      printf("  Type:      %s (format v%u, %s)\n",
+             t.hdr.g_exec_seq == 0 && t.hdr.g_store_seq == 0 ? "Static CEEDUMP/IPCS dump" : "Rewind .rw trace",
+             t.hdr.version, t.guest_be ? "big-endian s390x" : "little-endian");
+      printf("  Command:   %s\n", t.hdr.cmd_str ? tstr(&t, t.hdr.cmd_str) : "(none)");
+      printf("  Execs:     %" PRIu64 " total, %u retained%s\n",
+             t.hdr.g_exec_seq, t.hdr.n_exec,
+             (lo_e > 1) ? " [WRAPPED]" : "");
+      printf("  Stores:    %" PRIu64 " total, %u retained%s\n",
+             t.hdr.g_store_seq, t.hdr.n_store,
+             (lo_s > 1) ? " [WRAPPED â use --fast=yes or --spill-dir]" : "");
+      printf("  Metadata:  %u syms, %u DWARF vars, %u types, %u mem64 chunks (%u KiB), %u src files, %u events\n",
+             t.hdr.n_syms, t.hdr.n_vars, t.hdr.n_types,
+             t.hdr.n_mem, (t.hdr.n_mem * 64U) / 1024U, t.hdr.n_src, t.hdr.n_sys);
+      if (t.hdr.n_vars == 0)
+         printf("  DWARF:     no DWARF variables (compile C/C++ with -g; for COBOL use pdec <addr> <len>)\n");
+      if (t.hdr.g_exec_seq == 0 && t.hdr.g_store_seq == 0)
+         printf("  Replay:    static dump (regs/bt/x/pdec/dsa/caa/ipcs available; b/f/rw disabled)\n");
+      else
+         printf("  Replay:    OK (time-travel window: exec #%" PRIu64 "..#%" PRIu64 ", store #%" PRIu64 "..#%" PRIu64 ")\n",
+                lo_e, t.hdr.g_exec_seq, lo_s, t.hdr.g_store_seq);
+      trace_free(&t);
+      return 0;
+   }
 
    if (!quiet) {
       const RwFileExec* er = get_exec(&t, t.cur_view_exec);
       printf("valgrind-rewind: loaded '%s' (%s)\n",
              trace_path, t.hdr.cmd_str ? tstr(&t, t.hdr.cmd_str) : "");
+      if (t.hdr.g_exec_seq == 0 && t.hdr.g_store_seq == 0)
+         printf("Static dump loaded (regs/bt/x/pdec/dsa/caa/ipcs available; time-travel b/f/rw disabled).\n");
       if (t.hdr.fatalsig)
          printf("Stopped on fatal signal %u (T%u) after %" PRIu64 " insns, %" PRIu64 " stores\n",
                 t.hdr.fatalsig, t.hdr.stop_tid, t.hdr.g_exec_seq, t.hdr.g_store_seq);

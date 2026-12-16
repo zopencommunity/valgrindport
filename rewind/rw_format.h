@@ -1,6 +1,8 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*--------------------------------------------------------------------*/
 /*--- Rewind persistent trace file format (.rw)        rw_format.h ---*/
 /*--- Shared by rewind/rw_main.c and standalone valgrind-rewind.   ---*/
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*--------------------------------------------------------------------*/
 
 #ifndef RW_FORMAT_H

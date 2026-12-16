@@ -1,6 +1,8 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*--------------------------------------------------------------------*/
 /*--- Zero-dependency freestanding LZ block codec       rw_lz.h    ---*/
 /*--- Shared by rewind/rw_main.c and standalone valgrind-rewind.   ---*/
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*--------------------------------------------------------------------*/
 
 #ifndef RW_LZ_H

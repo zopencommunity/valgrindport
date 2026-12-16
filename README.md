@@ -1,77 +1,85 @@
-# Valgrind
+# Valgrind 3.27.1 for z/OS (`s390x-zos`)
 
-Valgrind is an instrumentation framework for building dynamic analysis tools.
-
-This port runs valgrind's **memcheck** natively on z/OS, on ordinary
-z/OS programs (64-bit, XPLINK, LE), built as they are:
+A native 64-bit XPLINK z/OS port of **Valgrind 3.27.1** (VEX + Valgrind's own coregrind) shipping **all 9 Valgrind tools** plus **Rewind**, a z/OS-native time-travel debugger with cross-endian offline replay, VS Code DAP, GDB RSP, and MCP AI-agent support.
 
 ```bash
+# 1. Memory errors & leaks (Memcheck)
 valgrind --leak-check=full --track-origins=yes ./myprog args
+
+# 2. Time-travel flight recorder (Rewind)
+valgrind --tool=rewind --fast=yes --compress=yes --save=crash.rw ./myprog args
+valgrind-rewind crash.rw
 ```
 
-It finds what memcheck finds on Linux:
-- reads and writes outside heap blocks;
-- use after free;
-- uses of uninitialised memory, on the heap and the stack, with
-  `--track-origins` saying where it came from;
-- system calls given uninitialised buffers;
-- invalid frees;
-- leaks: definitely, indirectly and possibly lost, and still reachable.
+Run `valgrind --tool=<name> --help` for any tool's options, and `valgrind-rewind --help` for the full offline/REPL command reference.
 
-Errors come with XPLINK stack traces and function names. Programs may
-use threads and signals.
+---
 
-How it works: valgrind's z/Architecture translator (VEX) and memcheck's
-instrumentation are valgrind's own, built for z/OS. They run inside
-`zvex`, a small core in place of valgrind's coregrind, which doesn't
-have a z/OS layer yet. `patches/README.md` has the details.
+## Included Tools & Support Matrix
 
-# Installation and Usage
+| Tool | Invocation | Status on z/OS |
+|---|---|---|
+| **Memcheck** | `valgrind --leak-check=full ...` | Production-tested on `curl`, `openssl`, `sqlite3`, `python3`, `perl`, `gzip`, `jq`, `xz -T4`, and Enterprise COBOL 6.1 DLLs via `CEL4RO31` |
+| **Rewind** | `valgrind --tool=rewind ...` | Time-travel & reverse-watchpoint debugger (`valgrind-rewind`, VS Code DAP, GDB RSP, MCP, `Auto-S0C7`, `COMP-3`, VSAM `RPLFDBWD`/`ACBERFLG`, DYNALLOC, `CEEDUMP`/IPCS) â see [`rewind/README.md`](rewind/README.md) |
+| **Helgrind / DRD** | `valgrind --tool=helgrind\|drd ...` | Data-race, lock-order & lock-held-on-exit checks for UNIX03 and base `_OPEN_THREADS` pthreads |
+| **Massif / DHAT** | `valgrind --tool=massif\|dhat ...` | Heap profiling (`ms_print`, `dh_view.html`) |
+| **Cachegrind / Callgrind** | `valgrind --tool=cachegrind\|callgrind ...` | Instruction/cache & call-graph profiling (`cg_annotate`, `callgrind_annotate`) |
+| **None (Nulgrind)** | `valgrind --tool=none ...` | Zero-instrumentation JIT validation (tested on Node.js v24 / V8) |
 
-Use the zopen package manager ([QuickStart Guide](https://zopen.community/#/Guides/QuickStart)) to install:
+### Supported vs. Not Yet Supported
+- **Supported:** 64-bit XPLINK C/C++/Python/Perl/Node/zopen binaries (ASCII or EBCDIC), DWARF from GOFF/Binder program objects, AMODE-31 callees (including Enterprise COBOL 6.1 `COMP-3` DLLs called via `CEL4RO31`), `fork`/`spawn`, `BPX4*` callable services, LE signals & `CEEDUMP`.
+- **Not yet supported:** Direct `EXEC PGM=` of non-XPLINK 31-bit/24-bit modules, CICS (`EXEC CICS`), DB2 (`EXEC SQL`), Access-Register mode / dataspaces (`SAC 512` / `DSPSERV` / `ALESERV`), allocations aligned past 16 bytes (`memalign(32)`+), and Enterprise COBOL `TEST`/ADATA symbol tables (use `pdec <addr> <len>` for raw `COMP-3`/zoned fields).
+
+---
+
+## Quickstarts
+
+### 1. zopen / Open-Source C, C++, Python, Perl, Node
 ```bash
 zopen install valgrind
+valgrind --leak-check=full --track-origins=yes ./myprog arg1
+valgrind --tool=helgrind ./my_threaded_app
+valgrind --tool=massif ./myprog && ms_print massif.out.*
 ```
+Compile C/C++ with `-g` for source file/line numbers and historical local variables.
 
-# Building from Source
+### 2. Batch JCL, Mainframe S0C4/S0C7, MVS Datasets & VSAM
+- Sample batch JCL is installed at `$ZOPEN_INSTALL_DIR/share/valgrind/valgrind.jcl` (see [`rewind/valgrind.jcl`](rewind/valgrind.jcl)).
+- Daemon standby mode (zero trace writes until `SIGUSR1` toggles recording ON/OFF; works even if the daemon has no `SIGUSR1` handler):
+  ```bash
+  valgrind --tool=rewind --fast=yes --record-on-signal=USR1 --save=daemon.%p.rw ./my_daemon
+  kill -USR1 <pid>   # arm capture
+  kill -USR1 <pid>   # pause capture & write snapshot
+  ```
+- Inspecting an existing static IBM LE `CEEDUMP` or IPCS 4160B FBS dump:
+  ```bash
+  valgrind-rewind --dump CEEDUMP
+  ```
 
-1. Clone the repository:
+### 3. Workstation Replay on macOS / Linux (CLI, VS Code DAP, GDB, MCP)
+`.rw` traces are **binary** (endian-independent with `ZRWZ` compression). Always transfer them in **binary mode** (`scp`, `sftp`, or `FTP BINARY` â never ASCII text transfer):
 ```bash
-git clone https://github.com/zopencommunity/valgrindport.git
-cd valgrindport
+# Build portable viewer on macOS/Linux
+cc -O2 -o valgrind-rewind rewind/valgrind_rewind.c rewind/rw_dap.c rewind/rw_gdb.c
+
+# Interactive CLI / doctor check
+./valgrind-rewind --doctor crash.rw
+./valgrind-rewind crash.rw
+
+# VS Code Debug Adapter (or set "sshHost" in launch.json to replay directly on z/OS)
+./valgrind-rewind --dap
+
+# AI coding agent MCP server (stdio JSON-RPC)
+python3 rewind/mcp_server.py
 ```
-2. Build using zopen:
+
+---
+
+## Building from Source (zopen)
 ```bash
 zopen build -vv
 ```
+See [`rewind/README.md`](rewind/README.md) for the full Rewind guide, [`rewind/vscode/README.md`](rewind/vscode/README.md) for VS Code setup, and [`patches/README.md`](patches/README.md) for z/OS porting internals and architecture notes.
 
-See the [zopen porting guide](https://zopen.community/#/Guides/Porting) for more details.
-
-# Documentation
-
-- `valgrind --help`, and `patches/README.md` for how the port works.
-- Options as valgrind's:
-  - `--tool=memcheck|none`
-  - `--leak-check=no|summary|full`
-  - `--track-origins=yes`
-  - `--suppressions=FILE`, `--gen-suppressions=yes`
-  - `--error-exitcode=N`
-  - `--log-file=FILE`
-  - `-q`
-- Default suppressions: `le.supp` covers LE's own code; `zoslib.supp`
-  covers known zoslib bugs.
-
-
-# Troubleshooting
-
-- A program is run through LE's `dlopen` and its `main`. The program's
-  own LE start-up isn't run, so its `#pragma runopts` are not used.
-- LE's pthread synchronisation, signal sending and masking run
-  natively, not translated.
-- A program stuck in a loop stops on `timeout -s KILL`.
-- `ZVEX_SYSTRACE=1` and `ZVEX_SCHEDTRACE=1` trace services, native
-  instructions and threads. `ZVEX_ARENA_MB` sizes zvex's own storage
-  (1024 MB by default).
-
-# Contributing
-Contributions are welcome! Please follow the [zopen contribution guidelines](https://github.com/zopencommunity/meta/blob/main/CONTRIBUTING.md).
+## License
+Valgrind and this z/OS port (including `rewind/`) are licensed under the **GNU General Public License v2 or later** (`GPL-2.0-or-later`), matching upstream Valgrind.

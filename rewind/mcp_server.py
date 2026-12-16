@@ -16,6 +16,8 @@ import subprocess
 import sys
 
 VIEWER = os.environ.get("VALGRIND_REWIND_BIN") or shutil.which("valgrind-rewind") or "valgrind-rewind"
+ALLOWED_ROOT = os.environ.get("VALGRIND_REWIND_ROOT", "").strip()
+MAX_TRACE_BYTES = 256 * 1024 * 1024
 
 TOOLS = [
     {
@@ -71,15 +73,27 @@ TOOLS = [
 
 
 def run_viewer(path: str, commands: str, is_dump: bool = False, quiet: bool = False) -> str:
-    if not path or not os.path.exists(path):
+    if not path:
+        return "Error: path is required"
+    real = os.path.realpath(path)
+    if ALLOWED_ROOT:
+        root_real = os.path.realpath(ALLOWED_ROOT)
+        if real != root_real and not real.startswith(root_real + os.sep):
+            return f"Error: path outside VALGRIND_REWIND_ROOT ({root_real})"
+    if not os.path.isfile(real):
         return f"Error: file not found: {path}"
+    try:
+        if os.path.getsize(real) > MAX_TRACE_BYTES:
+            return f"Error: file exceeds {MAX_TRACE_BYTES // (1024 * 1024)} MiB MCP safety cap"
+    except OSError as exc:
+        return f"Error stating file: {exc}"
     argv = [VIEWER]
     if quiet:
         argv.append("-q")
     if is_dump:
-        argv.extend(["--dump", path])
+        argv.extend(["--dump", real])
     else:
-        argv.append(path)
+        argv.append(real)
     cmd = commands.strip()
     if cmd and not cmd.rstrip().endswith(("; q", "; quit", ";q", "q", "quit")):
         cmd = f"{cmd}; q"
@@ -108,8 +122,8 @@ def _sanitize_commands(cmds: str) -> tuple[str, str | None]:
         if not toks:
             continue
         verb = toks[0].lower()
-        if verb == "save":
-            return "", "Error: 'save' command is disabled in MCP read-only mode"
+        if verb in ("save", "cdump"):
+            return "", f"Error: '{verb}' command is disabled in MCP read-only mode"
         if verb == "ceedump" and len(toks) > 1:
             return "", "Error: 'ceedump <file>' file output is disabled in MCP read-only mode (use 'ceedump' without a path)"
     return cmds, None

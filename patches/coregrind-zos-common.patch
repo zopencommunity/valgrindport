@@ -4882,10 +4882,10 @@ index b9cf0e6..9b136fb 100644
        involving checking syscall arguments. So when processing a syscall just
 diff --git a/coregrind/m_syscall-zos.c b/coregrind/m_syscall-zos.c
 new file mode 100644
-index 0000000..7a9694d
+index 0000000..6bd37ff
 --- /dev/null
 +++ b/coregrind/m_syscall-zos.c
-@@ -0,0 +1,1281 @@
+@@ -0,0 +1,1295 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The core's system calls on z/OS: Linux's, done with LE's.    ---*/
 +/*---                                                 m_syscall-zos.c ---*/
@@ -5827,37 +5827,51 @@ index 0000000..7a9694d
 +   return 0;
 +}
 +
-+/* Recent VG_(cli_free) address ring: catches double-free / realloc-after-free
-+   even after a block is evicted from Memcheck's quarantine (and in Helgrind/DRD
-+   which have no quarantine), preventing silent delegation to VG_(zos_le_free). */
-+#define ZOS_CLI_FREED_RING 4096
-+static Addr zos_cli_freed[ZOS_CLI_FREED_RING];
-+static UInt zos_cli_freed_pos = 0;
++/* O(1) 4-way set-associative recent VG_(cli_free) cache (1024 sets x 4 ways
++   = 4096 entries): catches double-free / realloc-after-free even after a block
++   is evicted from Memcheck's quarantine (and in Helgrind/DRD), with at most 4
++   comparisons per malloc/free instead of a linear scan. */
++#define ZOS_CLI_FREED_SETS 1024
++#define ZOS_CLI_FREED_WAYS 4
++static Addr  zos_cli_freed[ZOS_CLI_FREED_SETS][ZOS_CLI_FREED_WAYS];
++static UChar zos_cli_freed_way[ZOS_CLI_FREED_SETS];
++
++static inline UInt zos_cli_freed_idx ( Addr a )
++{
++   return (UInt)(((a >> 4) ^ (a >> 14)) & (ZOS_CLI_FREED_SETS - 1));
++}
 +
 +void VG_(zos_cli_alloc_note) ( void* p )
 +{
 +   Addr a = (Addr)p;
-+   UInt i;
++   UInt s, w;
 +   if (!a) return;
-+   for (i = 0; i < ZOS_CLI_FREED_RING; i++)
-+      if (zos_cli_freed[i] == a) zos_cli_freed[i] = 0;
++   s = zos_cli_freed_idx(a);
++   for (w = 0; w < ZOS_CLI_FREED_WAYS; w++)
++      if (zos_cli_freed[s][w] == a) zos_cli_freed[s][w] = 0;
 +}
 +
 +void VG_(zos_cli_freed_note) ( void* p )
 +{
 +   Addr a = (Addr)p;
++   UInt s, w;
 +   if (!a) return;
-+   zos_cli_freed[zos_cli_freed_pos] = a;
-+   zos_cli_freed_pos = (zos_cli_freed_pos + 1) & (ZOS_CLI_FREED_RING - 1);
++   s = zos_cli_freed_idx(a);
++   for (w = 0; w < ZOS_CLI_FREED_WAYS; w++)
++      if (zos_cli_freed[s][w] == a) return;
++   w = zos_cli_freed_way[s] & (ZOS_CLI_FREED_WAYS - 1);
++   zos_cli_freed[s][w] = a;
++   zos_cli_freed_way[s] = (UChar)((w + 1) & (ZOS_CLI_FREED_WAYS - 1));
 +}
 +
 +Bool VG_(zos_is_recent_cli_free) ( void* p )
 +{
 +   Addr a = (Addr)p;
-+   UInt i;
++   UInt s, w;
 +   if (!a) return False;
-+   for (i = 0; i < ZOS_CLI_FREED_RING; i++)
-+      if (zos_cli_freed[i] == a) return True;
++   s = zos_cli_freed_idx(a);
++   for (w = 0; w < ZOS_CLI_FREED_WAYS; w++)
++      if (zos_cli_freed[s][w] == a) return True;
 +   return False;
 +}
 +

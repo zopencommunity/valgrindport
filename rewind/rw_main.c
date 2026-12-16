@@ -175,6 +175,7 @@ static const HChar* clo_record_from     = NULL;
 static const HChar* clo_save_file       = NULL;
 static Int          clo_compress        = 2; /* 0=no, 1=yes, 2=auto (>=256KB) */
 static const HChar* clo_spill_dir       = NULL;
+static ULong        clo_spill_max_mb    = 0; /* 0 = unlimited; else max spill MiB */
 static Int          spill_fd            = -1;
 static HChar        spill_path[256];
 static ULong        spill_count         = 0; /* stores 1..spill_count spilled as RwFileStore */
@@ -443,12 +444,24 @@ static void rw_spill_flush_oldest ( void )
    RwFileStore chunk[256];
    ULong avail, batch, done = 0;
    if (!clo_spill_dir || !store_ring || g_store_seq <= spill_count) return;
+   if (clo_spill_max_mb > 0) {
+      ULong max_stores = (clo_spill_max_mb * 1024ULL * 1024ULL) / (ULong)sizeof(RwFileStore);
+      if (spill_count >= max_stores) {
+         VG_(umsg)("Rewind spill: quota --spill-max=%llu MiB reached (%llu stores spilled); "
+                   "disabling further spill (oldest stores will wrap).\n",
+                   clo_spill_max_mb, spill_count);
+         clo_spill_dir = NULL;
+         return;
+      }
+   }
    if (spill_fd < 0) {
       SysRes sr;
       VG_(snprintf)(spill_path, sizeof(spill_path), "%s/rw_spill.%d.bin",
                     clo_spill_dir, VG_(getpid)());
       sr = VG_(open)(spill_path, VKI_O_RDWR | VKI_O_CREAT | VKI_O_TRUNC, 0600);
       if (sr_isError(sr)) {
+         VG_(umsg)("Rewind spill: failed to open '%s' (err=%ld); disabling spill.\n",
+                   spill_path, (Long)sr_Err(sr));
          clo_spill_dir = NULL;
          return;
       }
@@ -478,6 +491,8 @@ static void rw_spill_flush_oldest ( void )
          chunk[k]._pad2        = 0;
       }
       if (!rw_write_all(spill_fd, chunk, (SizeT)n * sizeof(RwFileStore))) {
+         VG_(umsg)("Rewind spill: write failed on '%s' (disk full?); disabling spill after %llu stores.\n",
+                   spill_path, spill_count + done);
          clo_spill_dir = NULL;
          return;
       }
@@ -1793,6 +1808,13 @@ static void rw_cmd_rwatch_cond ( Addr addr, SizeT sz, Bool has_cond,
       }
    }
    VG_(umsg)("No earlier matching write to 0x%lx (%lluB) in undo log.\n", addr, (ULong)sz);
+   if (min_store_seq() > 1)
+      VG_(umsg)("  Note: store ring wrapped â earliest retained store is #%llu "
+                "(use --fast=yes, --store-log=, or --spill-dir=<dir>).\n",
+                min_store_seq());
+   if (rw_rec_toggles > 0)
+      VG_(umsg)("  Note: standby mode paused recording %u toggle(s); writes while paused were not logged.\n",
+                rw_rec_toggles);
 }
 
 static void rw_cmd_fwatch_cond ( Addr addr, SizeT sz, Bool has_cond,
@@ -3667,7 +3689,7 @@ static void rw_save_trace ( const HChar* path )
       want_comp = (clo_compress == 1) || (clo_compress == 2 && total_raw >= 262144ULL);
 
       rw_expand_path(path, xpath, sizeof(xpath));
-      sr = VG_(open)(xpath, VKI_O_WRONLY | VKI_O_CREAT | VKI_O_TRUNC, 0644);
+      sr = VG_(open)(xpath, VKI_O_WRONLY | VKI_O_CREAT | VKI_O_TRUNC, 0600);
       if (sr_isError(sr)) {
          VG_(umsg)("Rewind: failed to open '%s' for writing.\n", xpath);
          ok = False;
@@ -3841,7 +3863,7 @@ static void rw_cmd_ceedump ( const HChar* path )
    if (path && path[0]) {
       SysRes sr;
       rw_expand_path(path, xpath, sizeof(xpath));
-      sr = VG_(open)(xpath, VKI_O_WRONLY | VKI_O_CREAT | VKI_O_TRUNC, 0644);
+      sr = VG_(open)(xpath, VKI_O_WRONLY | VKI_O_CREAT | VKI_O_TRUNC, 0600);
       if (sr_isError(sr)) {
          VG_(umsg)("ceedump: failed to open '%s' for writing.\n", xpath);
          return;
@@ -4613,10 +4635,10 @@ static Bool rw_exec_cmd ( const HChar* line )
    } else if (VG_(strcmp)(cmd, "zos") == 0) {
       ULong n = *p ? parse_val(p, NULL) : 24;
       rw_cmd_events(n, RW_EV_ZOS);
-   } else if (VG_(strcmp)(cmd, "dsn") == 0) {
+   } else if (VG_(strcmp)(cmd, "dsn") == 0 || VG_(strcmp)(cmd, "dynalloc") == 0) {
       ULong n = *p ? parse_val(p, NULL) : 24;
       rw_cmd_dsn(n);
-   } else if (VG_(strcmp)(cmd, "rdsn") == 0) {
+   } else if (VG_(strcmp)(cmd, "rdsn") == 0 || VG_(strcmp)(cmd, "rdynalloc") == 0) {
       HChar pat[128];
       UInt pi = 0;
       while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && pi < sizeof(pat) - 1)
@@ -4709,8 +4731,9 @@ static Bool rw_exec_cmd ( const HChar* line )
                    : (ssz ? ssz : (*p ? 16 : last_watch_sz));
          rw_cmd_x(a, n);
       }
-   } else if (VG_(strcmp)(cmd, "rw") == 0 || VG_(strcmp)(cmd, "fw") == 0) {
-      Bool is_fwd = (VG_(strcmp)(cmd, "fw") == 0);
+   } else if (VG_(strcmp)(cmd, "rw") == 0 || VG_(strcmp)(cmd, "fw") == 0
+              || VG_(strcmp)(cmd, "rwatch") == 0 || VG_(strcmp)(cmd, "fwatch") == 0) {
+      Bool is_fwd = (VG_(strcmp)(cmd, "fw") == 0 || VG_(strcmp)(cmd, "fwatch") == 0);
       const HChar* q = NULL;
       Bool ok = True, has_cond = False, cond_eq = True;
       ULong cond_val = 0;
@@ -4740,7 +4763,7 @@ static Bool rw_exec_cmd ( const HChar* line )
          if (is_fwd) rw_cmd_fwatch_cond(a, sz ? sz : 8, has_cond, cond_eq, cond_val);
          else        rw_cmd_rwatch_cond(a, sz ? sz : 8, has_cond, cond_eq, cond_val);
       }
-   } else if (VG_(strcmp)(cmd, "who") == 0) {
+   } else if (VG_(strcmp)(cmd, "who") == 0 || VG_(strcmp)(cmd, "writes") == 0) {
       const HChar* q = NULL;
       Bool ok = True;
       SizeT ssz = 0;
@@ -4758,7 +4781,7 @@ static Bool rw_exec_cmd ( const HChar* line )
       ULong needle = parse_val_checked(p, NULL, &ok);
       if (!ok) VG_(umsg)("find: invalid value/register '%s'\n", p);
       else     rw_cmd_find(needle);
-   } else if (VG_(strcmp)(cmd, "blame") == 0) {
+   } else if (VG_(strcmp)(cmd, "blame") == 0 || VG_(strcmp)(cmd, "origin") == 0) {
       Bool ok = True;
       SizeT ssz = 0;
       ULong v = *p ? parse_expr_checked(p, NULL, &ok, &ssz) : (ULong)last_watch_a;
@@ -5535,6 +5558,7 @@ static Bool rw_process_cmd_line_option ( const HChar* arg )
       else return False;
    }
    else if VG_STR_CLO (arg, "--spill-dir",       clo_spill_dir)                 {}
+   else if VG_BINT_CLO (arg, "--spill-max",      clo_spill_max_mb, 0, 1048576)  {}
    else if VG_STR_CLO (arg, "--spill",           optval) {
       if (optval && VG_(strcmp)(optval, "yes") == 0)      clo_spill_dir = "/tmp";
       else if (optval && VG_(strcmp)(optval, "no") == 0)  clo_spill_dir = NULL;
@@ -5623,6 +5647,7 @@ static void rw_print_usage ( void )
 "    --save=<file.rw>          write self-contained trace (%%p expands to PID)\n"
 "    --compress=auto|yes|no    compress .rw trace blocks [auto (>=256KB)]\n"
 "    --spill-dir=<dir>         spill wrapped stores to disk for unbounded recording\n"
+"    --spill-max=<MB>          cap spill file size in MiB [0 = unlimited]\n"
 "    --spill=no|yes            shortcut for --spill-dir=/tmp [no]\n"
 "    --snapshot-sig=USR1|USR2  dump non-stopping .rw flight snapshot on signal\n"
 "    --record-on-signal=SIG    standby daemon mode: start paused, toggle recording on SIG\n"

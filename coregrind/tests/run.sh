@@ -453,3 +453,67 @@ EOF
   check "helgrind: base _OPEN_THREADS (@@PT@C) pthread_create" \
     'grep -q "base_pthr=42" hg_base_pthr.out && grep -q "ERROR SUMMARY: 0 errors" hg_base_pthr.out'
 fi
+# Real IBM Enterprise COBOL 6.1 DLL (AMODE-31 COMP-3) called from 64-bit XPLINK C via CEL4RO31
+if [ -x /usr/lpp/cobol/igyv6r1/bin/cob2 ]; then
+  cat > cobcalc.asc <<'EOF'
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COBCALC.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-FEE   PIC S9(5) COMP-3 VALUE 250.
+       LINKAGE SECTION.
+       01 LK-IN    PIC S9(7) COMP-3.
+       01 LK-OUT   PIC S9(7) COMP-3.
+       PROCEDURE DIVISION USING LK-IN LK-OUT.
+           ADD LK-IN WS-FEE GIVING LK-OUT.
+           GOBACK.
+EOF
+  _BPXK_AUTOCVT=OFF /bin/iconv -f ISO8859-1 -t IBM-1047 cobcalc.asc > cobcalc.cbl 2>/dev/null || cp cobcalc.asc cobcalc.cbl
+  chtag -tc 1047 cobcalc.cbl 2>/dev/null || true
+  if _BPXK_AUTOCVT=OFF STEPLIB="${COBOL_STEPLIB:-SHARE.IGY610.SIGYCOMP}" /usr/lpp/cobol/igyv6r1/bin/cob2 -qDLL,EXPORTALL,RENT -bdll -o libcobcalc.so cobcalc.cbl >/dev/null 2>&1 && [ -f libcobcalc.so ]; then
+    cat > call_cob.c <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+#include <__le_cwi.h>
+typedef struct {
+   uint32_t version, length, flags, off_module, off_func, off_args;
+   uint32_t dll_handle, func_desc, ret_gr_buffer[5], retcode;
+} RO31_cb;
+typedef struct { int32_t length; char name[64]; } RO31_str;
+typedef struct { int32_t length; uint32_t arg1_ptr, arg2_ptr; } RO31_args2;
+typedef struct {
+   RO31_cb cb; RO31_str mod; RO31_str fn; RO31_args2 args;
+   uint8_t lk_in[4]; uint8_t lk_out[4];
+} RO31_pack;
+int main(void) {
+   RO31_pack *p = (RO31_pack*)__malloc31(sizeof(RO31_pack));
+   memset(p, 0, sizeof(*p));
+   p->cb.version = 1; p->cb.length = sizeof(RO31_pack); p->cb.flags = 0xE0000000U;
+   p->cb.off_module = (uint32_t)((char*)&p->mod  - (char*)p);
+   p->cb.off_func   = (uint32_t)((char*)&p->fn   - (char*)p);
+   p->cb.off_args   = (uint32_t)((char*)&p->args - (char*)p);
+   strcpy(p->mod.name, "./libcobcalc.so"); p->mod.length = (int32_t)strlen(p->mod.name);
+   __a2e_l(p->mod.name, (size_t)p->mod.length);
+   strcpy(p->fn.name, "COBCALC"); p->fn.length = (int32_t)strlen(p->fn.name);
+   __a2e_l(p->fn.name, (size_t)p->fn.length);
+   p->lk_in[0]=0x00; p->lk_in[1]=0x01; p->lk_in[2]=0x00; p->lk_in[3]=0x0C;
+   p->lk_out[0]=0x00; p->lk_out[1]=0x00; p->lk_out[2]=0x00; p->lk_out[3]=0x0C;
+   p->args.length = 8;
+   p->args.arg1_ptr = (uint32_t)(uintptr_t)p->lk_in;
+   p->args.arg2_ptr = (uint32_t)(uintptr_t)p->lk_out | 0x80000000U;
+   (*CEL4RO31)(p);
+   printf("COBOL CEL4RO31 rc=%u out=%02x%02x%02x%02x\n",
+          p->cb.retcode, p->lk_out[0], p->lk_out[1], p->lk_out[2], p->lk_out[3]);
+   free(p);
+   return p->cb.retcode == 0 ? 0 : 1;
+}
+EOF
+    clang -m64 -g -fzos-le-char-mode=ascii -o call_cob call_cob.c || exit 2
+    LIBPATH="$T:${LIBPATH:-/usr/lib:/lib}" "$MC" ./call_cob > mc_cobol.out 2>&1
+    check "memcheck: Enterprise COBOL 6.1 COMP-3 DLL via CEL4RO31 clean" \
+      'grep -q "COBOL CEL4RO31 rc=0 out=0001250c" mc_cobol.out && grep -q "ERROR SUMMARY: 0 errors" mc_cobol.out'
+  fi
+fi

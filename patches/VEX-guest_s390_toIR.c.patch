@@ -1,5 +1,5 @@
 diff --git a/VEX/priv/guest_s390_toIR.c b/VEX/priv/guest_s390_toIR.c
-index 8ad8358..bb7bdb4 100644
+index 8ad8358..5b439db 100644
 --- a/VEX/priv/guest_s390_toIR.c
 +++ b/VEX/priv/guest_s390_toIR.c
 @@ -49,6 +49,7 @@
@@ -78,7 +78,37 @@ index 8ad8358..bb7bdb4 100644
  
     dis_res->whatNext    = Dis_StopHere;
     dis_res->jk_StopHere = Ijk_Boring;
-@@ -2820,8 +2832,8 @@ s390_format_RS(void (*irgen)(UChar r1, UChar r3, IRTemp op2addr), ULong ovl)
+@@ -1404,6 +1416,29 @@ get_gpr_w1(UInt archreg)
+    return IRExpr_Get(gpr_w1_offset(archreg), Ity_I32);
+ }
+ 
++/* Write an address-width GPR result: in AMODE-31, only bits 32..63 are
++   updated (bit 32 = 0, bits 33..63 = 31-bit address) and bits 0..31 are
++   preserved per z/Architecture PoO (LARL, MVCL, CLCL, SRST, CLST, MVST, TRT). */
++static __inline__ void
++s390_put_amode_addr(UChar r, IRExpr *addr)
++{
++   if (s390_amode31)
++      put_gpr_w1(r, unop(Iop_64to32, binop(Iop_And64, addr, mkU64(0x7FFFFFFFULL))));
++   else
++      put_gpr_dw0(r, addr);
++}
++
++/* Write a length register whose width tracks AMODE (32-bit in AMODE-31,
++   64-bit in AMODE-64: MVCLE, CLCLE). */
++static __inline__ void
++s390_put_amode_len(UChar r, IRExpr *len)
++{
++   if (s390_amode31)
++      put_gpr_w1(r, unop(Iop_64to32, len));
++   else
++      put_gpr_dw0(r, len);
++}
++
+ /* Return the guest state offset of half word #3 of a gpr register. */
+ static __inline__ UInt
+ gpr_hw3_offset(UInt archreg)
+@@ -2820,8 +2855,8 @@ s390_format_RS(void (*irgen)(UChar r1, UChar r3, IRTemp op2addr), ULong ovl)
     UShort d2      = RS_d2(ovl);
     IRTemp op2addr = newTemp(Ity_I64);
  
@@ -89,7 +119,7 @@ index 8ad8358..bb7bdb4 100644
  
     irgen(r1, r3, op2addr);
  }
-@@ -2838,8 +2850,8 @@ s390_format_RSY(void (*irgen)(UChar r1, UChar r3, IRTemp op2addr), ULong ovl)
+@@ -2838,8 +2873,8 @@ s390_format_RSY(void (*irgen)(UChar r1, UChar r3, IRTemp op2addr), ULong ovl)
     IRTemp d2      = newTemp(Ity_I64);
  
     assign(d2, mkU64(((ULong)(Long)(Char)dh2 << 12) | ((ULong)dl2)));
@@ -100,7 +130,7 @@ index 8ad8358..bb7bdb4 100644
  
     irgen(r1, r3, op2addr);
  }
-@@ -2875,9 +2887,9 @@ s390_format_RX(void (*irgen)(UChar r1, IRTemp op2addr), ULong ovl)
+@@ -2875,9 +2910,9 @@ s390_format_RX(void (*irgen)(UChar r1, IRTemp op2addr), ULong ovl)
     UShort d2      = ovl & 0xfff;
     IRTemp op2addr = newTemp(Ity_I64);
  
@@ -112,7 +142,7 @@ index 8ad8358..bb7bdb4 100644
  
     irgen(r1, op2addr);
  }
-@@ -2944,9 +2956,9 @@ s390_format_RXY(void (*irgen)(UChar r1, IRTemp op2addr), ULong ovl)
+@@ -2944,9 +2979,9 @@ s390_format_RXY(void (*irgen)(UChar r1, IRTemp op2addr), ULong ovl)
     IRTemp d2      = newTemp(Ity_I64);
  
     assign(d2, mkU64(((ULong)(Long)(Char)dh2 << 12) | ((ULong)dl2)));
@@ -124,7 +154,7 @@ index 8ad8358..bb7bdb4 100644
  
     irgen(r1, op2addr);
  }
-@@ -2972,8 +2984,8 @@ s390_format_S(void (*irgen)(IRTemp op2addr), ULong ovl)
+@@ -2972,8 +3007,8 @@ s390_format_S(void (*irgen)(IRTemp op2addr), ULong ovl)
     UShort d2      = S_d2(ovl);
     IRTemp op2addr = newTemp(Ity_I64);
  
@@ -135,7 +165,7 @@ index 8ad8358..bb7bdb4 100644
  
     irgen(op2addr);
  }
-@@ -2986,8 +2998,8 @@ s390_format_SI(void (*irgen)(UChar i2, IRTemp op1addr), ULong ovl)
+@@ -2986,8 +3021,8 @@ s390_format_SI(void (*irgen)(UChar i2, IRTemp op1addr), ULong ovl)
     UShort d1      = ovl & 0xfff;
     IRTemp op1addr = newTemp(Ity_I64);
  
@@ -146,7 +176,7 @@ index 8ad8358..bb7bdb4 100644
  
     irgen(i2, op1addr);
  }
-@@ -3003,8 +3015,8 @@ s390_format_SIY(void (*irgen)(UChar i2, IRTemp op1addr), ULong ovl)
+@@ -3003,8 +3038,8 @@ s390_format_SIY(void (*irgen)(UChar i2, IRTemp op1addr), ULong ovl)
     IRTemp d1      = newTemp(Ity_I64);
  
     assign(d1, mkU64(((ULong)(Long)(Char)dh1 << 12) | ((ULong)dl1)));
@@ -157,7 +187,7 @@ index 8ad8358..bb7bdb4 100644
  
     irgen(i2, op1addr);
  }
-@@ -3035,14 +3047,54 @@ s390_format_SSa(void (*irgen)(UChar, IRTemp, IRTemp), ULong ovl)
+@@ -3035,14 +3070,54 @@ s390_format_SSa(void (*irgen)(UChar, IRTemp, IRTemp), ULong ovl)
     IRTemp op1addr = newTemp(Ity_I64);
     IRTemp op2addr = newTemp(Ity_I64);
  
@@ -216,7 +246,7 @@ index 8ad8358..bb7bdb4 100644
  static void
  s390_format_SSE(void (*irgen)(IRTemp, IRTemp), ULong ovl)
  {
-@@ -3053,10 +3105,10 @@ s390_format_SSE(void (*irgen)(IRTemp, IRTemp), ULong ovl)
+@@ -3053,10 +3128,10 @@ s390_format_SSE(void (*irgen)(IRTemp, IRTemp), ULong ovl)
     IRTemp op1addr = newTemp(Ity_I64);
     IRTemp op2addr = newTemp(Ity_I64);
  
@@ -231,7 +261,7 @@ index 8ad8358..bb7bdb4 100644
  
     irgen(op1addr, op2addr);
  }
-@@ -3069,8 +3121,8 @@ s390_format_SIL(void (*irgen)(UShort i2, IRTemp op1addr), ULong ovl)
+@@ -3069,8 +3144,8 @@ s390_format_SIL(void (*irgen)(UShort i2, IRTemp op1addr), ULong ovl)
     UShort i2      = (ovl >> 16) & 0xffff;
     IRTemp op1addr = newTemp(Ity_I64);
  
@@ -242,7 +272,7 @@ index 8ad8358..bb7bdb4 100644
  
     irgen(i2, op1addr);
  }
-@@ -4674,20 +4726,29 @@ s390_irgen_NILL(UChar r1, UShort i2)
+@@ -4674,20 +4749,29 @@ s390_irgen_NILL(UChar r1, UShort i2)
     put_gpr_hw3(r1, mkexpr(result));
  }
  
@@ -275,7 +305,7 @@ index 8ad8358..bb7bdb4 100644
           call_function(mkexpr(target));
        }
     }
-@@ -4698,7 +4759,7 @@ s390_irgen_BAS(UChar r1, IRTemp op2addr)
+@@ -4698,7 +4782,7 @@ s390_irgen_BAS(UChar r1, IRTemp op2addr)
  {
     IRTemp target = newTemp(Ity_I64);
  
@@ -284,7 +314,7 @@ index 8ad8358..bb7bdb4 100644
     assign(target, mkexpr(op2addr));
     call_function(mkexpr(target));
  }
-@@ -4840,14 +4901,14 @@ s390_irgen_BXLEG(UChar r1, UChar r3, IRTemp op2addr)
+@@ -4840,14 +4924,14 @@ s390_irgen_BXLEG(UChar r1, UChar r3, IRTemp op2addr)
  static void
  s390_irgen_BRAS(UChar r1, UShort i2)
  {
@@ -301,7 +331,7 @@ index 8ad8358..bb7bdb4 100644
     call_function(mkaddr_expr(addr_rel_long(i2)));
  }
  
-@@ -6620,25 +6681,37 @@ s390_irgen_LGFRL(UChar r1, UInt i2)
+@@ -6620,31 +6704,43 @@ s390_irgen_LGFRL(UChar r1, UInt i2)
  static void
  s390_irgen_LA(UChar r1, IRTemp op2addr)
  {
@@ -343,7 +373,14 @@ index 8ad8358..bb7bdb4 100644
  }
  
  static void
-@@ -11047,10 +11120,10 @@ s390_irgen_CLCL(UChar r1, UChar r2)
+ s390_irgen_LARL(UChar r1, UInt i2)
+ {
+-   put_gpr_dw0(r1, mkU64(addr_rel_long(i2)));
++   s390_put_amode_addr(r1, mkU64(addr_rel_long(i2)));
+ }
+ 
+ /* The IR representation of LAA and friends is an approximation of what
+@@ -11047,10 +11143,10 @@ s390_irgen_CLCL(UChar r1, UChar r2)
     IRTemp single2 = newTemp(Ity_I8);
     IRTemp pad = newTemp(Ity_I8);
  
@@ -356,7 +393,37 @@ index 8ad8358..bb7bdb4 100644
     assign(r2p1, get_gpr_w1(r2 + 1));
     assign(len2, binop(Iop_And32, mkexpr(r2p1), mkU32(0x00ffffff)));
     assign(pad, get_gpr_b4(r2 + 1));
-@@ -11127,10 +11200,10 @@ s390_irgen_CLCLE(UChar r1, UChar r3, IRTemp pad2)
+@@ -11084,10 +11180,10 @@ s390_irgen_CLCL(UChar r1, UChar r2)
+    next_insn_if(binop(Iop_CmpNE8, mkexpr(single1), mkexpr(single2)));
+ 
+    /* Update len1 and addr1, unless len1 == 0. */
+-   put_gpr_dw0(r1,
+-               mkite(binop(Iop_CmpEQ32, mkexpr(len1), mkU32(0)),
+-                     mkexpr(addr1),
+-                     binop(Iop_Add64, mkexpr(addr1), mkU64(1))));
++   s390_put_amode_addr(r1,
++                       mkite(binop(Iop_CmpEQ32, mkexpr(len1), mkU32(0)),
++                             mkexpr(addr1),
++                             binop(Iop_Add64, mkexpr(addr1), mkU64(1))));
+ 
+    /* When updating len1 we must not modify bits (r1+1)[0:39] */
+    put_gpr_w1(r1 + 1,
+@@ -11096,10 +11192,10 @@ s390_irgen_CLCL(UChar r1, UChar r2)
+                     binop(Iop_Sub32, mkexpr(r1p1), mkU32(1))));
+ 
+    /* Update len2 and addr2, unless len2 == 0. */
+-   put_gpr_dw0(r2,
+-               mkite(binop(Iop_CmpEQ32, mkexpr(len2), mkU32(0)),
+-                     mkexpr(addr2),
+-                     binop(Iop_Add64, mkexpr(addr2), mkU64(1))));
++   s390_put_amode_addr(r2,
++                       mkite(binop(Iop_CmpEQ32, mkexpr(len2), mkU32(0)),
++                             mkexpr(addr2),
++                             binop(Iop_Add64, mkexpr(addr2), mkU64(1))));
+ 
+    /* When updating len2 we must not modify bits (r2+1)[0:39] */
+    put_gpr_w1(r2 + 1,
+@@ -11127,10 +11223,10 @@ s390_irgen_CLCLE(UChar r1, UChar r3, IRTemp pad2)
     single1 = newTemp(Ity_I8);
     single3 = newTemp(Ity_I8);
  
@@ -371,7 +438,45 @@ index 8ad8358..bb7bdb4 100644
  
     /* len1 == 0 and len3 == 0? Exit */
     s390_cc_set_val(0);
-@@ -11404,6 +11477,11 @@ s390_irgen_EX(UChar r1, IRTemp addr2)
+@@ -11164,23 +11260,23 @@ s390_irgen_CLCLE(UChar r1, UChar r3, IRTemp pad2)
+    next_insn_if(binop(Iop_CmpNE8, mkexpr(single1), mkexpr(single3)));
+ 
+    /* If a length in 0 we must not change this length and the address */
+-   put_gpr_dw0(r1,
+-               mkite(binop(Iop_CmpEQ64, mkexpr(len1), mkU64(0)),
+-                     mkexpr(addr1),
+-                     binop(Iop_Add64, mkexpr(addr1), mkU64(1))));
++   s390_put_amode_addr(r1,
++                       mkite(binop(Iop_CmpEQ64, mkexpr(len1), mkU64(0)),
++                             mkexpr(addr1),
++                             binop(Iop_Add64, mkexpr(addr1), mkU64(1))));
+ 
+-   put_gpr_dw0(r1 + 1,
+-               mkite(binop(Iop_CmpEQ64, mkexpr(len1), mkU64(0)),
+-                     mkU64(0), binop(Iop_Sub64, mkexpr(len1), mkU64(1))));
++   s390_put_amode_len(r1 + 1,
++                      mkite(binop(Iop_CmpEQ64, mkexpr(len1), mkU64(0)),
++                            mkU64(0), binop(Iop_Sub64, mkexpr(len1), mkU64(1))));
+ 
+-   put_gpr_dw0(r3,
+-               mkite(binop(Iop_CmpEQ64, mkexpr(len3), mkU64(0)),
+-                     mkexpr(addr3),
+-                     binop(Iop_Add64, mkexpr(addr3), mkU64(1))));
++   s390_put_amode_addr(r3,
++                       mkite(binop(Iop_CmpEQ64, mkexpr(len3), mkU64(0)),
++                             mkexpr(addr3),
++                             binop(Iop_Add64, mkexpr(addr3), mkU64(1))));
+ 
+-   put_gpr_dw0(r3 + 1,
+-               mkite(binop(Iop_CmpEQ64, mkexpr(len3), mkU64(0)),
+-                     mkU64(0), binop(Iop_Sub64, mkexpr(len3), mkU64(1))));
++   s390_put_amode_len(r3 + 1,
++                      mkite(binop(Iop_CmpEQ64, mkexpr(len3), mkU64(0)),
++                            mkU64(0), binop(Iop_Sub64, mkexpr(len3), mkU64(1))));
+ 
+    iterate();
+ }
+@@ -11404,6 +11500,11 @@ s390_irgen_EX(UChar r1, IRTemp addr2)
        s390_irgen_EX_SS(r1, addr2, unmodified_insn, s390_irgen_TR_EX, 64);
        return;
  
@@ -383,7 +488,7 @@ index 8ad8358..bb7bdb4 100644
     case 0xe800000000000000ULL:
        /* special case MVCIN */
        s390_irgen_EX_SS(r1, addr2, unmodified_insn, s390_irgen_MVCIN_EX, 64);
-@@ -11499,8 +11577,8 @@ s390_irgen_SRST(UChar r1, UChar r2)
+@@ -11499,15 +11600,15 @@ s390_irgen_SRST(UChar r1, UChar r2)
     IRTemp counter = newTemp(Ity_I64);
     IRTemp byte = newTemp(Ity_I8);
  
@@ -394,7 +499,32 @@ index 8ad8358..bb7bdb4 100644
  
     assign(counter, get_counter_dw0());
     put_counter_dw0(mkU64(0));
-@@ -11536,8 +11614,8 @@ s390_irgen_CLST(UChar r1, UChar r2)
+ 
+    // start = next?  CC=2 and out r1 and r2 unchanged
+    s390_cc_set_val(2);
+-   put_gpr_dw0(r2, binop(Iop_Sub64, mkexpr(address), mkexpr(counter)));
++   s390_put_amode_addr(r2, binop(Iop_Sub64, mkexpr(address), mkexpr(counter)));
+    next_insn_if(binop(Iop_CmpEQ64, mkexpr(address), mkexpr(next)));
+ 
+    assign(byte, load(Ity_I8, mkexpr(address)));
+@@ -11515,13 +11616,13 @@ s390_irgen_SRST(UChar r1, UChar r2)
+ 
+    // byte = delim? CC=1, R1=address
+    s390_cc_set_val(1);
+-   put_gpr_dw0(r1,  mkexpr(address));
++   s390_put_amode_addr(r1, mkexpr(address));
+    next_insn_if(binop(Iop_CmpEQ8, mkexpr(delim), mkexpr(byte)));
+ 
+    // else: all equal, no end yet, loop
+    put_counter_dw0(binop(Iop_Add64, mkexpr(counter), mkU64(1)));
+-   put_gpr_dw0(r1, mkexpr(next));
+-   put_gpr_dw0(r2, binop(Iop_Add64, mkexpr(address), mkU64(1)));
++   s390_put_amode_addr(r1, mkexpr(next));
++   s390_put_amode_addr(r2, binop(Iop_Add64, mkexpr(address), mkU64(1)));
+ 
+    iterate();
+ }
+@@ -11536,8 +11637,8 @@ s390_irgen_CLST(UChar r1, UChar r2)
     IRTemp byte1 = newTemp(Ity_I8);
     IRTemp byte2 = newTemp(Ity_I8);
  
@@ -405,7 +535,38 @@ index 8ad8358..bb7bdb4 100644
     assign(end, get_gpr_b7(0));
     assign(counter, get_counter_dw0());
     put_counter_dw0(mkU64(0));
-@@ -11637,6 +11715,7 @@ s390_irgen_LMG(UChar r1, UChar r3, IRTemp op2addr)
+@@ -11546,15 +11647,15 @@ s390_irgen_CLST(UChar r1, UChar r2)
+ 
+    // end in both? all equal, reset r1 and r2 to start values
+    s390_cc_set_val(0);
+-   put_gpr_dw0(r1, binop(Iop_Sub64, mkexpr(address1), mkexpr(counter)));
+-   put_gpr_dw0(r2, binop(Iop_Sub64, mkexpr(address2), mkexpr(counter)));
++   s390_put_amode_addr(r1, binop(Iop_Sub64, mkexpr(address1), mkexpr(counter)));
++   s390_put_amode_addr(r2, binop(Iop_Sub64, mkexpr(address2), mkexpr(counter)));
+    next_insn_if(binop(Iop_CmpEQ8, mkU8(0),
+                       binop(Iop_Or8,
+                             binop(Iop_Xor8, mkexpr(byte1), mkexpr(end)),
+                             binop(Iop_Xor8, mkexpr(byte2), mkexpr(end)))));
+ 
+-   put_gpr_dw0(r1, mkexpr(address1));
+-   put_gpr_dw0(r2, mkexpr(address2));
++   s390_put_amode_addr(r1, mkexpr(address1));
++   s390_put_amode_addr(r2, mkexpr(address2));
+ 
+    // End found in string1
+    s390_cc_set_val(1);
+@@ -11576,8 +11677,8 @@ s390_irgen_CLST(UChar r1, UChar r2)
+ 
+    // else: all equal, no end yet, loop
+    put_counter_dw0(binop(Iop_Add64, mkexpr(counter), mkU64(1)));
+-   put_gpr_dw0(r1, binop(Iop_Add64, get_gpr_dw0(r1), mkU64(1)));
+-   put_gpr_dw0(r2, binop(Iop_Add64, get_gpr_dw0(r2), mkU64(1)));
++   s390_put_amode_addr(r1, binop(Iop_Add64, mkexpr(address1), mkU64(1)));
++   s390_put_amode_addr(r2, binop(Iop_Add64, mkexpr(address2), mkU64(1)));
+ 
+    iterate();
+ }
+@@ -11637,6 +11738,7 @@ s390_irgen_LMG(UChar r1, UChar r3, IRTemp op2addr)
  {
     UChar reg;
     IRTemp addr = newTemp(Ity_I64);
@@ -413,7 +574,7 @@ index 8ad8358..bb7bdb4 100644
  
     assign(addr, mkexpr(op2addr));
     reg = r1;
-@@ -11644,11 +11723,21 @@ s390_irgen_LMG(UChar r1, UChar r3, IRTemp op2addr)
+@@ -11644,11 +11746,21 @@ s390_irgen_LMG(UChar r1, UChar r3, IRTemp op2addr)
        IRTemp old = addr;
  
        reg %= 16;
@@ -436,7 +597,7 @@ index 8ad8358..bb7bdb4 100644
  }
  
  static void
-@@ -11877,10 +11966,10 @@ s390_irgen_MVCL(UChar r1, UChar r2)
+@@ -11877,10 +11989,10 @@ s390_irgen_MVCL(UChar r1, UChar r2)
     IRTemp pad = newTemp(Ity_I8);
     IRTemp single = newTemp(Ity_I8);
  
@@ -449,7 +610,27 @@ index 8ad8358..bb7bdb4 100644
     assign(r2p1, get_gpr_w1(r2 + 1));
     assign(len2, binop(Iop_And32, mkexpr(r2p1), mkU32(0x00ffffff)));
     assign(pad, get_gpr_b4(r2 + 1));
-@@ -11960,10 +12049,10 @@ s390_irgen_MVCLE(UChar r1, UChar r3, IRTemp pad2)
+@@ -11925,14 +12037,14 @@ s390_irgen_MVCL(UChar r1, UChar r2)
+    store(mkexpr(addr1), mkexpr(single));
+ 
+    /* Update addr1 and len1 */
+-   put_gpr_dw0(r1, binop(Iop_Add64, mkexpr(addr1), mkU64(1)));
++   s390_put_amode_addr(r1, binop(Iop_Add64, mkexpr(addr1), mkU64(1)));
+    put_gpr_w1(r1 + 1, binop(Iop_Sub32, mkexpr(r1p1), mkU32(1)));
+ 
+    /* Update addr2 and len2 */
+-   put_gpr_dw0(r2,
+-               mkite(binop(Iop_CmpEQ32, mkexpr(len2), mkU32(0)),
+-                     mkexpr(addr2),
+-                     binop(Iop_Add64, mkexpr(addr2), mkU64(1))));
++   s390_put_amode_addr(r2,
++                       mkite(binop(Iop_CmpEQ32, mkexpr(len2), mkU32(0)),
++                             mkexpr(addr2),
++                             binop(Iop_Add64, mkexpr(addr2), mkU64(1))));
+ 
+    /* When updating len2 we must not modify bits (r2+1)[0:39] */
+    put_gpr_w1(r2 + 1,
+@@ -11960,10 +12072,10 @@ s390_irgen_MVCLE(UChar r1, UChar r3, IRTemp pad2)
     len3 = newTemp(Ity_I64);
     single = newTemp(Ity_I8);
  
@@ -464,7 +645,35 @@ index 8ad8358..bb7bdb4 100644
  
     // len1 == 0 ?
     s390_cc_thunk_put2(S390_CC_OP_UNSIGNED_COMPARE, len1, len3, False);
-@@ -12008,8 +12097,8 @@ s390_irgen_MVST(UChar r1, UChar r2)
+@@ -11982,18 +12094,18 @@ s390_irgen_MVCLE(UChar r1, UChar r3, IRTemp pad2)
+                 load(Ity_I8, mkexpr(addr3_load))));
+    store(mkexpr(addr1), mkexpr(single));
+ 
+-   put_gpr_dw0(r1, binop(Iop_Add64, mkexpr(addr1), mkU64(1)));
++   s390_put_amode_addr(r1, binop(Iop_Add64, mkexpr(addr1), mkU64(1)));
+ 
+-   put_gpr_dw0(r1 + 1, binop(Iop_Sub64, mkexpr(len1), mkU64(1)));
++   s390_put_amode_len(r1 + 1, binop(Iop_Sub64, mkexpr(len1), mkU64(1)));
+ 
+-   put_gpr_dw0(r3,
+-               mkite(binop(Iop_CmpEQ64, mkexpr(len3), mkU64(0)),
+-                     mkexpr(addr3),
+-                     binop(Iop_Add64, mkexpr(addr3), mkU64(1))));
++   s390_put_amode_addr(r3,
++                       mkite(binop(Iop_CmpEQ64, mkexpr(len3), mkU64(0)),
++                             mkexpr(addr3),
++                             binop(Iop_Add64, mkexpr(addr3), mkU64(1))));
+ 
+-   put_gpr_dw0(r3 + 1,
+-               mkite(binop(Iop_CmpEQ64, mkexpr(len3), mkU64(0)),
+-                     mkU64(0), binop(Iop_Sub64, mkexpr(len3), mkU64(1))));
++   s390_put_amode_len(r3 + 1,
++                      mkite(binop(Iop_CmpEQ64, mkexpr(len3), mkU64(0)),
++                            mkU64(0), binop(Iop_Sub64, mkexpr(len3), mkU64(1))));
+ 
+    s390_cc_thunk_put2(S390_CC_OP_UNSIGNED_COMPARE, len1, len3, False);
+    iterate_if(binop(Iop_CmpNE64, mkexpr(len1), mkU64(1)));
+@@ -12008,8 +12120,8 @@ s390_irgen_MVST(UChar r1, UChar r2)
     IRTemp byte = newTemp(Ity_I8);
     IRTemp counter = newTemp(Ity_I64);
  
@@ -475,7 +684,16 @@ index 8ad8358..bb7bdb4 100644
     assign(counter, get_counter_dw0());
     assign(end, get_gpr_b7(0));
     assign(byte, load(Ity_I8, binop(Iop_Add64, mkexpr(addr2),mkexpr(counter))));
-@@ -13192,6 +13281,31 @@ s390_irgen_CVB(UChar r1, IRTemp op2addr)
+@@ -12021,7 +12133,7 @@ s390_irgen_MVST(UChar r1, UChar r2)
+ 
+    // and always set cc=1 at the end + update r1
+    s390_cc_set_val(1);
+-   put_gpr_dw0(r1, binop(Iop_Add64, mkexpr(addr1), mkexpr(counter)));
++   s390_put_amode_addr(r1, binop(Iop_Add64, mkexpr(addr1), mkexpr(counter)));
+    put_counter_dw0(mkU64(0));
+ }
+ 
+@@ -13192,6 +13304,31 @@ s390_irgen_CVB(UChar r1, IRTemp op2addr)
     put_gpr_w1(r1, s390_call_cvb(load(Ity_I64, mkexpr(op2addr))));
  }
  
@@ -507,7 +725,7 @@ index 8ad8358..bb7bdb4 100644
  static void
  s390_irgen_CVBY(UChar r1, IRTemp op2addr)
  {
-@@ -13616,6 +13730,47 @@ s390_irgen_TRTT(UChar m3, UChar r1, UChar r2)
+@@ -13616,6 +13753,52 @@ s390_irgen_TRTT(UChar m3, UChar r1, UChar r2)
     iterate();
  }
  
@@ -533,7 +751,12 @@ index 8ad8358..bb7bdb4 100644
 +                    mkite(binop(Iop_CmpEQ64, mkexpr(counter), mkexpr(length)),
 +                          mkU64(2), mkU64(1)),
 +                    mkU64(0)));
-+   put_gpr_dw0(1, mkite(mkexpr(found), mkexpr(addr), get_gpr_dw0(1)));
++   if (s390_amode31)
++      put_gpr_w1(1, mkite(mkexpr(found),
++                          unop(Iop_64to32, binop(Iop_And64, mkexpr(addr), mkU64(0x7FFFFFFFULL))),
++                          get_gpr_w1(1)));
++   else
++      put_gpr_dw0(1, mkite(mkexpr(found), mkexpr(addr), get_gpr_dw0(1)));
 +   put_gpr_b7(2, mkite(mkexpr(found), mkexpr(fbyte), get_gpr_b7(2)));
 +   s390_cc_set(cc);
 +   put_counter_dw0(mkite(mkexpr(found), mkU64(0),
@@ -555,7 +778,7 @@ index 8ad8358..bb7bdb4 100644
  static void
  s390_irgen_TR(UChar length, IRTemp start1, IRTemp start2)
  {
-@@ -18274,7 +18429,14 @@ s390_decode_2byte_and_irgen(const UChar *bytes)
+@@ -18274,7 +18457,14 @@ s390_decode_2byte_and_irgen(const UChar *bytes)
  
     switch ((ovl & 0xff00) >> 8) {
     case 0x04: /* SPM */ goto unimplemented;
@@ -570,7 +793,7 @@ index 8ad8358..bb7bdb4 100644
     case 0x06: s390_irgen_BCTR(RR_r1(ovl), RR_r2(ovl));
                goto ok;
     case 0x07: s390_irgen_BCR(RR_r1(ovl), RR_r2(ovl));
-@@ -19417,7 +19579,7 @@ s390_decode_6byte_and_irgen(const UChar *bytes)
+@@ -19417,7 +19607,7 @@ s390_decode_6byte_and_irgen(const UChar *bytes)
                             goto ok;
     case 0xe3000000000dULL: s390_format_RXY(s390_irgen_DSG, ovl);
                             goto ok;
@@ -579,7 +802,7 @@ index 8ad8358..bb7bdb4 100644
     case 0xe3000000000fULL: s390_format_RXY(s390_irgen_LRVG, ovl);
                             goto ok;
     case 0xe30000000012ULL: s390_format_RXY(s390_irgen_LT, ovl);
-@@ -20507,27 +20669,71 @@ s390_decode_6byte_and_irgen(const UChar *bytes)
+@@ -20507,27 +20697,71 @@ s390_decode_6byte_and_irgen(const UChar *bytes)
     case 0xdbULL: /* MVCS */ goto unimplemented;
     case 0xdcULL: s390_format_SSa(s390_irgen_TR, ovl);
                   goto ok;
@@ -653,7 +876,7 @@ index 8ad8358..bb7bdb4 100644
     }
  
     switch (((ovl >> 16) & 0xffff00000000ULL) >> 32) {
-@@ -20794,6 +21000,7 @@ disInstr_S390(IRSB        *irsb_IN,
+@@ -20794,6 +21028,7 @@ disInstr_S390(IRSB        *irsb_IN,
     vassert(guest_arch == VexArchS390X);
  
     /* Set globals (see top of this file) */

@@ -9,6 +9,11 @@
    fun:EDCSE2A
 }
 {
+   LE: EDCSA2E converts ASCII to EBCDIC eight bytes at a time, past the string's end
+   Memcheck:Value8
+   fun:EDCSA2E
+}
+{
    LE: realpath tests the converted buffer past the result
    Memcheck:Cond
    fun:__realpath_a

@@ -348,6 +348,20 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
       check "rewind: v0.14 hardware AP S0C7 Auto-S0C7 blame (live + offline)" \
         'grep -q "v14 before S0C7: acc=0001250c" rw_v14_live.out && grep -q "Auto-S0C7: faulting decimal insn AP" rw_v14_live.out && grep -q "clobber_packed_field" rw_v14_live.out && grep -q "Auto-S0C7: faulting decimal insn AP" rw_v14_off.out && grep -q "clobber_packed_field" rw_v14_off.out'
     fi
+    # Rewind v0.15: daemon standby mode (--record-on-signal=USR1) + VSAM RPLFDBWD/ACBERFLG decoder
+    if [ -f "$here/rewind_v15_test.c" ]; then
+      clang -m64 -g -fzos-le-char-mode=ascii -o rewind_v15_test "$here/rewind_v15_test.c" || exit 2
+      rm -f rw_v15.rw rw_v15.rw.snap*.rw
+      "$BDIR/rewind-s390x-zos" --record-on-signal=USR1 --save=rw_v15.rw \
+        --commands="zos 20; vsam &g_rplfdbwd; vsam 0x0c000004; vsam acb 0xa8; rw g_active; p g_active; rw g_idle; q" \
+        ./rewind_v15_test > rw_v15_live.out 2>&1
+      V15_SNAP=$(ls rw_v15.rw.snap*.rw 2>/dev/null | head -n 1)
+      "$RW_VIEW" -q rw_v15.rw \
+        -c "zos 20; vsam &g_rplfdbwd; vsam 8 16; vsam acb 0x80; rw g_rplfdbwd; vsam &g_rplfdbwd; q" \
+        > rw_v15_off.out 2>&1
+      check "rewind: v0.15 daemon standby (--record-on-signal) + VSAM RPLFDBWD" \
+        'grep -q "v15 OK: idle=111 active=333 post=444 usr1=2 rpl=0x08000008" rw_v15_live.out && grep -q "recording ARMED via SIGUSR1" rw_v15_live.out && grep -q "recording PAUSED via SIGUSR1" rw_v15_live.out && grep -q "Duplicate key" rw_v15_live.out && grep -q "Read I/O error on data component" rw_v15_live.out && grep -q "SHAREOPTIONS conflict" rw_v15_live.out && grep -q "g_active.* = 0xde (222)" rw_v15_live.out && grep -q "No earlier matching write" rw_v15_live.out && [ -n "$V15_SNAP" ] && grep -q "Duplicate key" rw_v15_off.out && grep -q "No record found" rw_v15_off.out && grep -q "DD statement missing" rw_v15_off.out'
+    fi
   fi
 fi
 # dlsym miss on global symbol object (triggers LE CEE3594I -> CEEHDSFX root-frame stack walk)
@@ -376,7 +390,7 @@ if command -v sqlite3 >/dev/null 2>&1; then
   "$MC" "$(command -v sqlite3)" :memory: "create table t(x int); insert into t values(42); select * from t;" > mc_sqlite3.out 2>&1
   check "memcheck: sqlite3 in-memory SQL clean" 'grep -q "^42$" mc_sqlite3.out && grep -q "ERROR SUMMARY: 0 errors" mc_sqlite3.out'
 fi
-PY3_BIN=$(command -v python3 2>/dev/null || ls /usr/lpp/IBM/cyp/*/pyz/bin/python3 2>/dev/null | tail -n 1)
+PY3_BIN=$(command -v python3 2>/dev/null || ls /usr/lpp/IBM/cyp/v3r1*/pyz/bin/python3 /usr/lpp/IBM/cyp/*/pyz/bin/python3 2>/dev/null | head -n 1)
 if [ -n "$PY3_BIN" ] && [ -x "$PY3_BIN" ]; then
   "$MC" "$PY3_BIN" -c "import os; os.listdir('/tmp'); print(sum(range(100)))" > mc_python3.out 2>&1
   check "memcheck: python3 + BPX4RDD + signals clean" 'grep -q "^4950$" mc_python3.out && grep -q "ERROR SUMMARY: 0 errors" mc_python3.out && ! grep -q "bad signal number" mc_python3.out'
@@ -402,4 +416,40 @@ NODE_BIN=$(command -v node 2>/dev/null || ls "$HOME"/install_test/node-*/bin/nod
 if [ -n "$NODE_BIN" ] && [ -x "$NODE_BIN" ] && [ -x "$BDIR/none-s390x-zos" ]; then
   "$BDIR/none-s390x-zos" "$NODE_BIN" -e 'console.log(6*7)' > none_node.out 2>&1
   check "none: node v24 (V8 JS engine + auto-LIBPATH + __get_stack_start)" 'grep -q "^42$" none_node.out'
+fi
+# Quarantined double-free detection (regression for zos_le_size vs freed_list)
+cat > mc_dblfree.c <<'EOF'
+#include <stdlib.h>
+int main(void) {
+   void* p = malloc(177);
+   free(p);
+   free(p);
+   return 0;
+}
+EOF
+clang -m64 -g -O0 -fzos-le-char-mode=ascii -o mc_dblfree mc_dblfree.c || exit 2
+"$MC" ./mc_dblfree > mc_dblfree.out 2>&1
+check "memcheck: quarantined double-free detection" \
+  'grep -q "Invalid free()" mc_dblfree.out && grep -q "block of size 177 free" mc_dblfree.out && grep -q "ERROR SUMMARY: 1 errors" mc_dblfree.out'
+# Non-_UNIX03_THREADS base pthread_create (@@PT@C) under Helgrind
+if [ -x "$BDIR/helgrind-s390x-zos" ]; then
+  cat > hg_base_pthr.c <<'EOF'
+#define _OPEN_THREADS 3
+#include <pthread.h>
+#include <stdio.h>
+static int g_x = 0;
+static void* worker(void* arg) { (void)arg; g_x += 41; return NULL; }
+int main(void) {
+   pthread_t th;
+   g_x = 1;
+   if (pthread_create(&th, NULL, worker, NULL) != 0) return 1;
+   if (pthread_join(th, NULL) != 0) return 2;
+   printf("base_pthr=%d\n", g_x);
+   return g_x == 42 ? 0 : 3;
+}
+EOF
+  clang -m64 -g -O0 -fzos-le-char-mode=ascii -o hg_base_pthr hg_base_pthr.c || exit 2
+  "$BDIR/helgrind-s390x-zos" ./hg_base_pthr > hg_base_pthr.out 2>&1
+  check "helgrind: base _OPEN_THREADS (@@PT@C) pthread_create" \
+    'grep -q "base_pthr=42" hg_base_pthr.out && grep -q "ERROR SUMMARY: 0 errors" hg_base_pthr.out'
 fi

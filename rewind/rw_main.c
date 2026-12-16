@@ -180,6 +180,8 @@ static HChar        spill_path[256];
 static ULong        spill_count         = 0; /* stores 1..spill_count spilled as RwFileStore */
 static Int          clo_snapshot_sig    = 0;
 static UInt         rw_snap_count       = 0;
+static Int          clo_record_sig      = 0;
+static UInt         rw_rec_toggles      = 0;
 
 #define MAX_WATCHES 16
 typedef struct { Addr addr; SizeT sz; const HChar* sym; } WatchSpec;
@@ -698,6 +700,25 @@ static void rw_on_zos_event ( ThreadId tid, UInt kind, const HChar* name,
 static void rw_on_signal ( ThreadId tid, Int sigNo, Bool alt_stack )
 {
    const HChar* sn = VG_(signame)(sigNo);
+   if (clo_record_sig > 0 && sigNo == clo_record_sig) {
+      Bool next_rec = !rw_recording;
+      rw_rec_toggles++;
+      rw_recording = True;
+      rw_record_event(tid, RW_EV_ZOS,
+                      next_rec ? "RECORD_ON" : "RECORD_OFF",
+                      (ULong)rw_rec_toggles, (ULong)(UInt)sigNo,
+                      (Long)g_exec_seq, 0, 0U,
+                      next_rec ? "standby recording ARMED"
+                               : "standby recording PAUSED", 0);
+      rw_recording = next_rec;
+      VG_(umsg)("Rewind standby: recording %s via %s (toggle #%u; exec=%llu, stores=%llu)\n",
+                rw_recording ? "ARMED" : "PAUSED",
+                sn ? sn : "signal", rw_rec_toggles,
+                g_exec_seq, g_store_seq);
+      if (!rw_recording && clo_save_file && clo_snapshot_sig != clo_record_sig) {
+         rw_take_live_snapshot(tid, NULL, "standby-pause");
+      }
+   }
    rw_record_event(tid, RW_EV_SIGNAL, sn ? sn : "SIG",
                    (ULong)(UInt)sigNo, alt_stack ? 1ULL : 0ULL, 0, 0, 0,
                    "delivered", 0);
@@ -4237,6 +4258,66 @@ static ULong parse_val ( const HChar* s, const HChar** endp )
    return parse_val_checked(s, endp, NULL);
 }
 
+static void rw_cmd_vsam ( const HChar* arg )
+{
+   const HChar* p = skip_ws(arg ? arg : "");
+   UInt rc = 0, fdbk = 0, word = 0, comp = 0;
+   const HChar* rcn;
+   const HChar* fbn;
+   if (!*p) {
+      VG_(umsg)("Usage: vsam <0xRPLFDBWD | rc fdbk | acb <code> | &var>\n");
+      return;
+   }
+   if ((p[0] == 'a' || p[0] == 'A') && (p[1] == 'c' || p[1] == 'C')
+       && (p[2] == 'b' || p[2] == 'B') && (p[3] == ' ' || p[3] == '\t')) {
+      UInt err = (UInt)parse_val(skip_ws(p + 3), NULL) & 0xFFU;
+      const HChar* an = rw_zos_vsam_acberflg_name(err);
+      VG_(umsg)("  VSAM ACBERFLG 0x%02x (%u): %s\n",
+                err, err, an ? an : "unknown OPEN/CLOSE ACB error code");
+      return;
+   }
+   if (*p == '&' || rw_is_ident_start(*p)) {
+      Bool ok = True;
+      SizeT ssz = 0;
+      Addr a = (Addr)parse_expr_checked(p, NULL, &ok, &ssz);
+      UChar raw[4];
+      if (!ok || !a || !VG_(zos_readable)(a, 4)) {
+         VG_(umsg)("vsam: unreadable RPLFDBWD expression '%s'\n", p);
+         return;
+      }
+      VG_(memcpy)(raw, (const void*)a, 4);
+      word = ((UInt)raw[0] << 24) | ((UInt)raw[1] << 16)
+           | ((UInt)raw[2] << 8)  | (UInt)raw[3];
+      VG_(umsg)("  RPLFDBWD @ 0x%lx = 0x%08x\n", a, word);
+   } else {
+      const HChar* q = NULL;
+      ULong v1 = parse_val(p, &q);
+      const HChar* r = q ? skip_ws(q) : "";
+      if (*r) {
+         ULong v2 = parse_val(r, NULL);
+         rc   = (UInt)(v1 & 0xFFU);
+         fdbk = (UInt)(v2 & 0xFFU);
+         word = (rc << 24) | fdbk;
+      } else if (v1 > 0xFFFFFFFFULL && VG_(zos_readable)((Addr)v1, 4)) {
+         UChar raw[4];
+         VG_(memcpy)(raw, (const void*)(Addr)v1, 4);
+         word = ((UInt)raw[0] << 24) | ((UInt)raw[1] << 16)
+              | ((UInt)raw[2] << 8)  | (UInt)raw[3];
+         VG_(umsg)("  RPLFDBWD @ 0x%llx = 0x%08x\n", v1, word);
+      } else {
+         word = (UInt)v1;
+      }
+   }
+   rc   = (word >> 24) & 0xFFU;
+   comp = (word >> 16) & 0xFFU;
+   fdbk = word & 0xFFU;
+   rcn  = rw_zos_vsam_rc_name(rc);
+   fbn  = rw_zos_vsam_fdbk_name(rc, fdbk);
+   VG_(umsg)("  VSAM RPLFDBWD 0x%08x: RPLRTNCD=0x%02x (%u: %s), comp=0x%02x, RPLERRCD=0x%02x (%u: %s)\n",
+             word, rc, rc, rcn ? rcn : "unknown", comp,
+             fdbk, fdbk, fbn ? fbn : "unknown reason code");
+}
+
 static void rw_cmd_print ( const HChar* arg )
 {
    const HChar* s = skip_ws(arg);
@@ -4330,6 +4411,7 @@ static Bool rw_exec_cmd ( const HChar* line )
                 "  zos [N]             recent z/OS events (AMODE31/64, PC/SVC, DYNALLOC)\n"
                 "  dsn [N] / rdsn [p]  MVS dataset DYNALLOC/OPEN/CLOSE timeline / reverse\n"
                 "  pdec <expr> [len]   decode IBM COMP-3 packed & EBCDIC zoned decimal (S0C7 check)\n"
+                "  vsam <fdbwd|rc err> decode IBM VSAM RPLFDBWD (or 'vsam acb <code>')\n"
                 "  rsys [pat|err]      rewind to prev matching or failing syscall\n"
                 "  rlock [addr|pat]    rewind to prev pthread lock/sync event\n"
                 "  rsig [pat]          rewind to prev delivered signal\n"
@@ -4461,6 +4543,8 @@ static Bool rw_exec_cmd ( const HChar* line )
          SizeT len = (q && *skip_ws(q)) ? (SizeT)parse_val(q, NULL) : (ssz ? ssz : 8);
          rw_cmd_pdec(a, len);
       }
+   } else if (VG_(strcmp)(cmd, "vsam") == 0) {
+      rw_cmd_vsam(p);
    } else if (VG_(strcmp)(cmd, "rsys") == 0 || VG_(strcmp)(cmd, "rlock") == 0
               || VG_(strcmp)(cmd, "rsig") == 0 || VG_(strcmp)(cmd, "rzos") == 0) {
       UInt fk = (VG_(strcmp)(cmd, "rsys") == 0) ? RW_EV_SYSCALL
@@ -5343,6 +5427,17 @@ static Bool rw_process_cmd_line_option ( const HChar* arg )
             clo_snapshot_sig = (Int)parse_val(optval, NULL);
       }
    }
+   else if (VG_STR_CLO (arg, "--record-sig", optval)
+            || VG_STR_CLO (arg, "--record-on-signal", optval)) {
+      if (optval) {
+         if (VG_(strcmp)(optval, "USR1") == 0 || VG_(strcmp)(optval, "SIGUSR1") == 0)
+            clo_record_sig = VKI_SIGUSR1;
+         else if (VG_(strcmp)(optval, "USR2") == 0 || VG_(strcmp)(optval, "SIGUSR2") == 0)
+            clo_record_sig = VKI_SIGUSR2;
+         else
+            clo_record_sig = (Int)parse_val(optval, NULL);
+      }
+   }
    else if VG_STR_CLO (arg, "--stop-at",         clo_stop_at) {
       if (clo_stop_at) {
          const HChar* colon = VG_(strchr)(clo_stop_at, ':');
@@ -5403,6 +5498,7 @@ static void rw_print_usage ( void )
 "    --spill-dir=<dir>         spill wrapped stores to disk for unbounded recording\n"
 "    --spill=no|yes            shortcut for --spill-dir=/tmp [no]\n"
 "    --snapshot-sig=USR1|USR2  dump non-stopping .rw flight snapshot on signal\n"
+"    --record-on-signal=SIG    standby daemon mode: start paused, toggle recording on SIG\n"
 "    --dump-last=<N>           source lines to show on crash/stop [16]\n"
 "    --dump-on-exit=no|yes     print rewind summary on normal exit [no]\n"
 "    --dump-on-nonzero=no|yes  print rewind summary on non-zero exit [no]\n"
@@ -5437,8 +5533,13 @@ static void rw_post_clo_init ( void )
    t_sp         = VG_(calloc)("rw.t_sp",       VG_N_THREADS, sizeof(Addr));
    t_lr         = VG_(calloc)("rw.t_lr",       VG_N_THREADS, sizeof(Addr));
    sys_stage    = VG_(calloc)("rw.sys_stage",  VG_N_THREADS, sizeof(SysStage));
-   if (clo_record_from)
+   if (clo_record_from || clo_record_sig > 0)
       rw_recording = False;
+   if (clo_record_sig > 0) {
+      const HChar* sn = VG_(signame)(clo_record_sig);
+      VG_(umsg)("Rewind standby mode: recording paused until %s toggles capture ON/OFF.\n",
+                sn ? sn : "signal");
+   }
    VG_(track_pre_mem_write)      (rw_pre_mem_write);
    VG_(track_post_mem_write)     (rw_post_mem_write);
    VG_(track_die_mem_munmap)     (rw_die_mem_munmap);
@@ -5497,7 +5598,7 @@ static void rw_fini ( Int exitcode )
 static void rw_pre_clo_init ( void )
 {
    VG_(details_name)            ("Rewind");
-   VG_(details_version)         ("0.14");
+   VG_(details_version)         ("0.15");
    VG_(details_description)     ("a VEX time-travel & reverse-watchpoint debugger for z/OS");
    VG_(details_copyright_author)("Copyright (C) 2026 zopencommunity/valgrindport, GNU GPL'd.");
    VG_(details_bug_reports_to)  (VG_BUGS_TO);

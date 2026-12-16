@@ -3264,6 +3264,78 @@ static uint64_t parse_expr ( Trace* t, const char* s, const char** endp,
    return parse_val(t, s, endp, ok);
 }
 
+static void cmd_vsam ( Trace* t, const char* arg )
+{
+   const char* p = skip_ws(arg ? arg : "");
+   uint32_t rc = 0, fdbk = 0, word = 0, comp = 0;
+   const char* rcn;
+   const char* fbn;
+   if (!*p) {
+      printf("Usage: vsam <0xRPLFDBWD | rc fdbk | acb <code> | &var>\n");
+      return;
+   }
+   if ((p[0] == 'a' || p[0] == 'A') && (p[1] == 'c' || p[1] == 'C')
+       && (p[2] == 'b' || p[2] == 'B') && (p[3] == ' ' || p[3] == '\t')) {
+      uint32_t err = (uint32_t)parse_val(t, skip_ws(p + 3), NULL, NULL) & 0xFFU;
+      const char* an = rw_zos_vsam_acberflg_name(err);
+      printf("  VSAM ACBERFLG 0x%02x (%u): %s\n",
+             err, err, an ? an : "unknown OPEN/CLOSE ACB error code");
+      return;
+   }
+   if (*p == '&' || is_id_start(*p)) {
+      bool ok = true;
+      uint64_t ssz = 0;
+      uint64_t a = parse_expr(t, p, NULL, &ok, &ssz);
+      uint8_t raw[4];
+      int i;
+      if (!ok || !a) {
+         printf("vsam: invalid RPLFDBWD expression '%s'\n", p);
+         return;
+      }
+      for (i = 0; i < 4; i++) {
+         if (!vmem_read_byte(t, a + (uint64_t)i, &raw[i])) {
+            printf("vsam: address 0x%" PRIx64 " (+%d) not in trace memory snapshot\n", a, i);
+            return;
+         }
+      }
+      word = ((uint32_t)raw[0] << 24) | ((uint32_t)raw[1] << 16)
+           | ((uint32_t)raw[2] << 8)  | (uint32_t)raw[3];
+      printf("  RPLFDBWD @ 0x%" PRIx64 " = 0x%08x\n", a, word);
+   } else {
+      const char* q = NULL;
+      uint64_t v1 = parse_val(t, p, &q, NULL);
+      const char* r = q ? skip_ws(q) : "";
+      if (*r) {
+         uint64_t v2 = parse_val(t, r, NULL, NULL);
+         rc   = (uint32_t)(v1 & 0xFFU);
+         fdbk = (uint32_t)(v2 & 0xFFU);
+         word = (rc << 24) | fdbk;
+      } else if (v1 > 0xFFFFFFFFULL) {
+         uint8_t raw[4];
+         int i;
+         for (i = 0; i < 4; i++) {
+            if (!vmem_read_byte(t, v1 + (uint64_t)i, &raw[i])) {
+               printf("vsam: address 0x%" PRIx64 " (+%d) not in trace memory snapshot\n", v1, i);
+               return;
+            }
+         }
+         word = ((uint32_t)raw[0] << 24) | ((uint32_t)raw[1] << 16)
+              | ((uint32_t)raw[2] << 8)  | (uint32_t)raw[3];
+         printf("  RPLFDBWD @ 0x%" PRIx64 " = 0x%08x\n", v1, word);
+      } else {
+         word = (uint32_t)v1;
+      }
+   }
+   rc   = (word >> 24) & 0xFFU;
+   comp = (word >> 16) & 0xFFU;
+   fdbk = word & 0xFFU;
+   rcn  = rw_zos_vsam_rc_name(rc);
+   fbn  = rw_zos_vsam_fdbk_name(rc, fdbk);
+   printf("  VSAM RPLFDBWD 0x%08x: RPLRTNCD=0x%02x (%u: %s), comp=0x%02x, RPLERRCD=0x%02x (%u: %s)\n",
+          word, rc, rc, rcn ? rcn : "unknown", comp,
+          fdbk, fdbk, fbn ? fbn : "unknown reason code");
+}
+
 static bool exec_cmd ( Trace* t, const char* line )
 {
    char cmd[32];
@@ -3303,6 +3375,7 @@ static bool exec_cmd ( Trace* t, const char* line )
              "  rsys/rlock/rsig/rzos [pat|err]         reverse to prev matching event\n"
              "  dsn [N] / rdsn [pat|err]               MVS dataset DYNALLOC/OPEN/CLOSE timeline\n"
              "  pdec <expr> [len]                      IBM COMP-3 packed & EBCDIC zoned decimal\n"
+             "  vsam <fdbwd|rc err|acb code|&var>      IBM VSAM RPLFDBWD / ACBERFLG decoder\n"
              "  abend                                  z/OS S0Cx/CEE32xx analysis & blame\n"
              "  ceedump [file]                         export LE CEEDUMP at rewound state\n"
              "  dsa / ipcs / caa                       DSA chain / IPCS map / LE CAA ($r12)\n"
@@ -3580,6 +3653,8 @@ static bool exec_cmd ( Trace* t, const char* line )
          uint64_t len = (q && *skip_ws(q)) ? parse_val(t, q, NULL, NULL) : (ssz ? ssz : 8);
          cmd_pdec(t, a, len);
       }
+   } else if (strcmp(cmd, "vsam") == 0) {
+      cmd_vsam(t, p);
    } else if (strcmp(cmd, "rsys") == 0 || strcmp(cmd, "rlock") == 0
               || strcmp(cmd, "rsig") == 0 || strcmp(cmd, "rzos") == 0) {
       uint32_t fk = (strcmp(cmd, "rsys") == 0) ? RW_EV_SYSCALL

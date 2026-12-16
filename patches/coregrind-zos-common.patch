@@ -4837,10 +4837,10 @@ index b9cf0e6..9b136fb 100644
        involving checking syscall arguments. So when processing a syscall just
 diff --git a/coregrind/m_syscall-zos.c b/coregrind/m_syscall-zos.c
 new file mode 100644
-index 0000000..a4c2950
+index 0000000..e32720a
 --- /dev/null
 +++ b/coregrind/m_syscall-zos.c
-@@ -0,0 +1,1240 @@
+@@ -0,0 +1,1245 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The core's system calls on z/OS: Linux's, done with LE's.    ---*/
 +/*---                                                 m_syscall-zos.c ---*/
@@ -5765,10 +5765,15 @@ index 0000000..a4c2950
 +      return (SizeT)(h[1] - 16);
 +   } else if (a >= 16) {
 +      const UInt* h = (const UInt*)(a - 8);
++      Addr anc;
++      UInt tag;
 +      if (!VG_(zos_readable)((Addr)h, 8)) return 0;
-+      if (!h[0] || (Addr)h[0] > (Addr)h || h[1] < 16 || h[1] >= 0x40000000U) return 0;
-+      if (!VG_(zos_readable)((Addr)h[0], 4)
-+          || *(const UInt*)(Addr)h[0] != 0xC8C1D5D8U) /* EBCDIC "HANQ" */
++      anc = (Addr)(h[0] & 0x7FFFFFFFU);
++      if (!anc || anc > (Addr)h || h[1] < 16 || h[1] >= 0x40000000U) return 0;
++      if (!VG_(zos_readable)(anc, 4)) return 0;
++      tag = *(const UInt*)anc;
++      /* EBCDIC "HANQ" (64-bit/HEAP31) or "HANC" (31-bit LE heap anchor) */
++      if (tag != 0xC8C1D5D8U && tag != 0xC8C1D5C3U)
 +         return 0;
 +      return (SizeT)(h[1] - 8);
 +   }
@@ -6471,10 +6476,10 @@ index 3342ff3..4fc84f2 100644
     in_setup_to_restart
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos-pthr.c b/coregrind/m_syswrap/syswrap-s390x-zos-pthr.c
 new file mode 100644
-index 0000000..54fdf70
+index 0000000..fdb8f05
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos-pthr.c
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,33 @@
 +/*--------------------------------------------------------------------*/
 +/*--- LE's base pthread functions, for the core on z/OS.           ---*/
 +/*---                                     syswrap-s390x-zos-pthr.c ---*/
@@ -6505,13 +6510,15 @@ index 0000000..54fdf70
 +};
 +
 +void* const vgModuleLocal_zos_pthread_setspecific_base = (void*)pthread_setspecific;
++void* const vgModuleLocal_zos_pthread_create_base      = (void*)pthread_create;
++void* const vgModuleLocal_zos_pthread_exit_base        = (void*)pthread_exit;
 +#endif
 diff --git a/coregrind/m_syswrap/syswrap-s390x-zos.c b/coregrind/m_syswrap/syswrap-s390x-zos.c
 new file mode 100644
-index 0000000..d966332
+index 0000000..f3abc37
 --- /dev/null
 +++ b/coregrind/m_syswrap/syswrap-s390x-zos.c
-@@ -0,0 +1,3247 @@
+@@ -0,0 +1,3264 @@
 +/*--------------------------------------------------------------------*/
 +/*--- The client's system services and instructions on z/OS.       ---*/
 +/*---                                          syswrap-s390x-zos.c ---*/
@@ -6712,9 +6719,13 @@ index 0000000..d966332
 +       S_MTX_INIT, S_MTX_DESTROY, S_CND_INIT, S_CND_DESTROY, S_N };
 +extern void* const vgModuleLocal_zos_pthread_base[S_N];   /* (-pthr.c) */
 +extern void* const vgModuleLocal_zos_pthread_setspecific_base; /* (-pthr.c) */
++extern void* const vgModuleLocal_zos_pthread_create_base;      /* (-pthr.c) */
++extern void* const vgModuleLocal_zos_pthread_exit_base;        /* (-pthr.c) */
 +static Addr ent_sync[2][S_N], env_sync[2][S_N];   /* base, UNIX03 */
 +static Addr ent_pthread_create, env_pthread_create;
++static Addr ent_pthread_create_base, env_pthread_create_base;
 +static Addr ent_pthread_exit, env_pthread_exit;
++static Addr ent_pthread_exit_base, env_pthread_exit_base;
 +static Int  hg_tool_state;   /* 0=unknown, 1=other, 2=helgrind, 3=drd */
 +static ZosEventCb zos_event_cb = NULL;
 +
@@ -7531,8 +7542,10 @@ index 0000000..d966332
 +      return True;
 +   }
 +
-+   if (ip == ent_pthread_create && r5 == env_pthread_create) {
++   if ((ip == ent_pthread_create && r5 == env_pthread_create)
++       || (ip == ent_pthread_create_base && r5 == env_pthread_create_base)) {
 +      /* (tid, attr, start, arg): arg is at 2200(R4) */
++      Bool is_base_pc = !(ip == ent_pthread_create && r5 == env_pthread_create);
 +      ThreadId ctid = VG_(alloc_ThreadState)();
 +      ThreadState* ctst = VG_(get_ThreadState)(ctid);
 +      NewThread* nt;
@@ -7540,7 +7553,8 @@ index 0000000..d966332
 +      SysRes sres;
 +      Addr top;
 +      if (ctid == VG_INVALID_THREADID) {
-+         g->guest_r3 = VKI_EAGAIN;
++         if (is_base_pc) { errno = VKI_EAGAIN; g->guest_r3 = (ULong)-1; }
++         else            { g->guest_r3 = VKI_EAGAIN; }
 +         regs_written( tid, OFF(guest_r3), 8 );
 +         g->guest_IA = g->guest_r7 + 2;
 +         return True;
@@ -7626,14 +7640,20 @@ index 0000000..d966332
 +      VG_(debugLog)(1, "syswrap-zos", "pthread_create: thread %u (%lld)\n", ctid, rc);
 +      if (zos_event_cb)
 +         zos_event_cb( tid, ZOS_EV_LOCK, "pthread_create", (ULong)ctid, a3, rc, (Int)rc, 0U, NULL );
-+      g->guest_r3 = (ULong)rc;
++      if (is_base_pc && rc != 0) {
++         errno = (int)rc;
++         g->guest_r3 = (ULong)-1;
++      } else {
++         g->guest_r3 = (ULong)rc;
++      }
 +      regs_written( tid, OFF(guest_r3), 8 );
 +      g->guest_IA = g->guest_r7 + 2;
 +      return True;
 +   }
 +
-+   if (ip == ent_pthread_exit
-+       && (r5 == env_pthread_exit || g->guest_r4 == tst->client_stack_highest_byte + 1 - 8192)) {
++   if ((ip == ent_pthread_exit || ip == ent_pthread_exit_base)
++       && (r5 == env_pthread_exit || r5 == env_pthread_exit_base
++           || g->guest_r4 == tst->client_stack_highest_byte + 1 - 8192)) {
 +      /* pthread_exit(value), or the start routine returned (to here,
 +         its R4 back where it began) with the value in R3. (R5 may be
 +         pthread_exit's environment either way: LE's functions share
@@ -8240,8 +8260,12 @@ index 0000000..d966332
 +        ent_sync[1][k] = ((const ULong*)mine[k])[1];
 +        env_sync[1][k] = ((const ULong*)mine[k])[0];
 +     }
-+     ent_pthread_create = ((const ULong*)pc)[1]; env_pthread_create = ((const ULong*)pc)[0];
-+     ent_pthread_exit   = ((const ULong*)pe)[1]; env_pthread_exit   = ((const ULong*)pe)[0]; }
++     ent_pthread_create      = ((const ULong*)pc)[1]; env_pthread_create      = ((const ULong*)pc)[0];
++     ent_pthread_create_base = ((const ULong*)vgModuleLocal_zos_pthread_create_base)[1];
++     env_pthread_create_base = ((const ULong*)vgModuleLocal_zos_pthread_create_base)[0];
++     ent_pthread_exit        = ((const ULong*)pe)[1]; env_pthread_exit        = ((const ULong*)pe)[0];
++     ent_pthread_exit_base   = ((const ULong*)vgModuleLocal_zos_pthread_exit_base)[1];
++     env_pthread_exit_base   = ((const ULong*)vgModuleLocal_zos_pthread_exit_base)[0]; }
 +   { int (*ae)(void (*)(void)) = atexit;
 +     ent_atexit = ((const ULong*)(void*)ae)[1]; env_atexit = ((const ULong*)(void*)ae)[0]; }
 +   { int (*sa)(int, const struct sigaction*, struct sigaction*) = sigaction;
@@ -8273,8 +8297,8 @@ index 0000000..d966332
 +   if (a == ent_free)    return "free";
 +   if (a == ent_exit)    return "exit";
 +   if (a == ent__exit)   return "_exit";
-+   if (a == ent_pthread_create) return "pthread_create";
-+   if (a == ent_pthread_exit)   return "pthread_exit";
++   if (a == ent_pthread_create || a == ent_pthread_create_base) return "pthread_create";
++   if (a == ent_pthread_exit   || a == ent_pthread_exit_base)   return "pthread_exit";
 +   {
 +      Int k;
 +      for (k = 0; k < S_N; k++)
@@ -11768,7 +11792,7 @@ index 8e5a22d..446eda5 100644
  
     if (MC_(clo_mc_level) >= 2) {
 diff --git a/memcheck/mc_malloc_wrappers.c b/memcheck/mc_malloc_wrappers.c
-index 737837d..90da16f 100644
+index 737837d..a5c0b01 100644
 --- a/memcheck/mc_malloc_wrappers.c
 +++ b/memcheck/mc_malloc_wrappers.c
 @@ -28,6 +28,10 @@
@@ -11827,14 +11851,16 @@ index 737837d..90da16f 100644
     MC_(make_mem_noaccess)( mc->data-rzB, mc->szB + 2*rzB );
  
     /* Record where freed */
-@@ -524,6 +549,14 @@ void MC_(handle_free) ( ThreadId tid, Addr p, UInt rzB, MC_AllocKind kind )
+@@ -524,6 +549,16 @@ void MC_(handle_free) ( ThreadId tid, Addr p, UInt rzB, MC_AllocKind kind )
  
     mc = VG_(HT_remove) ( MC_(malloc_list), (UWord)p );
     if (mc == NULL) {
 +#     if defined(VGO_zos)
 +      /* z/OS: a block LE handed out itself (strdup's, LE's own...):
-+         LE's to free. (The client's blocks are LE's heap's too.) */
-+      if (p && VG_(zos_le_size)((void*)p)) {
++         LE's to free. (The client's blocks are LE's heap's too, so never
++         delegate a pointer quarantined in Memcheck's freed list â that is
++         a double free.) */
++      if (p && !MC_(get_freed_block_bracketting)(p) && VG_(zos_le_size)((void*)p)) {
 +         VG_(zos_le_free)( (void*)p );
 +         return;
 +      }
@@ -11842,18 +11868,19 @@ index 737837d..90da16f 100644
        MC_(record_free_error) ( tid, p );
     } else {
        /* check if it is a matching free() / delete / delete [] */
-@@ -603,6 +636,10 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
+@@ -603,6 +638,11 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
     /* Remove the old block */
     old_mc = VG_(HT_remove) ( MC_(malloc_list), (UWord)p_old );
     if (old_mc == NULL) {
 +#     if defined(VGO_zos)
-+      if (VG_(zos_le_size)(p_old))   /* (LE's own block: LE's realloc) */
++      if (!MC_(get_freed_block_bracketting)((Addr)p_old)
++          && VG_(zos_le_size)(p_old))   /* (LE's own block: LE's realloc) */
 +         return VG_(zos_le_realloc)( p_old, new_szB );
 +#     endif
        MC_(record_free_error) ( tid, (Addr)p_old );
        /* We return to the program regardless. */
        return NULL;
-@@ -632,6 +669,13 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
+@@ -632,6 +672,13 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
  
        // Allocate a new chunk.
        // Re-allocation does not conserve alignment.
@@ -11867,7 +11894,7 @@ index 737837d..90da16f 100644
        new_mc = create_MC_Chunk( tid, a_new, new_szB, 0U, MC_AllocMalloc );
  
        // Now insert the new mc (with a new 'data' field) into malloc_list.
-@@ -640,8 +684,12 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
+@@ -640,8 +687,12 @@ void* MC_(realloc) ( ThreadId tid, void* p_old, SizeT new_szB )
        /* Retained part is copied, red zones set as normal */
  
        /* Redzone at the front */
@@ -11880,7 +11907,7 @@ index 737837d..90da16f 100644
  
        /* payload */
        if (old_szB >= new_szB) {
-@@ -824,9 +872,12 @@ void MC_(create_mempool)(Addr pool, UInt rzB, Bool is_zeroed,
+@@ -824,9 +875,12 @@ void MC_(create_mempool)(Addr pool, UInt rzB, Bool is_zeroed,
        management is working correctly, anything pointer returned by
        VG_(malloc) should be noaccess as far as the client is
        concerned. */

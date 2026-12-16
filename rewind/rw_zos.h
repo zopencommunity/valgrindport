@@ -399,4 +399,100 @@ static inline int rw_zos_decode_ss_decimal(const unsigned char* insn,
    return 0;
 }
 
+/* IBM z/OS VSAM RPL Return Code (RPLRTNCD / high byte of RPLFDBWD) -> name. */
+static inline const char* rw_zos_vsam_rc_name(unsigned int rc)
+{
+   switch (rc & 0xFFU) {
+      case 0x00: return "OK (request completed normally)";
+      case 0x04: return "ACTIVE (RPL already active for another request)";
+      case 0x08: return "LOGICAL ERROR (check RPLERRCD reason code)";
+      case 0x0C: return "PHYSICAL I/O ERROR (check RPLERRCD reason code)";
+      default:   return (const char*)0;
+   }
+}
+
+/* IBM z/OS VSAM RPL Reason/Feedback Code (RPLERRCD / low byte of RPLFDBWD)
+   for logical (rc=0x08) and physical (rc=0x0C) errors. */
+static inline const char* rw_zos_vsam_fdbk_name(unsigned int rc, unsigned int fdbk)
+{
+   rc   &= 0xFFU;
+   fdbk &= 0xFFU;
+   if (rc == 0x00) {
+      if (fdbk == 0x00) return "No error";
+      if (fdbk == 0x08) return "Non-unique alternate index key (more records with same AIX key)";
+      return (const char*)0;
+   }
+   if (rc == 0x08) {
+      switch (fdbk) {
+         case 0x04: return "End of data set (EOD) reached";
+         case 0x08: return "Duplicate key (key already exists in KSDS / unique AIX)";
+         case 0x0C: return "Record out of sequence (sequential/skip-sequential PUT)";
+         case 0x10: return "No record found (key / RBA / RRN not found)";
+         case 0x14: return "Control interval held in exclusive control by another request";
+         case 0x18: return "Record resides on a volume that cannot be mounted";
+         case 0x1C: return "Data set cannot be extended (out of space / max extents)";
+         case 0x20: return "Invalid RBA (does not address a valid data record)";
+         case 0x24: return "Key not in any defined key range";
+         case 0x28: return "Insufficient virtual storage to complete request";
+         case 0x2C: return "Work area too small for record";
+         case 0x40: return "All available placeholders (STRNO) in use";
+         case 0x44: return "Request type not permitted by ACB MACRF options";
+         case 0x48: return "Keyed request on ESDS or invalid OPTCD for cluster type";
+         case 0x4C: return "Addressed/CI insertion attempted on KSDS";
+         case 0x50: return "ERASE attempted on ESDS (not permitted)";
+         case 0x54: return "LOCATE mode specified for PUT or ERASE";
+         case 0x58: return "Positioning not established prior to sequential request";
+         case 0x5C: return "PUT update or ERASE without prior GET for update (UPD)";
+         case 0x60: return "Attempt to change prime key during PUT update";
+         case 0x64: return "Attempt to change record length on ESDS or RRDS";
+         case 0x68: return "Invalid or conflicting OPTCD options in RPL";
+         case 0x6C: return "RECLEN invalid (0, > MAXLRECL, or fixed-length mismatch)";
+         case 0x70: return "KEYLEN invalid (0 or > defined key length)";
+         case 0x74: return "Request other than sequential PUT during initial load";
+         case 0x90: return "Invalid AIX pointer (no matching base cluster record)";
+         case 0x94: return "Maximum number of alternate index pointers exceeded";
+         case 0x98: return "Insufficient buffers in LSR/GSR buffer pool";
+         case 0x9C: return "Invalid addressed request during CI/CA split or empty CI";
+         case 0xC0: return "Invalid relative record number (RRN) for RRDS";
+         case 0xC4: return "Addressed request on RRDS (not permitted)";
+         case 0xE8: return "RLS lock contention / deadlock or lock timeout";
+         case 0xEC: return "RLS Coupling Facility cache/lock structure failure";
+         case 0xFC: return "Record mode processing not permitted on Linear Data Set (LDS)";
+         default:   return (const char*)0;
+      }
+   }
+   if (rc == 0x0C) {
+      switch (fdbk) {
+         case 0x04: return "Read I/O error on data component";
+         case 0x08: return "Read I/O error on index component";
+         case 0x0C: return "Read I/O error on sequence set";
+         case 0x10: return "Write I/O error on data component";
+         case 0x14: return "Write I/O error on index component";
+         case 0x18: return "Write I/O error on sequence set";
+         default:   return (const char*)0;
+      }
+   }
+   return (const char*)0;
+}
+
+/* IBM z/OS VSAM OPEN/CLOSE ACBERFLG error code -> description. */
+static inline const char* rw_zos_vsam_acberflg_name(unsigned int err)
+{
+   switch (err & 0xFFU) {
+      case 0x00: return "OPEN/CLOSE succeeded";
+      case 0x60: return "Unusable data set (failed previous load/verify)";
+      case 0x68: return "Timestamp mismatch between data and index components";
+      case 0x74: return "Data set was not properly closed (implicit VERIFY ran)";
+      case 0x80: return "DD statement missing or invalid DDNAME";
+      case 0x88: return "Insufficient virtual storage for ACB work areas/buffers";
+      case 0x94: return "Catalog I/O or entry not found error";
+      case 0x98: return "Security / RACF authorization verification failed";
+      case 0xA0: return "Empty VSAM cluster opened for input only (or invalid MACRF)";
+      case 0xA8: return "Data set unavailable (already open for output / SHAREOPTIONS conflict)";
+      case 0xB0: return "Time-stamp / catalog verification error";
+      case 0xDC: return "VSAM RLS open failed (SMSVSAM / CF issue)";
+      default:   return (const char*)0;
+   }
+}
+
 #endif /* RW_ZOS_H */

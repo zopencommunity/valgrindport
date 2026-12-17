@@ -304,9 +304,12 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
       fi
       V11_IBM_CEE=$(ls CEEDUMP.* 2>/dev/null | head -n 1)
       if [ -n "$V11_IBM_CEE" ]; then
-        "$RW_VIEW" -q --dump "$V11_IBM_CEE" -c "ipcs; dsa; bt; q" > rw_v11_ibmcee.out 2>&1
+        "$RW_VIEW" -q --dump "$V11_IBM_CEE" -c "ipcs; dsa; bt; b 1; q" > rw_v11_ibmcee.out 2>&1
+        "$RW_VIEW" --doctor --dump "$V11_IBM_CEE" > rw_v11_ibmcee_doc.out 2>&1
         check "rewind: v0.11 real IBM LE CEEDUMP DSA traceback + storage" \
-          'grep -q "ASID:" rw_v11_ibmcee.out && grep -q "vgPlain_zos_trigger_cdump" rw_v11_ibmcee.out && grep -q "CELQLIB" rw_v11_ibmcee.out && grep -q "XPLINK-64 DSA Chain" rw_v11_ibmcee.out'
+          'grep -q "ASID:" rw_v11_ibmcee.out && grep -q "vgPlain_zos_trigger_cdump" rw_v11_ibmcee.out && grep -q "CELQLIB" rw_v11_ibmcee.out && grep -q "XPLINK-64 DSA Chain" rw_v11_ibmcee.out && grep -q "unavailable on static CEEDUMP/IPCS dumps" rw_v11_ibmcee.out'
+        check "rewind: --doctor classifies static CEEDUMP accurately" \
+          'grep -q "Static CEEDUMP/IPCS dump" rw_v11_ibmcee_doc.out && grep -q "Status:    STATIC_DUMP" rw_v11_ibmcee_doc.out'
         rm -f CEEDUMP.*
       fi
     fi
@@ -325,6 +328,11 @@ if [ -x "$BDIR/rewind-s390x-zos" ] && [ -f "$here/rewind_test.c" ]; then
       fi
       check "rewind: v0.12 disk-spilled unbounded stores + spawn/PRE_EXEC + CAA" \
         '[ -f rw_v12_off.out ] && grep -q "+spill" rw_v12_run.out && grep -q "0x777788889999aaaa" rw_v12_off.out && grep -q "0x123456789abcdef0" rw_v12_off.out && grep -q "v12_first.* = 0x0 (0)" rw_v12_off.out && grep -q "spawn.*bin/true" rw_v12_off.out && grep -q "waitpid" rw_v12_off.out && grep -q "CAA Storage" rw_v12_off.out && grep -q "Switched to child trace.*preexec.rw" rw_v12_off.out && grep -q "0x5555aaaa5555aaaa" rw_v12_off.out && grep -q "PRE_EXEC.*bin/true" rw_v12_off.out'
+      rm -f rw_wrap.rw rw_wrap_doc.out
+      "$BDIR/rewind-s390x-zos" --store-log=1024 --save=rw_wrap.rw ./rewind_v12_test > /dev/null 2>&1
+      "$RW_VIEW" --doctor rw_wrap.rw > rw_wrap_doc.out 2>&1
+      check "rewind: --doctor persists & reports INCOMPLETE [STORE_WRAPPED]" \
+        'grep -q "Status:    INCOMPLETE" rw_wrap_doc.out && grep -q "STORE_WRAPPED" rw_wrap_doc.out'
     fi
     # Rewind v0.13: MVS Dataset DYNALLOC/SVC + IBM COMP-3 packed decimal / S0C7 rewind + Zoned Decimal
     if [ -f "$here/rewind_v13_test.c" ]; then

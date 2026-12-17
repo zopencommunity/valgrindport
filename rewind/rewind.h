@@ -1,5 +1,11 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /*--------------------------------------------------------------------*/
 /*--- Rewind in-process Flight-Recorder Client API        rewind.h ---*/
+/*---                                                              ---*/
+/*--- Notice that this client request header is permissively       ---*/
+/*--- licensed (BSD-2-Clause, matching upstream valgrind.h) so     ---*/
+/*--- proprietary and open-source C/C++ applications on z/OS may   ---*/
+/*--- #include it without GPL obligations.                         ---*/
 /*---                                                              ---*/
 /*--- Include this header in any C/C++ program on z/OS (s390x) to  ---*/
 /*--- programmatically control Valgrind --tool=rewind recording,   ---*/

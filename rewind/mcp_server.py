@@ -114,10 +114,13 @@ def run_viewer(path: str, commands: str, is_dump: bool = False, quiet: bool = Fa
 
 
 def _sanitize_commands(cmds: str) -> tuple[str, str | None]:
-    """Block file-writing commands (save <path>, ceedump <path>) from MCP callers."""
+    """Block file-writing commands (save <path>, cdump, ceedump <path>) from MCP callers."""
     if len(cmds) > 4096:
         return "", "Error: commands string exceeds 4096 characters"
-    for part in cmds.split(";"):
+    if "\r" in cmds or "\x00" in cmds:
+        return "", "Error: control characters are not allowed in MCP commands"
+    # valgrind-rewind splits -c scripts on both ';' and '\n'
+    for part in cmds.replace("\n", ";").split(";"):
         toks = part.strip().split()
         if not toks:
             continue
@@ -145,12 +148,19 @@ def handle_tool(name: str, args: dict) -> str:
         expr = str(args.get("expr", "")).strip()
         if not expr:
             return "Error: 'expr' is required"
+        if any(ch in expr for ch in (";", "\n", "\r", "\x00")):
+            return "Error: 'expr' must be a single expression without ';' or newlines"
+        if len(expr) > 256:
+            return "Error: 'expr' exceeds 256 characters"
         try:
             steps = max(1, min(8, int(args.get("steps", 1))))
         except (TypeError, ValueError):
             return "Error: 'steps' must be an integer between 1 and 8"
         rw_seq = "; ".join([f"rw {expr}"] * steps)
         cmds = f"p {expr}; pdec {expr}; who {expr}; {rw_seq}; bt; pdec {expr}"
+        cmds, err = _sanitize_commands(cmds)
+        if err:
+            return err
         return run_viewer(path, cmds, is_dump=False, quiet=True)
     if name == "rewind_dump_analyze":
         return run_viewer(path, "abend; ipcs; dsa; caa; bt; regs", is_dump=True, quiet=True)

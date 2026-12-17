@@ -184,6 +184,13 @@ static Int          clo_snapshot_sig    = 0;
 static UInt         rw_snap_count       = 0;
 static Int          clo_record_sig      = 0;
 static UInt         rw_rec_toggles      = 0;
+/* Completeness tracking flags (persisted into RwFileHeader.flags) */
+static Bool         rw_spill_capped     = False;
+static Bool         rw_spill_failed     = False;
+static Bool         rw_sys_staged_trunc = False;
+static Bool         rw_save_mem_capped  = False;
+static Bool         rw_save_range_clamped = False;
+static Bool         rw_save_src_truncated = False;
 
 #define MAX_WATCHES 16
 typedef struct { Addr addr; SizeT sz; const HChar* sym; } WatchSpec;
@@ -517,6 +524,7 @@ static void rw_spill_flush_oldest ( void )
          VG_(umsg)("Rewind spill: quota --spill-max=%llu MiB reached (%llu stores spilled); "
                    "disabling further spill (oldest stores will wrap).\n",
                    clo_spill_max_mb, spill_count);
+         rw_spill_capped = True;
          clo_spill_dir = NULL;
          return;
       }
@@ -529,6 +537,7 @@ static void rw_spill_flush_oldest ( void )
       if (sr_isError(sr)) {
          VG_(umsg)("Rewind spill: failed to open '%s' (err=%ld); disabling spill.\n",
                    spill_path, (Long)sr_Err(sr));
+         rw_spill_failed = True;
          clo_spill_dir = NULL;
          return;
       }
@@ -560,6 +569,7 @@ static void rw_spill_flush_oldest ( void )
       if (!rw_write_all(spill_fd, chunk, (SizeT)n * sizeof(RwFileStore))) {
          VG_(umsg)("Rewind spill: write failed on '%s' (disk full?); disabling spill after %llu stores.\n",
                    spill_path, spill_count + done);
+         rw_spill_failed = True;
          clo_spill_dir = NULL;
          return;
       }
@@ -719,7 +729,10 @@ static void rw_pre_mem_write ( CorePart part, ThreadId tid, const HChar* s,
       }
       return;
    }
-   if (len > SYS_STAGE_MAX) len = SYS_STAGE_MAX;
+   if (len > SYS_STAGE_MAX) {
+      len = SYS_STAGE_MAX;
+      rw_sys_staged_trunc = True;
+   }
    st = &sys_stage[tid];
    if (VG_(zos_readable)(a, len)) {
       if (st->buf_cap < len) {
@@ -3183,16 +3196,18 @@ typedef struct {
    VgHashNode node; /* key = ip */
 } AddrSetNode;
 
-static void rw_addrset_add ( VgHashTable* ht, Addr a, UInt* count, UInt limit )
+static Bool rw_addrset_add ( VgHashTable* ht, Addr a, UInt* count, UInt limit )
 {
-   if (!a || *count >= limit) return;
-   if (VG_(HT_lookup)(ht, (UWord)a)) return;
+   if (!a) return True;
+   if (VG_(HT_lookup)(ht, (UWord)a)) return True;
+   if (*count >= limit) return False;
    {
       AddrSetNode* n = VG_(malloc)("rw.aset", sizeof(AddrSetNode));
       n->node.key = (UWord)a;
       VG_(HT_add_node)(ht, n);
       (*count)++;
    }
+   return True;
 }
 
 static void rw_save_add_range ( VgHashTable* mem_set, UInt* n_mems,
@@ -3201,12 +3216,18 @@ static void rw_save_add_range ( VgHashTable* mem_set, UInt* n_mems,
    SizeT off;
    UInt max_c = RW_SAVE_MAX_MEM_CHUNKS;
    if (!a || sz == 0) return;
-   if (sz > 4096) sz = 4096;
-   for (off = 0; off < sz; off += RW_MEM_CHUNK_SZ)
-      rw_addrset_add(mem_set, (a + off) & (Addr)RW_MEM_CHUNK_MASK,
-                     n_mems, max_c);
-   rw_addrset_add(mem_set, (a + sz - 1) & (Addr)RW_MEM_CHUNK_MASK,
-                  n_mems, max_c);
+   if (sz > 4096) {
+      sz = 4096;
+      rw_save_range_clamped = True;
+   }
+   for (off = 0; off < sz; off += RW_MEM_CHUNK_SZ) {
+      if (!rw_addrset_add(mem_set, (a + off) & (Addr)RW_MEM_CHUNK_MASK,
+                          n_mems, max_c))
+         rw_save_mem_capped = True;
+   }
+   if (!rw_addrset_add(mem_set, (a + sz - 1) & (Addr)RW_MEM_CHUNK_MASK,
+                       n_mems, max_c))
+      rw_save_mem_capped = True;
 }
 
 static void rw_save_chase_ptrs ( VgHashTable* mem_set, UInt* n_mems,
@@ -3376,6 +3397,10 @@ static void rw_save_trace ( const HChar* path )
       return;
    }
 
+   rw_save_mem_capped    = False;
+   rw_save_range_clamped = False;
+   rw_save_src_truncated = False;
+
    /* Sync live memory to final state so memory snapshots match g_store_seq */
    rw_sync_memory_to(g_store_seq);
 
@@ -3516,11 +3541,13 @@ static void rw_save_trace ( const HChar* path )
          fstore[i].tid          = sr_rec->tid;
          fstore[i]._pad2        = 0;
          rw_addrset_add(ip_set, sr_rec->ip, &n_ips, 65536);
-         rw_addrset_add(mem_set, sr_rec->addr & (Addr)RW_MEM_CHUNK_MASK,
-                        &n_mems, RW_SAVE_MAX_MEM_CHUNKS);
-         if (sr_rec->sz > 1)
-            rw_addrset_add(mem_set, (sr_rec->addr + sr_rec->sz - 1) & (Addr)RW_MEM_CHUNK_MASK,
-                           &n_mems, RW_SAVE_MAX_MEM_CHUNKS);
+         if (!rw_addrset_add(mem_set, sr_rec->addr & (Addr)RW_MEM_CHUNK_MASK,
+                             &n_mems, RW_SAVE_MAX_MEM_CHUNKS))
+            rw_save_mem_capped = True;
+         if (sr_rec->sz > 1 &&
+             !rw_addrset_add(mem_set, (sr_rec->addr + sr_rec->sz - 1) & (Addr)RW_MEM_CHUNK_MASK,
+                             &n_mems, RW_SAVE_MAX_MEM_CHUNKS))
+            rw_save_mem_capped = True;
       }
    }
 
@@ -3617,47 +3644,56 @@ static void rw_save_trace ( const HChar* path )
          syms[si].obj_str  = rw_strtab_add(&st, obj);
          syms[si].line     = ln;
          /* Cache source file text once per unique file path */
-         if (syms[si].file_str && n_src < RW_SAVE_MAX_SRC_FILES
-             && total_src_bytes < RW_SAVE_MAX_SRC_TOTAL) {
+         if (syms[si].file_str) {
             UInt k;
             Bool seen = False;
             for (k = 0; k < n_src; k++)
                if (sblobs[k].path_str == syms[si].file_str) { seen = True; break; }
             if (!seen) {
-               SysRes fsr = VG_(open)(fpath, VKI_O_RDONLY, 0);
-               if (sr_isError(fsr) && sfn && sfn[0] != '/')
-                  fsr = VG_(open)(sfn, VKI_O_RDONLY, 0);
-               if (!sr_isError(fsr)) {
-                  Int sfd = (Int)sr_Res(fsr);
-                  UChar* sb = VG_(malloc)("rw.srcblob", RW_SAVE_MAX_SRC_BYTES);
-                  SizeT got = 0;
-                  while (got < RW_SAVE_MAX_SRC_BYTES) {
-                     Int rr = VG_(read)(sfd, sb + got, (Int)(RW_SAVE_MAX_SRC_BYTES - got));
-                     if (rr <= 0) break;
-                     got += (SizeT)rr;
-                  }
-                  VG_(close)(sfd);
-                  if (got > 0 && total_src_bytes + (UInt)got <= RW_SAVE_MAX_SRC_TOTAL) {
-                     /* Convert EBCDIC source files to ASCII for portable offline viewing */
-                     SizeT scan = got < 256 ? got : 256, j;
-                     Bool has_lf = False, has_nl = False;
-                     for (j = 0; j < scan; j++) {
-                        if (sb[j] == 0x0A) has_lf = True;
-                        if (sb[j] == 0x15) has_nl = True;
+               if (n_src >= RW_SAVE_MAX_SRC_FILES || total_src_bytes >= RW_SAVE_MAX_SRC_TOTAL) {
+                  rw_save_src_truncated = True;
+               } else {
+                  SysRes fsr = VG_(open)(fpath, VKI_O_RDONLY, 0);
+                  if (sr_isError(fsr) && sfn && sfn[0] != '/')
+                     fsr = VG_(open)(sfn, VKI_O_RDONLY, 0);
+                  if (!sr_isError(fsr)) {
+                     Int sfd = (Int)sr_Res(fsr);
+                     UChar* sb = VG_(malloc)("rw.srcblob", RW_SAVE_MAX_SRC_BYTES);
+                     SizeT got = 0;
+                     while (got < RW_SAVE_MAX_SRC_BYTES) {
+                        Int rr = VG_(read)(sfd, sb + got, (Int)(RW_SAVE_MAX_SRC_BYTES - got));
+                        if (rr <= 0) break;
+                        got += (SizeT)rr;
                      }
-                     if (!has_lf && has_nl) {
-                        for (j = 0; j < got; j++) {
-                           if (sb[j] == 0x15) sb[j] = '\n';
-                           else sb[j] = (UChar)rw_cp1047_to_ascii(sb[j]);
+                     if (got == RW_SAVE_MAX_SRC_BYTES) {
+                        UChar extra;
+                        if (VG_(read)(sfd, &extra, 1) > 0)
+                           rw_save_src_truncated = True;
+                     }
+                     VG_(close)(sfd);
+                     if (got > 0 && total_src_bytes + (UInt)got <= RW_SAVE_MAX_SRC_TOTAL) {
+                        /* Convert EBCDIC source files to ASCII for portable offline viewing */
+                        SizeT scan = got < 256 ? got : 256, j;
+                        Bool has_lf = False, has_nl = False;
+                        for (j = 0; j < scan; j++) {
+                           if (sb[j] == 0x0A) has_lf = True;
+                           if (sb[j] == 0x15) has_nl = True;
                         }
+                        if (!has_lf && has_nl) {
+                           for (j = 0; j < got; j++) {
+                              if (sb[j] == 0x15) sb[j] = '\n';
+                              else sb[j] = (UChar)rw_cp1047_to_ascii(sb[j]);
+                           }
+                        }
+                        sblobs[n_src].path_str = syms[si].file_str;
+                        sblobs[n_src].len      = (UInt)got;
+                        sblobs[n_src].data     = (HChar*)sb;
+                        n_src++;
+                        total_src_bytes += (UInt)got;
+                     } else {
+                        if (got > 0) rw_save_src_truncated = True;
+                        VG_(free)(sb);
                      }
-                     sblobs[n_src].path_str = syms[si].file_str;
-                     sblobs[n_src].len      = (UInt)got;
-                     sblobs[n_src].data     = (HChar*)sb;
-                     n_src++;
-                     total_src_bytes += (UInt)got;
-                  } else {
-                     VG_(free)(sb);
                   }
                }
             }
@@ -3792,7 +3828,19 @@ static void rw_save_trace ( const HChar* path )
    hdr.magic        = RW_FILE_MAGIC_0;
    hdr.version      = RW_FILE_VERSION;
    hdr.endian_magic = RW_ENDIAN_MAGIC;
-   hdr.flags        = 1U; /* big-endian guest (s390x-zos) */
+   hdr.flags        = RW_HDR_FLAG_GUEST_BE;
+   if (lo_e > 0)                 hdr.flags |= RW_HDR_FLAG_EXEC_WRAPPED;
+   if (total_s < g_store_seq)    hdr.flags |= RW_HDR_FLAG_STORE_WRAPPED;
+   if (lo_r > 0)                 hdr.flags |= RW_HDR_FLAG_REG_WRAPPED;
+   if (lo_h > 0)                 hdr.flags |= RW_HDR_FLAG_HEAP_WRAPPED;
+   if (lo_y > 0)                 hdr.flags |= RW_HDR_FLAG_SYS_WRAPPED;
+   if (rw_save_mem_capped || n_mems >= RW_SAVE_MAX_MEM_CHUNKS)
+                                 hdr.flags |= RW_HDR_FLAG_MEM_CAPPED;
+   if (rw_save_range_clamped)    hdr.flags |= RW_HDR_FLAG_RANGE_CLAMPED;
+   if (rw_save_src_truncated)    hdr.flags |= RW_HDR_FLAG_SRC_TRUNCATED;
+   if (rw_spill_capped)          hdr.flags |= RW_HDR_FLAG_SPILL_CAPPED;
+   if (rw_spill_failed)          hdr.flags |= RW_HDR_FLAG_SPILL_FAILED;
+   if (rw_sys_staged_trunc)      hdr.flags |= RW_HDR_FLAG_SYS_STAGED_TRUNC;
    hdr.fatalsig     = (rw_u32)rw_last_fatalsig;
    hdr.stop_tid     = (rw_u32)stop_regs_tid;
    hdr.exit_rc      = (rw_i64)rw_last_exit_rc;

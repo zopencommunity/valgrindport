@@ -2,7 +2,6 @@
 /*--------------------------------------------------------------------*/
 /*--- Rewind persistent trace file format (.rw)        rw_format.h ---*/
 /*--- Shared by rewind/rw_main.c and standalone valgrind-rewind.   ---*/
-/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*--------------------------------------------------------------------*/
 
 #ifndef RW_FORMAT_H
@@ -13,6 +12,30 @@
 #define RW_ENDIAN_MAGIC  0x01020304U
 #define RW_MEM_CHUNK_SZ  64U
 #define RW_MEM_CHUNK_MASK (~(unsigned long long)(RW_MEM_CHUNK_SZ - 1U))
+
+/* RwFileHeader.flags bits (format v2 backward-compatible) */
+#define RW_HDR_FLAG_GUEST_BE         (1U << 0)  /* big-endian guest (s390x-zos) */
+#define RW_HDR_FLAG_STATIC_DUMP      (1U << 1)  /* loaded from static CEEDUMP / IPCS dump */
+#define RW_HDR_FLAG_EXEC_WRAPPED     (1U << 2)  /* exec ring wrapped (oldest execs lost) */
+#define RW_HDR_FLAG_STORE_WRAPPED    (1U << 3)  /* store log wrapped (oldest stores lost) */
+#define RW_HDR_FLAG_MEM_CAPPED       (1U << 4)  /* --max-mem-mb cap dropped memory chunks */
+#define RW_HDR_FLAG_RANGE_CLAMPED    (1U << 5)  /* saved range exceeded 4 KiB per-range clamp */
+#define RW_HDR_FLAG_SRC_TRUNCATED    (1U << 6)  /* embedded source hit file or byte cap */
+#define RW_HDR_FLAG_SPILL_CAPPED     (1U << 7)  /* --spill-max quota reached */
+#define RW_HDR_FLAG_SPILL_FAILED     (1U << 8)  /* spill file open or write failed */
+#define RW_HDR_FLAG_SYS_STAGED_TRUNC (1U << 9)  /* native syscall write > 64 KiB stage cap */
+#define RW_HDR_FLAG_MISSING_SP       (1U << 10) /* static dump lacked SP for >=1 frame */
+#define RW_HDR_FLAG_REG_WRAPPED      (1U << 11) /* function-entry reg ring wrapped */
+#define RW_HDR_FLAG_HEAP_WRAPPED     (1U << 12) /* heap alloc ring wrapped */
+#define RW_HDR_FLAG_SYS_WRAPPED      (1U << 13) /* syscall/event ring wrapped */
+
+#define RW_HDR_INCOMPLETE_MASK \
+   (RW_HDR_FLAG_EXEC_WRAPPED | RW_HDR_FLAG_STORE_WRAPPED | \
+    RW_HDR_FLAG_MEM_CAPPED | RW_HDR_FLAG_RANGE_CLAMPED | \
+    RW_HDR_FLAG_SRC_TRUNCATED | RW_HDR_FLAG_SPILL_CAPPED | \
+    RW_HDR_FLAG_SPILL_FAILED | RW_HDR_FLAG_SYS_STAGED_TRUNC | \
+    RW_HDR_FLAG_REG_WRAPPED | RW_HDR_FLAG_HEAP_WRAPPED | \
+    RW_HDR_FLAG_SYS_WRAPPED)
 
 /* Type kind constants (matching DI_TY_* in Coregrind) */
 #define RW_TY_BASE   1U

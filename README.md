@@ -1,6 +1,6 @@
 # Valgrind 3.27.1 for z/OS (`s390x-zos`)
 
-A native 64-bit XPLINK z/OS port of **Valgrind 3.27.1** (VEX + Valgrind's own coregrind) shipping **all 9 Valgrind tools** plus **Rewind**, a z/OS-native time-travel debugger with cross-endian offline replay, VS Code DAP, GDB RSP, and MCP AI-agent support.
+A native 64-bit XPLINK z/OS port of **Valgrind 3.27.1** (VEX + Valgrind's own coregrind) shipping **8 upstream Valgrind tools** (`memcheck`, `helgrind`, `drd`, `massif`, `dhat`, `cachegrind`, `callgrind`, `none`) plus **Rewind** (**9 tools total**), a z/OS-native time-travel debugger with cross-endian offline replay, VS Code DAP, GDB RSP, and MCP AI-agent support.
 
 ```bash
 # 1. Memory errors & leaks (Memcheck)

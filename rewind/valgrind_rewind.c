@@ -178,6 +178,39 @@ zfail:
 /*--- Trace loader                                                 ---*/
 /*--------------------------------------------------------------------*/
 
+static bool is_static_dump ( const Trace* t )
+{
+   return ((t->hdr.flags & RW_HDR_FLAG_STATIC_DUMP) != 0)
+          || (t->hdr.g_exec_seq == 0 && t->hdr.g_store_seq == 0);
+}
+
+static size_t format_completeness_flags ( uint32_t flags, char* buf, size_t bufsz )
+{
+   static const struct { uint32_t bit; const char* name; } kFlags[] = {
+      { RW_HDR_FLAG_EXEC_WRAPPED,     "EXEC_WRAPPED" },
+      { RW_HDR_FLAG_STORE_WRAPPED,    "STORE_WRAPPED" },
+      { RW_HDR_FLAG_REG_WRAPPED,      "REG_WRAPPED" },
+      { RW_HDR_FLAG_HEAP_WRAPPED,     "HEAP_WRAPPED" },
+      { RW_HDR_FLAG_SYS_WRAPPED,      "SYS_WRAPPED" },
+      { RW_HDR_FLAG_MEM_CAPPED,       "MEM_CAPPED" },
+      { RW_HDR_FLAG_RANGE_CLAMPED,    "RANGE_CLAMPED" },
+      { RW_HDR_FLAG_SRC_TRUNCATED,    "SRC_TRUNCATED" },
+      { RW_HDR_FLAG_SPILL_CAPPED,     "SPILL_CAPPED" },
+      { RW_HDR_FLAG_SPILL_FAILED,     "SPILL_FAILED" },
+      { RW_HDR_FLAG_SYS_STAGED_TRUNC, "SYS_STAGED_TRUNC" },
+   };
+   size_t pos = 0, i;
+   buf[0] = '\0';
+   for (i = 0; i < sizeof(kFlags) / sizeof(kFlags[0]); i++) {
+      if (flags & kFlags[i].bit) {
+         int w = snprintf(buf + pos, bufsz - pos, "%s%s",
+                          pos ? ", " : "", kFlags[i].name);
+         if (w > 0 && (size_t)w < bufsz - pos) pos += (size_t)w;
+      }
+   }
+   return pos;
+}
+
 static void trace_free ( Trace* t )
 {
    uint32_t i;
@@ -666,12 +699,12 @@ static bool trace_load_ipcs_dump ( Trace* t, const uint8_t* raw, size_t fsize,
    }
    if (mb.n > 1) qsort(mb.chunks, mb.n, sizeof(RwFileMemChunk), cmp_mem_chunk);
    if (!t->hdr.stop_ia) t->hdr.stop_ia = first_addr;
-   if (!t->hdr.stop_gpr[4]) t->hdr.stop_gpr[4] = first_addr;
 
    t->guest_be         = true;
    t->hdr.magic        = RW_FILE_MAGIC_0;
    t->hdr.version      = RW_FILE_VERSION;
-   t->hdr.flags        = 1U;
+   t->hdr.flags        = RW_HDR_FLAG_GUEST_BE | RW_HDR_FLAG_STATIC_DUMP
+                       | (t->hdr.stop_gpr[4] ? 0U : RW_HDR_FLAG_MISSING_SP);
    t->hdr.stop_tid     = 1;
    t->hdr.cmd_str      = dsb_add(&sb, title);
    t->hdr.reason_str   = dsb_add(&sb, "IPCS 4160B static dump");
@@ -1059,7 +1092,7 @@ static bool trace_load_ceedump ( Trace* t, uint8_t* raw, size_t fsize, const cha
       t->guest_be         = true;
       t->hdr.magic        = RW_FILE_MAGIC_0;
       t->hdr.version      = RW_FILE_VERSION;
-      t->hdr.flags        = 1U;
+      t->hdr.flags        = RW_HDR_FLAG_GUEST_BE | RW_HDR_FLAG_STATIC_DUMP;
       t->hdr.stop_tid     = 1;
       t->hdr.cmd_str      = dsb_add(&sb, enclave[0] ? enclave : path);
       t->hdr.reason_str   = dsb_add(&sb, rbuf);
@@ -1073,7 +1106,6 @@ static bool trace_load_ceedump ( Trace* t, uint8_t* raw, size_t fsize, const cha
 
    if (n_tb > 0) {
       uint32_t k;
-      uint64_t base_sp = t->hdr.stop_gpr[4] ? t->hdr.stop_gpr[4] : 0x50000000ULL;
       t->hdr.n_exec     = n_tb;
       t->hdr.g_exec_seq = n_tb;
       t->execs = (RwFileExec*)calloc(n_tb, sizeof(RwFileExec));
@@ -1081,7 +1113,8 @@ static bool trace_load_ceedump ( Trace* t, uint8_t* raw, size_t fsize, const cha
          uint32_t fi = n_tb - 1 - k;
          t->execs[k].seq = (uint64_t)(k + 1);
          t->execs[k].ip  = tb_ips[fi];
-         t->execs[k].sp  = tb_sps[fi] ? tb_sps[fi] : (base_sp + (uint64_t)fi * 0x100ULL);
+         t->execs[k].sp  = tb_sps[fi]; /* 0 if unobserved; never fabricate synthetic SP */
+         if (tb_sps[fi] == 0) t->hdr.flags |= RW_HDR_FLAG_MISSING_SP;
          t->execs[k].lr  = (fi + 1 < n_tb) ? tb_ips[fi + 1] : t->hdr.stop_gpr[7];
          t->execs[k].tid = 1;
       }
@@ -1092,6 +1125,7 @@ static bool trace_load_ceedump ( Trace* t, uint8_t* raw, size_t fsize, const cha
       t->execs[0].seq = 1;
       t->execs[0].ip  = t->hdr.stop_ia;
       t->execs[0].sp  = t->hdr.stop_gpr[4];
+      if (t->hdr.stop_gpr[4] == 0) t->hdr.flags |= RW_HDR_FLAG_MISSING_SP;
       t->execs[0].lr  = t->hdr.stop_gpr[7];
       t->execs[0].tid = 1;
    }
@@ -1311,6 +1345,20 @@ static uint32_t build_frames ( Trace* t )
 
    t->n_frames = 0;
    t->frames_exec_seq = t->cur_view_exec;
+   if (is_static_dump(t)) {
+      uint32_t k;
+      for (k = 0; k < t->hdr.n_exec && nf < RW_MAX_FRAMES; k++) {
+         const RwFileExec* er = &t->execs[t->hdr.n_exec - 1 - k];
+         t->frames[nf].exec_seq = er->seq;
+         t->frames[nf].ip       = er->ip;
+         t->frames[nf].sp       = er->sp;
+         t->frames[nf].lr       = er->lr;
+         t->frames[nf].tid      = er->tid;
+         nf++;
+      }
+      t->n_frames = nf;
+      return nf;
+   }
    cur = get_exec(t, t->cur_view_exec);
    if (!cur) return 0;
 
@@ -2658,14 +2706,18 @@ static void cmd_dsa ( Trace* t )
    printf("XPLINK-64 DSA Chain (seq=%" PRIu64 ", %u frames):\n", t->cur_view_exec, nf);
    printf("  %-4s %-18s %-10s %-18s %s\n", "DSA#", "DSA Addr (r4)", "FrameSz", "IP", "Entry / Module");
    for (i = 0; i < nf; i++) {
-      char desc[256], fsz[24] = "-";
+      char desc[256], fsz[24] = "-", spbuf[24];
       describe_ip(t, t->frames[i].ip, desc, sizeof(desc));
-      if (i + 1 < nf && t->frames[i + 1].sp > t->frames[i].sp) {
+      if (t->frames[i].sp != 0 && i + 1 < nf && t->frames[i + 1].sp > t->frames[i].sp) {
          uint64_t d = t->frames[i + 1].sp - t->frames[i].sp;
          snprintf(fsz, sizeof(fsz), "%" PRIu64 "B", d);
       }
-      printf("  %-4u 0x%016" PRIx64 " %-10s 0x%016" PRIx64 " %s\n",
-             i + 1, t->frames[i].sp, fsz, t->frames[i].ip, desc);
+      if (t->frames[i].sp != 0)
+         snprintf(spbuf, sizeof(spbuf), "0x%016" PRIx64, t->frames[i].sp);
+      else
+         snprintf(spbuf, sizeof(spbuf), "(unknown)");
+      printf("  %-4u %-18s %-10s 0x%016" PRIx64 " %s\n",
+             i + 1, spbuf, fsz, t->frames[i].ip, desc);
    }
 }
 
@@ -2863,11 +2915,15 @@ static void cmd_bt ( Trace* t )
    printf("Backtrace at seq=%" PRIu64 " (mem_store=%" PRIu64 ", active frame #%u):\n",
           t->cur_view_exec, t->mem_store_seq, t->cur_frame);
    for (i = 0; i < nf; i++) {
-      char desc[256];
+      char desc[256], spbuf[24];
       describe_ip(t, t->frames[i].ip, desc, sizeof(desc));
-      printf("  %s #%u [seq=%" PRIu64 " sp=0x%" PRIx64 "] %s\n",
+      if (t->frames[i].sp != 0)
+         snprintf(spbuf, sizeof(spbuf), "0x%" PRIx64, t->frames[i].sp);
+      else
+         snprintf(spbuf, sizeof(spbuf), "(unknown)");
+      printf("  %s #%u [seq=%" PRIu64 " sp=%s] %s\n",
              (i == t->cur_frame) ? "=>" : "  ",
-             i, t->frames[i].exec_seq, t->frames[i].sp, desc);
+             i, t->frames[i].exec_seq, spbuf, desc);
    }
 }
 
@@ -3481,6 +3537,24 @@ static bool exec_cmd ( Trace* t, const char* line )
       cmd[ci++] = *p++;
    cmd[ci] = '\0';
    p = skip_ws(p);
+
+   if (is_static_dump(t) &&
+       (strcmp(cmd, "b") == 0 || strcmp(cmd, "back") == 0 ||
+        strcmp(cmd, "f") == 0 || strcmp(cmd, "forward") == 0 ||
+        strcmp(cmd, "bl") == 0 || strcmp(cmd, "fl") == 0 ||
+        strcmp(cmd, "rn") == 0 || strcmp(cmd, "rfin") == 0 ||
+        strcmp(cmd, "rw") == 0 || strcmp(cmd, "rwatch") == 0 ||
+        strcmp(cmd, "fw") == 0 || strcmp(cmd, "fwatch") == 0 ||
+        strcmp(cmd, "goto") == 0 || strcmp(cmd, "gf") == 0 ||
+        strcmp(cmd, "rsys") == 0 || strcmp(cmd, "rlock") == 0 ||
+        strcmp(cmd, "rsig") == 0 || strcmp(cmd, "rzos") == 0 ||
+        strcmp(cmd, "rdsn") == 0 || strcmp(cmd, "rdynalloc") == 0 ||
+        strcmp(cmd, "ralloc") == 0 || strcmp(cmd, "rfree") == 0 ||
+        strcmp(cmd, "diff") == 0)) {
+      printf("%s: unavailable on static CEEDUMP/IPCS dumps (no execution/store history; "
+             "use bt, regs, x, pdec, dsa, caa, ipcs, abend).\n", cmd);
+      return true;
+   }
 
    if (strcmp(cmd, "q") == 0 || strcmp(cmd, "quit") == 0) {
       return false;
@@ -4115,37 +4189,66 @@ int main ( int argc, char** argv )
 
    if (doctor_mode) {
       uint64_t lo_s = min_store_seq(&t), lo_e = min_exec_seq(&t);
+      bool static_dump = is_static_dump(&t);
+      uint32_t eff_flags = t.hdr.flags;
+      char cbuf[256];
+      if (!static_dump && lo_e > 1) eff_flags |= RW_HDR_FLAG_EXEC_WRAPPED;
+      if (!static_dump && lo_s > 1) eff_flags |= RW_HDR_FLAG_STORE_WRAPPED;
       printf("valgrind-rewind --doctor: %s\n", trace_path);
       printf("  Type:      %s (format v%u, %s)\n",
-             t.hdr.g_exec_seq == 0 && t.hdr.g_store_seq == 0 ? "Static CEEDUMP/IPCS dump" : "Rewind .rw trace",
+             static_dump ? "Static CEEDUMP/IPCS dump" : "Rewind .rw trace",
              t.hdr.version, t.guest_be ? "big-endian s390x" : "little-endian");
       printf("  Command:   %s\n", t.hdr.cmd_str ? tstr(&t, t.hdr.cmd_str) : "(none)");
-      printf("  Execs:     %" PRIu64 " total, %u retained%s\n",
-             t.hdr.g_exec_seq, t.hdr.n_exec,
-             (lo_e > 1) ? " [WRAPPED]" : "");
-      printf("  Stores:    %" PRIu64 " total, %u retained%s\n",
-             t.hdr.g_store_seq, t.hdr.n_store,
-             (lo_s > 1) ? " [WRAPPED â use --fast=yes or --spill-dir]" : "");
+      if (!static_dump) {
+         printf("  Execs:     %" PRIu64 " total, %u retained%s\n",
+                t.hdr.g_exec_seq, t.hdr.n_exec,
+                (eff_flags & RW_HDR_FLAG_EXEC_WRAPPED) ? " [WRAPPED]" : "");
+         printf("  Stores:    %" PRIu64 " total, %u retained%s\n",
+                t.hdr.g_store_seq, t.hdr.n_store,
+                (eff_flags & RW_HDR_FLAG_STORE_WRAPPED) ? " [WRAPPED â use --fast=yes or --spill-dir]" : "");
+      } else {
+         printf("  Frames:    %u static traceback frames%s\n",
+                t.hdr.n_exec,
+                (eff_flags & RW_HDR_FLAG_MISSING_SP) ? " [SP unknown for >=1 frame]" : "");
+      }
       printf("  Metadata:  %u syms, %u DWARF vars, %u types, %u mem64 chunks (%u KiB), %u src files, %u events\n",
              t.hdr.n_syms, t.hdr.n_vars, t.hdr.n_types,
              t.hdr.n_mem, (t.hdr.n_mem * 64U) / 1024U, t.hdr.n_src, t.hdr.n_sys);
       if (t.hdr.n_vars == 0)
          printf("  DWARF:     no DWARF variables (compile C/C++ with -g; for COBOL use pdec <addr> <len>)\n");
-      if (t.hdr.g_exec_seq == 0 && t.hdr.g_store_seq == 0)
+      if (static_dump) {
+         printf("  Status:    STATIC_DUMP%s\n",
+                (eff_flags & RW_HDR_FLAG_MISSING_SP) ? " (MISSING_SP)" : "");
          printf("  Replay:    static dump (regs/bt/x/pdec/dsa/caa/ipcs available; b/f/rw disabled)\n");
-      else
+      } else {
+         if (format_completeness_flags(eff_flags & RW_HDR_INCOMPLETE_MASK, cbuf, sizeof(cbuf)) > 0)
+            printf("  Status:    INCOMPLETE [%s]\n", cbuf);
+         else
+            printf("  Status:    COMPLETE (no ring wrap, memory cap, or spill truncation)\n");
          printf("  Replay:    OK (time-travel window: exec #%" PRIu64 "..#%" PRIu64 ", store #%" PRIu64 "..#%" PRIu64 ")\n",
                 lo_e, t.hdr.g_exec_seq, lo_s, t.hdr.g_store_seq);
+      }
       trace_free(&t);
       return 0;
    }
 
    if (!quiet) {
       const RwFileExec* er = get_exec(&t, t.cur_view_exec);
+      bool static_dump = is_static_dump(&t);
       printf("valgrind-rewind: loaded '%s' (%s)\n",
              trace_path, t.hdr.cmd_str ? tstr(&t, t.hdr.cmd_str) : "");
-      if (t.hdr.g_exec_seq == 0 && t.hdr.g_store_seq == 0)
+      if (static_dump) {
          printf("Static dump loaded (regs/bt/x/pdec/dsa/caa/ipcs available; time-travel b/f/rw disabled).\n");
+      } else {
+         uint32_t inc = t.hdr.flags & RW_HDR_INCOMPLETE_MASK;
+         if (min_exec_seq(&t) > 1)  inc |= RW_HDR_FLAG_EXEC_WRAPPED;
+         if (min_store_seq(&t) > 1) inc |= RW_HDR_FLAG_STORE_WRAPPED;
+         if (inc) {
+            char cbuf[256];
+            format_completeness_flags(inc, cbuf, sizeof(cbuf));
+            printf("Note: trace capture is INCOMPLETE [%s] (run --doctor for details).\n", cbuf);
+         }
+      }
       if (t.hdr.fatalsig)
          printf("Stopped on fatal signal %u (T%u) after %" PRIu64 " insns, %" PRIu64 " stores\n",
                 t.hdr.fatalsig, t.hdr.stop_tid, t.hdr.g_exec_seq, t.hdr.g_store_seq);

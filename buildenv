@@ -70,14 +70,14 @@ zopen_check_results()
   chk="$1/$2_check.log"
   ok=$(grep -c " ok " "$chk")
   bad=$(grep -c "DIFFERENT" "$chk")
-  # coregrind/tests/run.sh checks (92 checks incl. COBOL/Node/Python when present)
+  # coregrind/tests/run.sh checks (94 checks incl. COBOL/Node/Python when present)
   # plus zvex planted bugs (bugs.so 9 errors, threads 1 error)
   grep -q "ERROR SUMMARY: 9 errors" "$chk" && ok=$((ok + 1)) || bad=$((bad + 1))
   grep -q "ERROR SUMMARY: 1 errors" "$chk" && ok=$((ok + 1)) || bad=$((bad + 1))
   echo "actualFailures:$bad"
   echo "totalTests:$((ok + bad))"
   echo "expectedFailures:0"
-  echo "expectedTotalTests:92"
+  echo "expectedTotalTests:94"
 }
 
 zopen_append_to_env()

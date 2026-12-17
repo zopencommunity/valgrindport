@@ -16,5 +16,5 @@ Time-travel, reverse-watchpoint, and z/OS mainframe post-mortem debugging for `.
 ## Packaging as `.vsix`
 ```sh
 python3 build-vsix.py
-code --install-extension valgrind-rewind-0.14.0.vsix
+code --install-extension valgrind-rewind-0.15.0.vsix
 ```

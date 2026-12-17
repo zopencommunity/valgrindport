@@ -176,6 +176,7 @@ static const HChar* clo_save_file       = NULL;
 static Int          clo_compress        = 2; /* 0=no, 1=yes, 2=auto (>=256KB) */
 static const HChar* clo_spill_dir       = NULL;
 static ULong        clo_spill_max_mb    = 0; /* 0 = unlimited; else max spill MiB */
+static UInt         clo_max_mem_mb      = 8; /* max .rw memory snapshot MiB [8..256] */
 static Int          spill_fd            = -1;
 static HChar        spill_path[256];
 static ULong        spill_count         = 0; /* stores 1..spill_count spilled as RwFileStore */
@@ -226,10 +227,13 @@ static UInt         quar_head   = 0;
 static UInt         quar_count  = 0;
 static SizeT        quar_bytes  = 0;
 
-/* 4-entry verified-writable 4KB page cache (invalidated on munmap/mprotect/
-   mmap/native-syscall/free/session). */
-static Addr         ok_w_pages[4] = { 0, 0, 0, 0 };
-static UInt         ok_w_page_idx = 0;
+/* O(1) 4,096-entry direct-mapped verified-writable 4KB page cache (16 MiB hot
+   working set) with generation-counter invalidation (invalidated only on
+   munmap/mprotect/mmap/SVC/session, NOT on every read/write/stat syscall). */
+#define RW_W_PAGE_CACHE_SZ 4096U
+static Addr         ok_w_pages[RW_W_PAGE_CACHE_SZ];
+static UInt         ok_w_pgen[RW_W_PAGE_CACHE_SZ];
+static UInt         ok_w_gen = 1;
 
 /* Per-thread instruction metadata (allocated in rw_post_clo_init) */
 static ULong*       t_exec_seq  = NULL;
@@ -331,7 +335,11 @@ static HChar rw_cp1047_to_ascii ( UChar c )
 
 static void rw_invalidate_page_cache ( void )
 {
-   ok_w_pages[0] = ok_w_pages[1] = ok_w_pages[2] = ok_w_pages[3] = 0;
+   ok_w_gen++;
+   if (ok_w_gen == 0) {
+      VG_(memset)(ok_w_pgen, 0, sizeof(ok_w_pgen));
+      ok_w_gen = 1;
+   }
 }
 
 static void rw_die_mem_munmap ( Addr a, SizeT len )
@@ -356,20 +364,22 @@ static void rw_new_mem_mmap ( Addr a, SizeT len,
 
 static void rw_zos_native_post ( ThreadId tid )
 {
+   /* Do NOT wipe the 4096-page writable cache on every read/write/stat/native_insn;
+      memory-mapping/permission changes invalidate via rw_die_mem_munmap,
+      rw_change_mem_mprotect, rw_new_mem_mmap, and rw_on_zos_event. */
    (void)tid;
-   rw_invalidate_page_cache();
 }
 
 static Bool rw_check_writable_cached ( Addr a, SizeT sz )
 {
    if (!a || sz == 0) return False;
    if (sz <= 8 && ((a ^ (a + sz - 1)) >> 12) == 0) {
-      Addr pg = a & ~(Addr)4095;
-      if (pg != ok_w_pages[0] && pg != ok_w_pages[1]
-          && pg != ok_w_pages[2] && pg != ok_w_pages[3]) {
+      Addr pg  = a & ~(Addr)4095;
+      UInt idx = (UInt)((pg >> 12) ^ (pg >> 24)) & (RW_W_PAGE_CACHE_SZ - 1);
+      if (ok_w_pgen[idx] != ok_w_gen || ok_w_pages[idx] != pg) {
          if (!VG_(zos_writable)(a, sz)) return False;
-         ok_w_pages[ok_w_page_idx & 3] = pg;
-         ok_w_page_idx++;
+         ok_w_pages[idx] = pg;
+         ok_w_pgen[idx]  = ok_w_gen;
       }
       return True;
    }
@@ -400,9 +410,66 @@ static Bool read_writable_mem_val ( Addr a, SizeT sz, ULong* out )
    }
 }
 
+/* Exact live-memory backup during rw_enter_session(): records the true live
+   value before the first rewind write to each address, so exiting a session
+   (via 'q' or 'c') restores EVERY byteâincluding LE stdout/latches mutated
+   natively after the last VEX storeâbit-for-bit identically. */
+typedef struct {
+   Addr   addr;
+   UChar  sz;
+   ULong  val;
+} LiveBackupRec;
+static LiveBackupRec* live_bkp     = NULL;
+static UInt           live_bkp_n   = 0;
+static UInt           live_bkp_cap = 0;
+static Bool           live_bkp_on  = False;
+
+static void rw_live_backup_begin ( void )
+{
+   live_bkp_n  = 0;
+   live_bkp_on = True;
+}
+
+static void rw_live_backup_restore ( void )
+{
+   live_bkp_on = False;
+   while (live_bkp_n > 0) {
+      const LiveBackupRec* r = &live_bkp[--live_bkp_n];
+      if (!rw_check_writable_cached(r->addr, r->sz)) continue;
+      switch (r->sz) {
+         case 1: *(UChar*)r->addr  = (UChar)r->val;  break;
+         case 2: *(UShort*)r->addr = (UShort)r->val; break;
+         case 4: *(UInt*)r->addr   = (UInt)r->val;   break;
+         case 8: *(ULong*)r->addr  = r->val;         break;
+         default: break;
+      }
+   }
+}
+
 static Bool write_mem_val ( Addr a, SizeT sz, ULong v )
 {
    if (!rw_check_writable_cached(a, sz)) return False;
+   if (live_bkp_on) {
+      ULong cur = 0;
+      switch (sz) {
+         case 1: cur = (ULong)*(const UChar*)a;  break;
+         case 2: cur = (ULong)*(const UShort*)a; break;
+         case 4: cur = (ULong)*(const UInt*)a;   break;
+         case 8: cur = *(const ULong*)a;         break;
+         default: return False;
+      }
+      if (live_bkp_n >= live_bkp_cap) {
+         UInt ncap = live_bkp_cap ? (live_bkp_cap * 2) : 4096;
+         live_bkp = live_bkp
+            ? VG_(realloc)("rw.livebkp", live_bkp, (SizeT)ncap * sizeof(LiveBackupRec))
+            : VG_(malloc)("rw.livebkp", (SizeT)ncap * sizeof(LiveBackupRec));
+         live_bkp_cap = ncap;
+      }
+      live_bkp[live_bkp_n].addr = a;
+      live_bkp[live_bkp_n].sz   = (UChar)sz;
+      live_bkp[live_bkp_n].val  = cur;
+      live_bkp_n++;
+   }
    switch (sz) {
       case 1: *(UChar*)a  = (UChar)v;  return True;
       case 2: *(UShort*)a = (UShort)v; return True;
@@ -710,6 +777,15 @@ static void rw_on_zos_event ( ThreadId tid, UInt kind, const HChar* name,
                               ULong arg0, ULong arg1, Long ret_val, Int err_no,
                               UInt err_rsn, const HChar* detail )
 {
+   if (kind == ZOS_EV_ZOS
+       || (name && (VG_(strcmp)(name, "mprotect") == 0
+                    || VG_(strcmp)(name, "munmap") == 0
+                    || VG_(strcmp)(name, "mmap") == 0
+                    || VG_(strcmp)(name, "shmdt") == 0
+                    || VG_(strcmp)(name, "shmat") == 0
+                    || VG_(strcmp)(name, "brk") == 0
+                    || VG_(strcmp)(name, "pthread_join") == 0)))
+      rw_invalidate_page_cache();
    rw_record_event(tid, kind, name, arg0, arg1, ret_val, err_no, err_rsn, detail, 0);
    if (kind == ZOS_EV_ZOS && name && VG_(strcmp)(name, "PRE_EXEC") == 0
        && clo_save_file && clo_save_file[0]) {
@@ -1797,8 +1873,14 @@ static void rw_cmd_rwatch_cond ( Addr addr, SizeT sz, Bool has_cond,
             if (!matched) continue;
          }
          rw_sync_memory_to(sr->store_seq - 1);
-         if (sr->exec_seq >= min_exec_seq() && sr->exec_seq <= g_exec_seq)
+         if (sr->exec_seq >= min_exec_seq() && sr->exec_seq <= g_exec_seq) {
             cur_view_exec = sr->exec_seq;
+         } else {
+            cur_view_exec = min_exec_seq();
+            VG_(umsg)("  [Note: exec #%llu wrapped (earliest retained exec=#%llu); "
+                      "memory rolled back to store #%llu, IP/stack shown is from store record]\n",
+                      sr->exec_seq, min_exec_seq(), sr->store_seq - 1);
+         }
          VG_(umsg)("Reverse watchpoint hit (rewound to BEFORE store #%llu):\n",
                    sr->store_seq);
          rw_print_store_rec(1, sr);
@@ -1832,8 +1914,14 @@ static void rw_cmd_fwatch_cond ( Addr addr, SizeT sz, Bool has_cond,
             if (!matched) continue;
          }
          rw_sync_memory_to(sr->store_seq);
-         if (sr->exec_seq >= min_exec_seq() && sr->exec_seq <= g_exec_seq)
+         if (sr->exec_seq >= min_exec_seq() && sr->exec_seq <= g_exec_seq) {
             cur_view_exec = sr->exec_seq;
+         } else {
+            cur_view_exec = min_exec_seq();
+            VG_(umsg)("  [Note: exec #%llu wrapped (earliest retained exec=#%llu); "
+                      "memory synced to store #%llu]\n",
+                      sr->exec_seq, min_exec_seq(), sr->store_seq);
+         }
          VG_(umsg)("Forward watchpoint hit (replayed through store #%llu):\n",
                    sr->store_seq);
          rw_print_store_rec(1, sr);
@@ -1854,8 +1942,14 @@ static void rw_cmd_find ( ULong needle )
          last_watch_a  = sr->addr;
          last_watch_sz = sr->sz;
          rw_sync_memory_to(sr->store_seq - 1);
-         if (sr->exec_seq >= min_exec_seq() && sr->exec_seq <= g_exec_seq)
+         if (sr->exec_seq >= min_exec_seq() && sr->exec_seq <= g_exec_seq) {
             cur_view_exec = sr->exec_seq;
+         } else {
+            cur_view_exec = min_exec_seq();
+            VG_(umsg)("  [Note: exec #%llu wrapped (earliest retained exec=#%llu); "
+                      "memory rolled back to store #%llu, IP/stack shown is from store record]\n",
+                      sr->exec_seq, min_exec_seq(), sr->store_seq - 1);
+         }
          VG_(umsg)("Found write of 0x%llx (rewound to BEFORE store #%llu):\n",
                    needle, sr->store_seq);
          rw_print_store_rec(1, sr);
@@ -3007,7 +3101,12 @@ static void rw_expand_path ( const HChar* tmpl, HChar* out, SizeT cap )
 /*--- Persistent .rw trace writer (--save=<file> / save <file>)    ---*/
 /*--------------------------------------------------------------------*/
 
-#define RW_SAVE_MAX_MEM_CHUNKS 32768U
+static inline UInt rw_save_max_mem_chunks ( void )
+{
+   UInt mb = (clo_max_mem_mb < 1) ? 1 : (clo_max_mem_mb > 256 ? 256 : clo_max_mem_mb);
+   return mb * (1024U * 1024U / RW_MEM_CHUNK_SZ);
+}
+#define RW_SAVE_MAX_MEM_CHUNKS rw_save_max_mem_chunks()
 #define RW_SAVE_MAX_SRC_FILES  32U
 #define RW_SAVE_MAX_SRC_BYTES  262144U
 #define RW_SAVE_MAX_SRC_TOTAL  (2U << 20)
@@ -3100,13 +3199,14 @@ static void rw_save_add_range ( VgHashTable* mem_set, UInt* n_mems,
                                 Addr a, SizeT sz )
 {
    SizeT off;
+   UInt max_c = RW_SAVE_MAX_MEM_CHUNKS;
    if (!a || sz == 0) return;
-   if (sz > 512) sz = 512;
+   if (sz > 4096) sz = 4096;
    for (off = 0; off < sz; off += RW_MEM_CHUNK_SZ)
       rw_addrset_add(mem_set, (a + off) & (Addr)RW_MEM_CHUNK_MASK,
-                     n_mems, RW_SAVE_MAX_MEM_CHUNKS);
+                     n_mems, max_c);
    rw_addrset_add(mem_set, (a + sz - 1) & (Addr)RW_MEM_CHUNK_MASK,
-                  n_mems, RW_SAVE_MAX_MEM_CHUNKS);
+                  n_mems, max_c);
 }
 
 static void rw_save_chase_ptrs ( VgHashTable* mem_set, UInt* n_mems,
@@ -3305,12 +3405,59 @@ static void rw_save_trace ( const HChar* path )
    lo_y = (g_sys_seq > sys_cap) ? (g_sys_seq - sys_cap) : 0;
    n_y  = g_sys_seq - lo_y;
 
-   /* Collect unique IPs, stack frames, & touched 64B cachelines */
+   /* Pass 1 (high priority): capture faulting instruction, S0C7 operands,
+      active stop DSA stack frame, CAA, and DWARF globals/locals/pointers BEFORE
+      store-touched cachelines so store-heavy traces never starve crash context. */
    if (has_stop_regs) {
       rw_addrset_add(ip_set, (Addr)stop_regs.guest_IA, &n_ips, 65536);
       rw_addrset_add(sp_set, (Addr)stop_regs.guest_r4, &n_sps, 512);
+      if (stop_regs.guest_r4 >= 0x1000ULL)
+         rw_save_add_range(mem_set, &n_mems, (Addr)stop_regs.guest_r4 + 2048 - 512, 4096);
       if (stop_regs.guest_r12 >= 0x1000ULL)
-         rw_save_add_range(mem_set, &n_mems, (Addr)stop_regs.guest_r12, 128);
+         rw_save_add_range(mem_set, &n_mems, (Addr)stop_regs.guest_r12, 256);
+      if (stop_regs.guest_IA >= 0x1000UL) {
+         rw_save_add_range(mem_set, &n_mems, stop_regs.guest_IA - 8, 24);
+         if (rw_last_fatalsig == 8) {
+            Addr cands[3] = { stop_regs.guest_IA, stop_regs.guest_IA - 6, stop_regs.guest_IA - 4 };
+            UInt ci, rr;
+            Int  a31 = VG_(zos_in_amode31)(stop_regs_tid) ? 1 : 0;
+            unsigned long long gprs[16];
+            for (rr = 0; rr < 16; rr++) gprs[rr] = (unsigned long long)get_stop_gpr(rr);
+            for (ci = 0; ci < 3; ci++) {
+               UChar insn[6];
+               UInt  ilen = 0;
+               RwZosDecInsn di;
+               if (VG_(zos_readable)(cands[ci], 6))      ilen = 6;
+               else if (VG_(zos_readable)(cands[ci], 4)) ilen = 4;
+               else continue;
+               VG_(memcpy)(insn, (const void*)cands[ci], ilen);
+               if (rw_zos_decode_ss_decimal(insn, ilen, gprs, a31, &di)) {
+                  if (di.op1_addr && di.op1_len)
+                     rw_save_add_range(mem_set, &n_mems, (Addr)di.op1_addr, di.op1_len);
+                  if (di.op2_addr && di.op2_len)
+                     rw_save_add_range(mem_set, &n_mems, (Addr)di.op2_addr, di.op2_len);
+                  break;
+               }
+            }
+         }
+      }
+   }
+   if (rw_n_vars > 0 && rw_vars) {
+      UInt ptr_budget = 256;
+      const ExecRec* er = get_exec(g_exec_seq);
+      Addr stop_ip = has_stop_regs ? (Addr)stop_regs.guest_IA : (er ? er->ip : 0);
+      Addr stop_sp = has_stop_regs ? (Addr)stop_regs.guest_r4 : (er ? er->sp : 0);
+      for (i = 0; i < rw_n_vars; i++) {
+         const DiVarDesc* v = &rw_vars[i];
+         if (!v->is_local && v->addr) {
+            rw_save_chase_ptrs(mem_set, &n_mems, v->addr, v->sz,
+                               v->type_idx, 0, &ptr_budget);
+         } else if (v->is_local && stop_ip && stop_ip >= v->ip_lo && stop_ip <= v->ip_hi) {
+            Addr la = (Addr)((Long)stop_sp + v->sp_off);
+            rw_save_chase_ptrs(mem_set, &n_mems, la, v->sz,
+                               v->type_idx, 0, &ptr_budget);
+         }
+      }
    }
 
    if (n_e > 0) {
@@ -3607,6 +3754,10 @@ static void rw_save_trace ( const HChar* path )
    }
 
    /* Snapshot final 64B memory chunks for all readable touched cachelines */
+   if (n_mems >= RW_SAVE_MAX_MEM_CHUNKS)
+      VG_(umsg)("Rewind save: memory snapshot reached --max-mem-mb=%u MiB cap (%u chunks); "
+                "raise --max-mem-mb= to capture more memory.\n",
+                clo_max_mem_mb, n_mems);
    if (n_mems > 0) {
       AddrSetNode* mn;
       UInt mi = 0;
@@ -5094,6 +5245,7 @@ static void rw_enter_session ( Int fatalsig, Long exit_rc, ThreadId stop_tid,
    }
    rw_recording    = False;
    rw_invalidate_page_cache();
+   rw_live_backup_begin();
    rw_ensure_debuginfo_loaded();
    rw_refresh_dwarf_cache();
    rw_session_ran  = True;
@@ -5178,8 +5330,11 @@ static void rw_enter_session ( Int fatalsig, Long exit_rc, ThreadId stop_tid,
    if (clo_interactive)
       rw_run_repl();
 
-   /* Always restore live memory before returning or exiting */
-   rw_sync_memory_to(g_store_seq);
+   /* Restore EVERY byte modified during rewind back to its exact live value
+      at session entry (preserves LE stdout/latches mutated natively after the
+      last logged VEX store). */
+   rw_live_backup_restore();
+   mem_store_seq = g_store_seq;
 
    if (reason) {
       if (clo_save_file && rw_quit_req) {
@@ -5559,6 +5714,7 @@ static Bool rw_process_cmd_line_option ( const HChar* arg )
    }
    else if VG_STR_CLO (arg, "--spill-dir",       clo_spill_dir)                 {}
    else if VG_BINT_CLO (arg, "--spill-max",      clo_spill_max_mb, 0, 1048576)  {}
+   else if VG_BINT_CLO (arg, "--max-mem-mb",     clo_max_mem_mb, 1, 256)        {}
    else if VG_STR_CLO (arg, "--spill",           optval) {
       if (optval && VG_(strcmp)(optval, "yes") == 0)      clo_spill_dir = "/tmp";
       else if (optval && VG_(strcmp)(optval, "no") == 0)  clo_spill_dir = NULL;
@@ -5648,6 +5804,7 @@ static void rw_print_usage ( void )
 "    --compress=auto|yes|no    compress .rw trace blocks [auto (>=256KB)]\n"
 "    --spill-dir=<dir>         spill wrapped stores to disk for unbounded recording\n"
 "    --spill-max=<MB>          cap spill file size in MiB [0 = unlimited]\n"
+"    --max-mem-mb=<MB>         max memory snapshot size in .rw [8, max 256]\n"
 "    --spill=no|yes            shortcut for --spill-dir=/tmp [no]\n"
 "    --snapshot-sig=USR1|USR2  dump non-stopping .rw flight snapshot on signal\n"
 "    --record-on-signal=SIG    standby daemon mode: start paused, toggle recording on SIG\n"

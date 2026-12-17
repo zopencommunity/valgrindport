@@ -61,6 +61,10 @@ typedef struct {
    RwFileMemChunk* mems;
    SrcEntry*       srcs;
 
+   /* On-load O(hits) 64-byte-line store index (not persisted in .rw) */
+   uint32_t*       store_line_head; /* 65536 hash buckets -> latest store idx or UINT32_MAX */
+   uint32_t*       store_prev_line; /* n_store entries -> previous store idx in bucket */
+
    uint64_t        cur_view_exec;
    uint64_t        mem_store_seq;
    uint64_t        last_watch_a;
@@ -89,6 +93,9 @@ uint64_t          rw_min_exec_seq    ( const Trace* t );
 uint64_t          rw_min_store_seq   ( const Trace* t );
 const RwFileExec* rw_get_exec        ( const Trace* t, uint64_t seq );
 const RwFileStore* rw_get_store      ( const Trace* t, uint64_t sseq );
+const RwFileStore* rw_find_prev_write( const Trace* t, uint64_t addr, uint64_t sz,
+                                       uint64_t from_seq, bool has_cond,
+                                       bool cond_eq, uint64_t cond_val );
 bool              rw_vmem_read_byte  ( Trace* t, uint64_t addr, uint8_t* out );
 bool              rw_vmem_read_val   ( Trace* t, uint64_t addr, size_t sz, uint64_t* out );
 void              rw_sync_memory_to  ( Trace* t, uint64_t target );

@@ -447,19 +447,18 @@ static const char* dap_reverse_continue ( DapState* ds )
    uint64_t s;
    uint32_t i;
 
-   if (ds->n_wbps > 0) {
-      for (s = t->mem_store_seq; s > lo_s; s--) {
-         const RwFileStore* sr = rw_get_store(t, s);
-         if (!sr) continue;
-         for (i = 0; i < ds->n_wbps; i++) {
-            if (rw_ranges_overlap(sr->addr, sr->sz, ds->wbps[i].addr, ds->wbps[i].sz)) {
-               best_w_store = sr->store_seq - 1;
-               best_w_exec  = (sr->exec_seq >= lo_e && sr->exec_seq <= t->hdr.g_exec_seq)
-                              ? sr->exec_seq : t->cur_view_exec;
-               break;
-            }
+   if (ds->n_wbps > 0 && t->mem_store_seq > lo_s) {
+      uint64_t best_hit_seq = 0;
+      for (i = 0; i < ds->n_wbps; i++) {
+         const RwFileStore* sr = rw_find_prev_write(
+            t, ds->wbps[i].addr, ds->wbps[i].sz, t->mem_store_seq,
+            false, false, 0);
+         if (sr && sr->store_seq > best_hit_seq) {
+            best_hit_seq = sr->store_seq;
+            best_w_store = sr->store_seq - 1;
+            best_w_exec  = (sr->exec_seq >= lo_e && sr->exec_seq <= t->hdr.g_exec_seq)
+                           ? sr->exec_seq : lo_e;
          }
-         if (best_w_exec) break;
       }
    }
 
@@ -1066,16 +1065,27 @@ int rw_run_dap ( const char* initial_trace_path )
          }
          if (ds.loaded && mref[0] && cnt > 0) {
             uint64_t a = strtoull(mref, NULL, 0) + (uint64_t)off;
-            size_t n = (cnt > 4096) ? 4096 : (size_t)cnt, i;
+            size_t n = (cnt > 4096) ? 4096 : (size_t)cnt, i, readable = 0;
             uint8_t* raw = (uint8_t*)calloc(1, n);
             JBuf body;
-            for (i = 0; i < n; i++) (void)rw_vmem_read_byte(&ds.t, a + i, &raw[i]);
-            jb_init(&body);
-            jb_printf(&body, "{\"address\":\"0x%" PRIx64 "\",\"data\":\"", a);
-            b64_encode(raw, n, &body);
-            jb_raw(&body, "\"}");
-            dap_send_response((int)rseq, cmd, true, body.buf, NULL);
-            jb_free(&body);
+            for (i = 0; i < n; i++) {
+               if (!rw_vmem_read_byte(&ds.t, a + i, &raw[i])) break;
+               readable++;
+            }
+            if (readable == 0) {
+               dap_send_response((int)rseq, cmd, false, NULL,
+                                 "address not captured in trace memory snapshot");
+            } else {
+               jb_init(&body);
+               jb_printf(&body, "{\"address\":\"0x%" PRIx64 "\",\"data\":\"", a);
+               b64_encode(raw, readable, &body);
+               if (readable < n)
+                  jb_printf(&body, "\",\"unreadableBytes\":%zu}", n - readable);
+               else
+                  jb_raw(&body, "\"}");
+               dap_send_response((int)rseq, cmd, true, body.buf, NULL);
+               jb_free(&body);
+            }
             free(raw);
          } else {
             dap_send_response((int)rseq, cmd, false, NULL, "invalid readMemory");

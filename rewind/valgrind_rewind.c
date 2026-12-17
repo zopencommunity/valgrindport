@@ -186,6 +186,8 @@ static void trace_free ( Trace* t )
       free(t->srcs);
    }
    free(t->mems);
+   free(t->store_line_head);
+   free(t->store_prev_line);
    free(t->syss);
    free(t->heaps);
    free(t->regs);
@@ -197,6 +199,31 @@ static void trace_free ( Trace* t )
    free(t->syms);
    free(t->strtab);
    memset(t, 0, sizeof(*t));
+}
+
+#define RW_STORE_IDX_BUCKETS 65536U
+static inline uint32_t rw_line_hash ( uint64_t line )
+{
+   return (uint32_t)((line ^ (line >> 16) ^ (line >> 32)) & (RW_STORE_IDX_BUCKETS - 1U));
+}
+
+static void trace_build_store_index ( Trace* t )
+{
+   uint32_t i;
+   if (!t->stores || t->hdr.n_store == 0) return;
+   t->store_line_head = (uint32_t*)malloc(RW_STORE_IDX_BUCKETS * sizeof(uint32_t));
+   t->store_prev_line = (uint32_t*)malloc(t->hdr.n_store * sizeof(uint32_t));
+   if (!t->store_line_head || !t->store_prev_line) {
+      free(t->store_line_head); t->store_line_head = NULL;
+      free(t->store_prev_line); t->store_prev_line = NULL;
+      return;
+   }
+   for (i = 0; i < RW_STORE_IDX_BUCKETS; i++) t->store_line_head[i] = UINT32_MAX;
+   for (i = 0; i < t->hdr.n_store; i++) {
+      uint32_t h = rw_line_hash(t->stores[i].addr >> 6);
+      t->store_prev_line[i] = t->store_line_head[h];
+      t->store_line_head[h] = i;
+   }
 }
 
 static bool trace_load_static_dump ( Trace* t, const char* path );
@@ -456,6 +483,7 @@ static bool trace_load ( Trace* t, const char* path )
       }
    }
    src_close(&src);
+   trace_build_store_index(t);
    t->cur_view_exec = t->hdr.g_exec_seq;
    t->mem_store_seq = t->hdr.g_store_seq;
    t->last_watch_sz = 8;
@@ -1760,19 +1788,73 @@ static void cmd_regs ( const Trace* t )
              i, t->hdr.stop_gpr[i], i + 1, t->hdr.stop_gpr[i + 1]);
 }
 
+/* Indexed O(hits) lookup of the latest store with store_seq <= from_seq
+   overlapping [addr, addr+sz-1] (falling back to linear scan for multi-line
+   ranges > 64B or when no index is built). */
+const RwFileStore* rw_find_prev_write ( const Trace* t, uint64_t addr, uint64_t sz,
+                                        uint64_t from_seq, bool has_cond,
+                                        bool cond_eq, uint64_t cond_val )
+{
+   uint64_t lo = min_store_seq(t);
+   if (!t->stores || t->hdr.n_store == 0 || sz == 0 || from_seq <= lo) return NULL;
+   if (t->store_line_head && t->store_prev_line
+       && (addr >> 6) == ((addr + sz - 1) >> 6)) {
+      uint64_t line0 = addr >> 6;
+      uint32_t i0 = t->store_line_head[rw_line_hash(line0)];
+      uint32_t i1 = ((addr & 63ULL) < 8ULL && line0 > 0)
+                    ? t->store_line_head[rw_line_hash(line0 - 1)]
+                    : UINT32_MAX;
+      while (i0 != UINT32_MAX || i1 != UINT32_MAX) {
+         uint32_t cur;
+         if (i1 == UINT32_MAX || (i0 != UINT32_MAX && i0 >= i1)) {
+            cur = i0;
+            i0 = t->store_prev_line[cur];
+            if (i1 == cur) i1 = t->store_prev_line[i1];
+         } else {
+            cur = i1;
+            i1 = t->store_prev_line[cur];
+         }
+         const RwFileStore* sr = &t->stores[cur];
+         if (sr->store_seq > from_seq) continue;
+         if (sr->store_seq <= lo) break;
+         if (ranges_overlap(sr->addr, sr->sz, addr, sz)) {
+            if (has_cond) {
+               bool matched = cond_eq ? (sr->new_val == cond_val)
+                                      : (sr->new_val != cond_val);
+               if (!matched) continue;
+            }
+            return sr;
+         }
+      }
+      return NULL;
+   }
+   for (uint64_t s = from_seq; s > lo; s--) {
+      const RwFileStore* sr = get_store(t, s);
+      if (sr && ranges_overlap(sr->addr, sr->sz, addr, sz)) {
+         if (has_cond) {
+            bool matched = cond_eq ? (sr->new_val == cond_val)
+                                   : (sr->new_val != cond_val);
+            if (!matched) continue;
+         }
+         return sr;
+      }
+   }
+   return NULL;
+}
+
 static void cmd_who ( const Trace* t, uint64_t addr, uint64_t sz, uint32_t limit )
 {
-   uint64_t s, lo = min_store_seq(t);
+   uint64_t lo = min_store_seq(t), cursor = t->hdr.g_store_seq;
    uint32_t found = 0;
    (void)print_heap_info(t, addr, false);
    printf("Reverse write history for 0x%" PRIx64 "..0x%" PRIx64 " (%" PRIu64 "B):\n",
           addr, addr + sz - 1, sz);
-   for (s = t->hdr.g_store_seq; s > lo && found < limit; s--) {
-      const RwFileStore* sr = get_store(t, s);
-      if (sr && ranges_overlap(sr->addr, sr->sz, addr, sz)) {
-         found++;
-         print_store_rec(t, found, sr);
-      }
+   while (cursor > lo && found < limit) {
+      const RwFileStore* sr = rw_find_prev_write(t, addr, sz, cursor, false, false, 0);
+      if (!sr) break;
+      found++;
+      print_store_rec(t, found, sr);
+      cursor = sr->store_seq - 1;
    }
    if (found == 0)
       printf("  (no recorded writes in %" PRIu64 " stores)\n", t->hdr.g_store_seq - lo);
@@ -1781,27 +1863,26 @@ static void cmd_who ( const Trace* t, uint64_t addr, uint64_t sz, uint32_t limit
 static void cmd_rwatch_cond ( Trace* t, uint64_t addr, uint64_t sz,
                               bool has_cond, bool cond_eq, uint64_t cond_val )
 {
-   uint64_t s, lo = min_store_seq(t);
+   const RwFileStore* sr;
    t->last_watch_a  = addr;
    t->last_watch_sz = sz;
-   for (s = t->mem_store_seq; s > lo; s--) {
-      const RwFileStore* sr = get_store(t, s);
-      if (sr && ranges_overlap(sr->addr, sr->sz, addr, sz)) {
-         if (has_cond) {
-            bool matched = cond_eq ? (sr->new_val == cond_val)
-                                   : (sr->new_val != cond_val);
-            if (!matched) continue;
-         }
-         sync_memory_to(t, sr->store_seq - 1);
-         if (sr->exec_seq >= min_exec_seq(t) && sr->exec_seq <= t->hdr.g_exec_seq)
-            t->cur_view_exec = sr->exec_seq;
-         t->cur_frame = 0;
-         t->frames_exec_seq = 0;
-         printf("Reverse watchpoint hit (rewound to BEFORE store #%" PRIu64 "):\n", sr->store_seq);
-         print_store_rec(t, 1, sr);
-         print_source_lines(t, sr->ip, 0);
-         return;
+   sr = rw_find_prev_write(t, addr, sz, t->mem_store_seq, has_cond, cond_eq, cond_val);
+   if (sr) {
+      sync_memory_to(t, sr->store_seq - 1);
+      if (sr->exec_seq >= min_exec_seq(t) && sr->exec_seq <= t->hdr.g_exec_seq) {
+         t->cur_view_exec = sr->exec_seq;
+      } else {
+         t->cur_view_exec = min_exec_seq(t);
+         printf("  [Note: exec #%" PRIu64 " wrapped (earliest retained exec=#%" PRIu64 "); "
+                "memory rolled back to store #%" PRIu64 ", IP/stack shown is from store record]\n",
+                sr->exec_seq, min_exec_seq(t), sr->store_seq - 1);
       }
+      t->cur_frame = 0;
+      t->frames_exec_seq = 0;
+      printf("Reverse watchpoint hit (rewound to BEFORE store #%" PRIu64 "):\n", sr->store_seq);
+      print_store_rec(t, 1, sr);
+      print_source_lines(t, sr->ip, 0);
+      return;
    }
    printf("No earlier matching write to 0x%" PRIx64 " (%" PRIu64 "B) in undo log.\n", addr, sz);
    if (t->hdr.g_store_seq == 0)

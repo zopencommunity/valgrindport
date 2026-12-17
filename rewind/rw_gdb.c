@@ -176,20 +176,19 @@ static void gdb_reverse_continue ( GdbState* gs, char* reply, size_t cap )
       gdb_stop_reply(gs, "replaylog:begin;", reply, cap);
       return;
    }
-   if (gs->n_wps > 0) {
-      for (s = t->mem_store_seq; s > lo_s; s--) {
-         const RwFileStore* sr = rw_get_store(t, s);
-         if (!sr) continue;
-         for (i = 0; i < gs->n_wps; i++) {
-            if (rw_ranges_overlap(sr->addr, sr->sz, gs->wps[i].addr, gs->wps[i].len)) {
-               best_w_store = sr->store_seq - 1;
-               best_w_addr  = gs->wps[i].addr;
-               best_w_exec  = (sr->exec_seq >= lo_e && sr->exec_seq <= t->hdr.g_exec_seq)
-                              ? sr->exec_seq : t->cur_view_exec;
-               break;
-            }
+   if (gs->n_wps > 0 && t->mem_store_seq > lo_s) {
+      uint64_t best_hit_seq = 0;
+      for (i = 0; i < gs->n_wps; i++) {
+         const RwFileStore* sr = rw_find_prev_write(
+            t, gs->wps[i].addr, gs->wps[i].len, t->mem_store_seq,
+            false, false, 0);
+         if (sr && sr->store_seq > best_hit_seq) {
+            best_hit_seq = sr->store_seq;
+            best_w_store = sr->store_seq - 1;
+            best_w_addr  = gs->wps[i].addr;
+            best_w_exec  = (sr->exec_seq >= lo_e && sr->exec_seq <= t->hdr.g_exec_seq)
+                           ? sr->exec_seq : lo_e;
          }
-         if (best_w_exec) break;
       }
    }
    if (gs->n_bps > 0 && t->cur_view_exec > lo_e) {
@@ -421,14 +420,15 @@ int rw_run_gdb ( const char* trace_path, int port )
                gdb_send_pkt(cfd, "E14");
             } else {
                char hex[2050];
-               uint64_t i;
+               uint64_t i, got = 0;
                for (i = 0; i < len; i++) {
                   uint8_t b = 0;
-                  (void)rw_vmem_read_byte(&gs.t, a + i, &b);
-                  hex[i * 2]     = hx[(b >> 4) & 0xF];
-                  hex[i * 2 + 1] = hx[b & 0xF];
+                  if (!rw_vmem_read_byte(&gs.t, a + i, &b)) break;
+                  hex[got * 2]     = hx[(b >> 4) & 0xF];
+                  hex[got * 2 + 1] = hx[b & 0xF];
+                  got++;
                }
-               hex[len * 2] = '\0';
+               hex[got * 2] = '\0';
                gdb_send_pkt(cfd, hex);
             }
          }
